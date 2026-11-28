@@ -14,6 +14,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # The historical Sepolia approval test recompiles its exact committed sources.
+          fetch-depth: 0
       - run: bash -n infrastructure/aws/build-hosted-audit-inputs.sh
       - run: bash -n infrastructure/aws/build-sql-qualification-inputs.sh
       - run: bash -n infrastructure/aws/build-valuation-journal-qualification-inputs.sh
