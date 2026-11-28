@@ -49,7 +49,7 @@ class ReadOnlyHttpsRpc {
     this.fetch = fetchImplementation;
   }
 
-  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[], feeObservation=false): Promise<unknown> {
+  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[], feeObservation=false,pythFeeTarget?:string): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -67,7 +67,8 @@ class ReadOnlyHttpsRpc {
     const call=method==='eth_call'&&params.length===2&&params[0]!==null&&typeof params[0]==='object'&&!Array.isArray(params[0])&&
       Object.keys(params[0]).sort().join(',')==='data,to'&&target((params[0] as Record<string,unknown>).to)&&
       typeof (params[0] as Record<string,unknown>).data==='string'&&
-      /^0x[0-9a-f]{8}(?:[0-9a-f]{64}){0,4}(?![\s\S])/.test((params[0] as Record<string,unknown>).data as string)&&pinned(params[1]);
+      (/^0x[0-9a-f]{8}(?:[0-9a-f]{64}){0,4}(?![\s\S])/.test((params[0] as Record<string,unknown>).data as string)||
+       (params[0] as Record<string,unknown>).to===pythFeeTarget&&singlePythFee((params[0] as Record<string,unknown>).data as string))&&pinned(params[1]);
     const filter=params[0] as Record<string,unknown>|undefined;
     const logs=method==='eth_getLogs'&&params.length===1&&filter!==null&&typeof filter==='object'&&!Array.isArray(filter)&&
       Object.keys(filter).sort().join(',')==='address,fromBlock,toBlock,topics'&&
@@ -112,6 +113,37 @@ class ReadOnlyHttpsRpc {
       // Provider errors can contain authenticated URLs, headers and response bodies.
       throw new Error('Chain RPC request failed');
     }
+  }
+}
+
+function singlePythFee(data:string):boolean{
+  const selector='0xd47eed45',word=(n:bigint)=>n.toString(16).padStart(64,'0');
+  if(data.length<10+5*64||data.length>10+4*64+2*16384||!/^0xd47eed45[0-9a-f]+(?![\s\S])/.test(data)||
+     !data.startsWith(selector+word(32n)+word(1n)+word(32n)))return false;
+  const length=BigInt('0x'+data.slice(10+3*64,10+4*64));
+  if(length<1n||length>16384n)return false;
+  const padded=((length+31n)/32n)*32n;
+  return data.length===10+4*64+Number(padded)*2&&/^0*(?![\s\S])/.test(data.slice(10+4*64+Number(length)*2));
+}
+
+/** Single known Pyth Core instance, getUpdateFee only. No state override,
+ * eth_call value, updatePriceFeeds or transaction submission. */
+export class HttpsPythUpdateFeeReader implements ReserveReader{
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  private readonly target:string;
+  constructor(configuration:ChainRpcConfiguration&{target:string},fetchImplementation:typeof fetch=fetch){
+    if(!/^0x[0-9a-f]{40}(?![\s\S])/.test(configuration.target)||/^0x0{40}$/.test(configuration.target))
+      throw Error('Invalid Pyth fee target');
+    this.target=configuration.target;
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.transport.sourceId;
+  }
+  async request(method:ReserveMethod,params:unknown[]):Promise<unknown>{
+    if(method==='eth_call'){
+      const input=params[0] as Record<string,unknown>|undefined;
+      if(input?.to!==this.target||typeof input.data!=='string'||!singlePythFee(input.data))throw Error('Unsupported Pyth fee call');
+    }else if(method!=='eth_getBlockByNumber'&&method!=='eth_chainId')throw Error('Unsupported Pyth fee request');
+    return this.transport.request(method,params,true,this.target);
   }
 }
 
