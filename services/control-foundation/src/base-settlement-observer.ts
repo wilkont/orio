@@ -5,6 +5,7 @@ import { autonomousConfiguration, verifyAutonomousClaim, verifyAutonomousExecuti
 import type { AutonomousDeployment } from './finalized-autonomous.ts';
 import { gasDigest } from './gas-policy.ts';
 import { verifyRuntimeContractEvidence } from './runtime-contract-evidence.ts';
+import type { BaseShadowFact } from './base-shadow-accounting.ts';
 
 export type BaseSettlementReader=ChainReader&ReserveReader;
 const activationTopic='0x5926150a0070f9d523bfbd0d8ad9be3d6806e99f6636adbc8e05ec4828593a9b';
@@ -20,7 +21,7 @@ const after=(block:string,log:string,previousBlock:string,previousLog:string)=>
 
 /** Read-only observation. Inputs come from verified release/activation archives,
  * not user-submitted receipts. No database or execution capability is present. */
-export async function observeBaseSettlement(input:{
+export async function verifyObservedBaseSettlement(input:{
  deployment:AutonomousDeployment; contractSetDigest:string; runtimeManifest:Buffer;
  activation:{transactionHash:string;logIndex:string;approvalSetDigest:string};
  receipt:{action:'execution'|'payout';transactionHash:string;logIndex:string};
@@ -60,12 +61,19 @@ export async function observeBaseSettlement(input:{
  }));
  if(gasDigest(activated[0])!==gasDigest(activated[1]))throw Error('Launch receipt providers disagree');
  const live=activated[0]!;
- const fact=action==='execution'?await verifyAutonomousExecution(first,second,c,tx,receiptIndex):
-  await verifyAutonomousClaim(first,second,c,tx,receiptIndex);
- if(!after(fact.blockNumber,receiptIndex,live.blockNumber,activationIndex)||BigInt(fact.blockNumber)>BigInt(runtime.blockNumber))
+ const fact:BaseShadowFact=action==='execution'?{action,proof:await verifyAutonomousExecution(first,second,c,tx,receiptIndex)}:
+  {action,proof:await verifyAutonomousClaim(first,second,c,tx,receiptIndex)};
+ const proof=fact.proof;
+ if(!after(proof.blockNumber,receiptIndex,live.blockNumber,activationIndex)||BigInt(proof.blockNumber)>BigInt(runtime.blockNumber))
   throw Error('Settlement receipt outside the activated release envelope');
- return {status:'VERIFIED_FINALIZED_SETTLEMENT_OBSERVATION' as const,chainId:c.chainId,action,
+ const observation={status:'VERIFIED_FINALIZED_SETTLEMENT_OBSERVATION' as const,chainId:c.chainId,action,
   contractSetDigest:runtime.contractSetDigest,approvalSetDigest,activation:{transactionHash:activationTx,logIndex:activationIndex,...live},
-  receipt:{transactionHash:tx,logIndex:receiptIndex,blockNumber:fact.blockNumber,blockHash:fact.blockHash,proofDigest:gasDigest(fact)},
+  receipt:{transactionHash:tx,logIndex:receiptIndex,blockNumber:proof.blockNumber,blockHash:proof.blockHash,proofDigest:gasDigest(proof)},
   checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash},ledgerPosted:false};
+ return {observation,fact};
+}
+
+/** Exportable incident/qualification evidence does not contain decoded wallet addresses. */
+export async function observeBaseSettlement(input:Parameters<typeof verifyObservedBaseSettlement>[0]){
+ return (await verifyObservedBaseSettlement(input)).observation;
 }

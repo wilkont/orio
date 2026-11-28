@@ -1,13 +1,18 @@
 import { constants } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
-import { observeBaseSettlement } from '../src/base-settlement-observer.ts';
+import { observeBaseSettlement,verifyObservedBaseSettlement } from '../src/base-settlement-observer.ts';
+import { rehearseBaseAccounting } from '../src/base-shadow-accounting.ts';
+import type { BaseShadowFact } from '../src/base-shadow-accounting.ts';
 import { HttpsBaseSettlementReader,parseRpcHeaders } from '../src/chain-rpc.ts';
 import { maximumRuntimeManifestBytes } from '../src/runtime-contract-evidence.ts';
 
-const [archive,contractSetDigest,manifest,action,transactionHash,logIndex,out]=process.argv.slice(2);
-if(process.argv.length!==9||!archive?.endsWith('.json')||!manifest?.endsWith('.json')||!out?.endsWith('.json')||
-  !contractSetDigest||!transactionHash||!logIndex||!(action==='payout'||action==='execution')){
- console.error('Usage: node scripts/observe-base-settlement.ts trusted-activation-archive.json approved-contract-set-sha256 runtime-contracts.json execution|payout tx-hash log-index new-proof.json');
+const [archive,contractSetDigest,manifest,action,transactionHash,logIndex,singleOut]=process.argv.slice(2);
+const rehearsal=action==='rehearse',out=rehearsal?logIndex:singleOut;
+const single=action==='execution'||action==='payout';
+if(!archive?.endsWith('.json')||!manifest?.endsWith('.json')||!out?.endsWith('.json')||
+  !contractSetDigest||!transactionHash||!logIndex||
+  !(single&&process.argv.length===9||rehearsal&&process.argv.length===8&&transactionHash.endsWith('.json'))){
+ console.error('Usage: node scripts/observe-base-settlement.ts archive.json approved-contract-set-sha256 runtime-contracts.json (execution|payout tx-hash log-index | rehearse receipts.json) new-proof.json');
  process.exitCode=2;
 }else{
  try{
@@ -35,10 +40,26 @@ if(process.argv.length!==9||!archive?.endsWith('.json')||!manifest?.endsWith('.j
   const scope=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await read(archive)));
   if(scope.contractSetDigest!==contractSetDigest)throw Error('Activation archive differs from trusted release');
   const first=reader('FIRST'),second=reader('SECOND');
-  const evidence=await observeBaseSettlement({deployment:scope.deployment,activation:scope.activation,contractSetDigest,
-   runtimeManifest:await read(manifest),receipt:{action,transactionHash,logIndex},first,second});
+  const common={deployment:scope.deployment,activation:scope.activation,contractSetDigest,
+   runtimeManifest:await read(manifest),first,second};
+  const evidence=await (async()=>{
+   if(single)return observeBaseSettlement({...common,receipt:{action,transactionHash,logIndex}});
+   const selected:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await read(transactionHash)));
+   if(!Array.isArray(selected)||selected.length===0||selected.length>12)throw Error('Invalid rehearsal batch size');
+   const batch:BaseShadowFact[]=[];
+   let checkpoint:{blockNumber:string;blockHash:string}|undefined;
+   for(const receipt of selected){
+    if(!receipt||typeof receipt!=='object'||Object.keys(receipt).sort().join(',')!=='action,logIndex,transactionHash')
+     throw Error('Invalid rehearsal receipt coordinates');
+    const {observation,fact}=await verifyObservedBaseSettlement({...common,receipt});
+    if(checkpoint&&observation.checkpoint.blockHash!==checkpoint.blockHash)throw Error('Rehearsal requires one common finalized checkpoint');
+    checkpoint=observation.checkpoint;
+    batch.push(fact);
+   }
+   return {...rehearseBaseAccounting(common.deployment,batch,new Date().toISOString()),checkpoint,contractSetDigest};
+  })();
   await writeFile(out,JSON.stringify(evidence,null,2)+'\n',{flag:'wx',mode:0o600});
-  console.log('Finalized Base settlement observed; no journal posted.');
+  console.log(rehearsal?'Base accounting rehearsed in memory; no journal posted.':'Finalized Base settlement observed; no journal posted.');
  }catch{
   console.error('No settlement proof created: check the approved activation, manifest, providers and finalized receipt.');
   process.exitCode=1;

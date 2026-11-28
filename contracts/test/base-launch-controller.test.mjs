@@ -8,7 +8,8 @@ import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
-import { observeBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
+import { verifyObservedBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
+import { rehearseBaseAccounting } from '../../services/control-foundation/src/base-shadow-accounting.ts';
 
 const factoryFile='src/ORIOBaseLaunchController.sol',factoryName='ORIOBaseLaunchController';
 const masterAddress='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -116,7 +117,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  const digest=TypedDataEncoder.hash({name:'ORIO Autonomous Withdrawal',version:'1',chainId:8453,verifyingContract:controller.address},types,request);
  ok(await f.call(controller,'enqueue',[request,owner.signingKey.sign(digest).serialized],f.outsiderKey));
  f.setTime(close);
- ok(await f.call(controller,'settleEpoch',[],f.outsiderKey));
+ const settled=await f.call(controller,'settleEpoch',[],f.outsiderKey);ok(settled);
  const paid=await f.call(payouts,'claimFor',[outsider.address],f.outsiderKey);ok(paid);
  assert.equal((await f.read(master,'balanceOf',[outsider.address]))[0],980_100n);
  assert.equal((await f.read(currency,'totalSupply'))[0],0n);
@@ -134,26 +135,40 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  };
  const launch=recordReceipt(activated,2,activationTime,'IssuanceActivated(bytes32,uint48)');
  const execution=recordReceipt(bought,3,purchaseTime,'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
- const payout=recordReceipt(paid,4,f.time(),'PayoutClaimed(address,uint256)');
+ const redemption=recordReceipt(settled,4,f.time(),'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
+ const payout=recordReceipt(paid,5,f.time(),'PayoutClaimed(address,uint256)');
  const observedReader=sourceId=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getTransactionReceipt')return records.get(params[0]).receipt;
   if(method==='eth_getBlockByNumber'){
-   const n=params[0]==='finalized'?5:Number(BigInt(params[0]));
+   const n=params[0]==='finalized'?6:Number(BigInt(params[0]));
    const timestamp=[...records.values()].find(r=>r.height===n)?.timestamp??f.time();
    return {number:hex(n),hash:blockHash(n),timestamp:hex(timestamp)};
   }
-  assert.deepEqual(params[1],{blockHash:blockHash(5),requireCanonical:true});
+  assert.deepEqual(params[1],{blockHash:blockHash(6),requireCanonical:true});
   return reader(sourceId).request(method,[params[0],{blockHash:id('disconnected launch checkpoint'),requireCanonical:true}]);
  }});
  const scope={deployment:{id:'base-fixture',chainId:'8453',deploymentBlock:'1',controller:controller.address,
    currency:currency.address,vault,master:masterAddress,claims:payouts.address,companyRecipient:owner.address,masterDecimals:6},
   contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...launch,approvalSetDigest:draft.approvalSetDigest},
   first:observedReader('vm-provider-one'),second:observedReader('vm-provider-two'),nowSeconds:Number(f.time())};
- for(const [action,fact] of [['execution',execution],['payout',payout]]){
-  const observation=await observeBaseSettlement({...scope,receipt:{...fact,action}});
-  assert.equal(observation.receipt.transactionHash,fact.transactionHash);assert.equal(observation.ledgerPosted,false);
+ const facts=[];
+ for(const [action,receipt] of [['execution',execution],['execution',redemption],['payout',payout]]){
+  const {observation,fact}=await verifyObservedBaseSettlement({...scope,receipt:{...receipt,action}});
+  assert.equal(observation.receipt.transactionHash,receipt.transactionHash);assert.equal(observation.ledgerPosted,false);
+  facts.push(fact);
  }
+ const now=new Date(Number(f.time())*1000).toISOString();
+ const projection=rehearseBaseAccounting(scope.deployment,facts,now);
+ assert.deepEqual(projection.balances,{reserve:'0',company:'19900',claims:'0'});
+ assert.equal(projection.version,'2');
+ assert.equal(projection.journals.length,3);
+ assert.equal(projection.ledgerPosted,false);
+ assert.deepEqual(rehearseBaseAccounting(scope.deployment,facts,now),projection);
+ assert.throws(()=>rehearseBaseAccounting(scope.deployment,[facts[0],facts[2]],now),/outstanding funded claims/);
+ assert.throws(()=>rehearseBaseAccounting(scope.deployment,[...facts,facts[2]],now),/out-of-order/);
+ const altered=structuredClone(facts);altered[1].proof.allocations[0].fee='999999';
+ assert.throws(()=>rehearseBaseAccounting(scope.deployment,altered,now),/allocation mismatch/);
 });
 
 test('Base launch controller refuses a qualification chain',async()=>{
