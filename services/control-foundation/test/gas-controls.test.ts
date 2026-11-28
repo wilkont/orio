@@ -9,6 +9,7 @@ import { GasControls, gasAccounts } from '../src/gas-controls.ts';
 import { quoteGas } from '../src/gas-policy.ts';
 import type { GasCost, GasQuote } from '../src/gas-policy.ts';
 import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base-final-fee.ts';
+import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 
 const rootUrl = new URL(process.env.ORIO_TEST_DATABASE_URL ?? 'about:blank');
 if (!['127.0.0.1', 'localhost'].includes(rootUrl.hostname) || rootUrl.pathname !== '/orio_test')
@@ -31,9 +32,10 @@ function cost(executionRef = 'eip155:84532:userop:one'): GasCost {
   return { operationId: 'call', executionRef, evidenceDigest: evidence, outcome: 'SUCCESS',
     executionWei: '100', l1DataWei: '20', otherNetworkWei: '5' };
 }
-async function fixture(run: (pool: Pool, ledger: ControlLedger, controls: GasControls) => Promise<void>, installBindings = true) {
+async function fixture(run: (pool: Pool, ledger: ControlLedger, controls: GasControls) => Promise<void>, installBindings = true, boundBase = false) {
   const root = new Pool({ connectionString: rootUrl.href });
-  const name = 'orio_test_gas_' + randomUUID().replaceAll('-', ''), runtime = name + '_rt';
+  const fixtureName = 'orio_test_gas_' + randomUUID().replaceAll('-', ''), runtime = fixtureName + '_rt';
+  const name = boundBase ? 'orio_base_gas_qualification' : fixtureName;
   const url = new URL(rootUrl); url.pathname = '/' + name;
   let pool: Pool | undefined, created = false;
   try {
@@ -44,7 +46,11 @@ async function fixture(run: (pool: Pool, ledger: ControlLedger, controls: GasCon
     await run(pool, new ControlLedger(pool), new GasControls(pool));
   } finally {
     if (pool) await pool.end();
-    if (created) { await root.query('DROP DATABASE ' + name); await root.query('DROP ROLE IF EXISTS ' + runtime); }
+    if (created) {
+      await root.query('DROP DATABASE ' + name);
+      if(boundBase)await root.query('DROP ROLE IF EXISTS orio_base_gas_closer');
+      await root.query('DROP ROLE IF EXISTS ' + runtime);
+    }
     await root.end();
   }
 }
@@ -129,6 +135,56 @@ test('Base rehearsal rejects a nonlocal connection string before contacting RPC 
   await assert.rejects(new GasControls(pool).rehearseBaseGasReceipt(source,source,baseFeeInput(),'f'.repeat(64),'f'.repeat(64)),/disposable local/);
  }finally{await pool.end();}
 });
+
+test('disposable Base gas closer gives a bound worker exactly one idempotent closure with no table privileges',async()=>fixture(async(pool,ledger,controls)=>{
+ const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
+ await pool.query(source);
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote,a=gasAccounts(q);
+ const stamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10,policy='c'.repeat(64),signed='b'.repeat(64);
+ const proof=await previewFinalizedBaseGas(baseFeeSource('one',{time:stamp}),baseFeeSource('two',{time:stamp}),input);
+ const prepared='eip155:8453:reservation:'+'9'.repeat(64);
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,'0x'+'d'.repeat(64));
+ await controls.bindExecution(q.transactionId,input.operationId,prepared,proof.cost.executionRef,signed);
+ const password='fixture-'+randomUUID(),roles=['orio_base_gas_bound_fixture','orio_base_gas_unbound_fixture'] as const;
+ const root=new Pool({connectionString:rootUrl.href}),workers:Pool[]=[];
+ try{
+  for(const role of roles){
+   await root.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'; GRANT orio_base_gas_closer TO ${role}`);
+   const url=new URL(rootUrl);url.pathname='/orio_base_gas_qualification';url.username=role;url.password=password;
+   workers.push(new Pool({connectionString:url.href}));
+  }
+  const [bound,unbound]=workers;
+  for(const worker of [bound!,unbound!])for(const sql of [
+   'SELECT * FROM orio_gas.reservations','SELECT * FROM orio_gas.base_close_commands','SELECT * FROM orio_gas.costs',
+   "INSERT INTO orio_gas.costs VALUES('unrelated','unrelated','{}',NULL)",
+   "SELECT orio_ledger.create_account('foreign','USD','debit',false)",
+  ])await assert.rejects(worker.query(sql),/permission denied/);
+  await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
+  await pool.query('INSERT INTO orio_gas.base_close_commands VALUES($1,$2,$3,$4,$5,$6::jsonb,clock_timestamp()+interval \'5 minutes\')',
+   [roles[0],q.transactionId,q.digest,signed,policy,JSON.stringify(proof.cost)]);
+  await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
+  const command="SELECT orio_gas.apply_bound_base_close() AS result";
+  const same=await Promise.all([bound!.query(command),bound!.query(command)]);
+  assert.deepEqual(same[0]!.rows[0].result,{...proof.projection,status:'SETTLED'});
+  assert.deepEqual(same[0]!.rows,same[1]!.rows);
+  assert.equal(await balance(ledger,a.prepaid),'9180');assert.equal(await balance(ledger,a.ethAvailable),'9180');
+  assert.equal((await ledger.verify()).head.sequence,'4');assert.equal((await ledger.verify()).ok,true);
+ }finally{
+  for(const worker of workers)await worker.end();
+  for(const role of roles)await root.query('DROP ROLE IF EXISTS '+role);
+  await root.end();
+ }
+},true,true));
+
+test('Base gas closer migration refuses installation outside the explicitly named qualification database',async()=>fixture(async pool=>{
+ const sql=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
+ await assert.rejects(pool.query(sql),/requires its disposable/);
+ await pool.query('ROLLBACK');
+ assert.equal((await pool.query("SELECT to_regprocedure('orio_gas.apply_bound_base_close()') AS routine")).rows[0].routine,null);
+}));
 test('insufficient company ETH or user gas prepayment rolls back the entire reservation', async () => {
   for (const [user, eth] of [['102', '1000'], ['1000', '239']]) await fixture(async (pool, ledger, controls) => {
     const q = quote(); await fund(ledger, q, user, eth); const before = await ledger.verify();
