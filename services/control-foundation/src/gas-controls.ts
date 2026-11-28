@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { Posting, Receipt } from './ledger.ts';
 import { gasDigest, gasReference, gasUnits, reconcileGas, validateGasCost, validateGasQuote } from './gas-policy.ts';
 import type { GasCost, GasQuote } from './gas-policy.ts';
+import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -204,6 +205,12 @@ export class GasControls {
     cost = structuredClone(cost);
     return this.transaction(async client => {
       const { quote } = await this.locked(client, transactionId);
+      if (quote.chainId==='8453') throw new Error('Base receipt requires the dedicated reconciliation writer');
+      return this.recordCostLocked(client,transactionId,quote,cost);
+    });
+  }
+
+  private async recordCostLocked(client:PoolClient,transactionId:string,quote:GasQuote,cost:GasCost):Promise<'RECORDED'|'REVIEW_REQUIRED'>{
       const amount = validateGasCost(quote, cost);
       const prior = (await client.query<{ evidence: GasCost; expense_sequence: string | null }>(
         'SELECT evidence,expense_sequence FROM orio_gas.costs WHERE transaction_id=$1 AND operation_id=$2', [transactionId, cost.operationId])).rows[0];
@@ -233,7 +240,6 @@ export class GasControls {
       }
       await client.query('INSERT INTO orio_gas.costs VALUES($1,$2,$3::jsonb,$4)', [transactionId, cost.operationId, JSON.stringify(cost), sequence]);
       return (sequence || amount === 0n) && cost.outcome === 'SUCCESS' ? 'RECORDED' : 'REVIEW_REQUIRED';
-    });
   }
 
   /** Candidate floor-rounding policy: policyDigest is a trusted approval reference, not proof
@@ -242,6 +248,12 @@ export class GasControls {
     if (typeof policyDigest !== 'string' || !/^[a-f0-9]{64}$/.test(policyDigest)) throw new Error('Missing gas settlement policy approval reference');
     return this.transaction(async client => {
       const { quote } = await this.locked(client, transactionId);
+      if (quote.chainId==='8453') throw new Error('Base receipt requires the dedicated reconciliation writer');
+      return this.settleLocked(client,transactionId,quote,policyDigest);
+    });
+  }
+
+  private async settleLocked(client:PoolClient,transactionId:string,quote:GasQuote,policyDigest:string):Promise<ReturnType<typeof reconcileGas>>{
       const previous = await this.closure(client, transactionId);
       if (previous) {
         if (previous.kind !== 'SETTLED' || previous.policy_digest !== policyDigest) throw new Error('Gas closure conflict');
@@ -264,6 +276,40 @@ export class GasControls {
       ]);
       await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,$4,$5)', [transactionId, 'SETTLED', JSON.stringify(result), policyDigest, receipt.sequence]);
       return result;
+  }
+
+  /** Exercise the exact receipt-to-journal boundary on a disposable local DB.
+   * No hosted or live credentials, connections, or write authority are accepted. */
+  async rehearseBaseGasReceipt(
+    first:Parameters<typeof previewFinalizedBaseGas>[0],second:Parameters<typeof previewFinalizedBaseGas>[1],
+    input:Parameters<typeof previewFinalizedBaseGas>[2],policyDigest:string,signedPayloadDigest:string,
+  ){
+    input=structuredClone(input);
+    if(!/^[a-f0-9]{64}(?![\s\S])/.test(policyDigest)||!/^[a-f0-9]{64}(?![\s\S])/.test(signedPayloadDigest))
+      throw Error('Exact rehearsal policy and signed payload identity required');
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      !!url.search||!!url.hash||!/^orio_test_gas_[a-f0-9]{32}$/.test(db))
+      throw Error('Base gas rehearsal requires a disposable local PostgreSQL database');
+    const observed=await previewFinalizedBaseGas(first,second,input);
+    return this.transaction(async client=>{
+      const identity=(await client.query<{db:string;role:string}>(
+        'SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected Base gas rehearsal database identity');
+      const id=input.quote.transactionId,{quote}=await this.locked(client,id);
+      if(quote.chainId!=='8453'||quote.digest!==observed.quoteDigest||gasDigest(quote)!==gasDigest(input.quote))
+        throw Error('Finalized receipt differs from the committed reservation');
+      const binding=(await client.query<{execution_ref:string;signed_payload_digest:string}>(`
+        SELECT b.execution_ref,b.signed_payload_digest FROM orio_gas.execution_bindings b
+        JOIN orio_gas.submissions s USING(transaction_id,operation_id)
+        JOIN orio_gas.signing_preparations p ON p.transaction_id=b.transaction_id AND p.operation_id=b.operation_id
+          AND p.prepared_ref=s.execution_ref
+        WHERE b.transaction_id=$1 AND b.operation_id=$2`,[id,input.operationId])).rows[0];
+      if(binding?.execution_ref!==observed.cost.executionRef||binding.signed_payload_digest!==signedPayloadDigest)
+        throw Error('Finalized Base receipt lacks the exact persisted signing and UserOperation binding');
+      await this.recordCostLocked(client,id,quote,observed.cost);
+      const closure=await this.settleLocked(client,id,quote,policyDigest);
+      return {scope:'DISPOSABLE_LOCAL_BASE_GAS_REHEARSAL' as const,closure,financialExecutionEnabled:false};
     });
   }
 

@@ -8,6 +8,7 @@ import { ControlLedger } from '../src/ledger.ts';
 import { GasControls, gasAccounts } from '../src/gas-controls.ts';
 import { quoteGas } from '../src/gas-policy.ts';
 import type { GasCost, GasQuote } from '../src/gas-policy.ts';
+import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base-final-fee.ts';
 
 const rootUrl = new URL(process.env.ORIO_TEST_DATABASE_URL ?? 'about:blank');
 if (!['127.0.0.1', 'localhost'].includes(rootUrl.hostname) || rootUrl.pathname !== '/orio_test')
@@ -52,8 +53,8 @@ async function fund(ledger: ControlLedger, q: GasQuote, userUnits = '1000', trea
   for (const account of [
     { id: accounts.prepaid, asset: q.paymentAsset, normalSide: 'credit' as const, allowNegative: false },
     { id: 'gas_cash_test', asset: q.paymentAsset, normalSide: 'debit' as const, allowNegative: false },
-    { id: accounts.ethAvailable, asset: 'native:84532:ETH', normalSide: 'debit' as const, allowNegative: false },
-    { id: 'gas_company_capital_test', asset: 'native:84532:ETH', normalSide: 'credit' as const, allowNegative: false },
+    { id: accounts.ethAvailable, asset: 'native:'+q.chainId+':ETH', normalSide: 'debit' as const, allowNegative: false },
+    { id: 'gas_company_capital_test', asset: 'native:'+q.chainId+':ETH', normalSide: 'credit' as const, allowNegative: false },
   ]) await ledger.createAccount(account);
   await ledger.post({ idempotencyKey: 'fund', externalRef: 'synthetic-gas-funding', description: 'Synthetic separate gas funding only', postings: [
     { accountId: accounts.prepaid, side: 'credit', units: userUnits }, { accountId: 'gas_cash_test', side: 'debit', units: userUnits },
@@ -80,6 +81,54 @@ test('gas reservation, actual ETH expense and refund commit once without monetar
   assert.equal((await ledger.balances()).some(item => /^(reserve|customer|company_fee|holder)/.test(item.id)), false);
   assert.deepEqual((await ledger.verify()).issues, []);
 }));
+
+test('dedicated finalized Base evidence books expense and credits the refund atomically and only once',async()=>fixture(async(pool,ledger,controls)=>{
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote,a=gasAccounts(q);
+ const timestamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10;
+ const first=baseFeeSource('first',{time:timestamp}),second=baseFeeSource('second',{time:timestamp});
+ const prepared='eip155:8453:reservation:'+'9'.repeat(64);
+ const execution='eip155:8453:userop:'+input.operation.userOperationHash.slice(2);
+ const signed='b'.repeat(64),policy='c'.repeat(64);
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await controls.bindExecution(q.transactionId,input.operationId,prepared,execution,signed);
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,policy,signed),/persisted signing/);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,'0x'+'d'.repeat(64));
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,policy,'e'.repeat(64)),/persisted signing/);
+ await assert.rejects(controls.recordCost(q.transactionId,{...cost(execution),operationId:input.operationId}),/dedicated/);
+ await assert.rejects(controls.settle(q.transactionId,policy),/dedicated/);
+ const held=await ledger.verify();
+ await pool.query(`CREATE FUNCTION public.reject_rehearsal_close() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'tested closure failure'; END $$;
+  CREATE TRIGGER reject_rehearsal_close BEFORE INSERT ON orio_gas.closures FOR EACH ROW EXECUTE FUNCTION public.reject_rehearsal_close()`);
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,policy,signed),/tested closure failure/);
+ for(const relation of ['costs','closures'])assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'0');
+ assert.deepEqual((await ledger.verify()).head,held.head);
+ await pool.query('DROP TRIGGER reject_rehearsal_close ON orio_gas.closures');
+ const calls=await Promise.all([controls.rehearseBaseGasReceipt(first,second,input,policy,signed),
+  controls.rehearseBaseGasReceipt(first,second,input,policy,signed)]);
+ assert.deepEqual(calls[0],calls[1]);
+ assert.equal(calls[0]!.financialExecutionEnabled,false);
+ assert.equal(calls[0]!.closure.chargeUnits,'820');
+ assert.equal(calls[0]!.closure.refundUnits,'1520');
+ for(const relation of ['costs','closures'])assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'1');
+ assert.equal(await balance(ledger,a.prepaid),'9180');
+ assert.equal(await balance(ledger,a.reimbursement),'820');
+ assert.equal(await balance(ledger,a.ethHeld),'0');
+ assert.equal(await balance(ledger,a.ethAvailable),'9180');
+ const final=await ledger.verify();assert.equal(final.ok,true);assert.equal(final.head.sequence,'4');
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,'f'.repeat(64),signed),/closure conflict/);
+ assert.deepEqual((await ledger.verify()).head,final.head);
+}));
+
+test('Base rehearsal rejects a nonlocal connection string before contacting RPC or PostgreSQL',async()=>{
+ const pool=new Pool({connectionString:'postgresql://postgres@database.invalid/orio_control'});
+ const source={sourceId:'never',async request(){throw Error('Unexpected provider request');}};
+ try{
+  await assert.rejects(new GasControls(pool).rehearseBaseGasReceipt(source,source,baseFeeInput(),'f'.repeat(64),'f'.repeat(64)),/disposable local/);
+ }finally{await pool.end();}
+});
 test('insufficient company ETH or user gas prepayment rolls back the entire reservation', async () => {
   for (const [user, eth] of [['102', '1000'], ['1000', '239']]) await fixture(async (pool, ledger, controls) => {
     const q = quote(); await fund(ledger, q, user, eth); const before = await ledger.verify();

@@ -8,6 +8,12 @@ Both sources must agree on the finalized EntryPoint event, its direct type-2 tra
 
 The existing quote rules project a surplus only if component limits and the failure policy allow it. Reverts or costs above authorized limits leave debit and refund for review. The preview does not change balances, issue a refund, enforce idempotency in a hosted writer, or authorize a user charge.
 
+### Disposable PostgreSQL closure rehearsal
+
+`GasControls.rehearseBaseGasReceipt` is not a hosted worker. It rejects nonlocal connection settings before RPC and verifies the disposable database name and local fixture role before writing. Chain 8453 receipt processing remains denied through the ordinary cost and settlement methods. The rehearsal recomputes two-source evidence, locks the committed quote, and requires the persisted preparation, protected-signing record and immutable final UserOperation/payload binding.
+
+Expense evidence and prepaid closure share one database transaction. An injected closure failure must leave no cost row, closure row, or journal change. Exact concurrent retry returns the original closure, while a different signed payload or closure policy is rejected. A projected review reason must not debit or refund the user. This proves the database transaction and idempotency with synthetic local balances only. It does not apply migrations, grant AWS roles, authorize protected signing, or enable mainnet accounting.
+
 The read-only verifier in services/control-foundation/src/finalized-user-operation.ts checks the exact final EntryPoint UserOperationEvent through two configured chain readers. It binds chain, EntryPoint, account, paymaster, nonce, UserOperation hash, outer transaction and log index. Both sources must agree on the canonical finalized block, execution result, debit and gas used. The shared chain-evidence helpers also preserve the ERC-20 verifier's existing finality/log checks.
 
 It rejects an unsuccessful outer bundle, missing/duplicated/removed logs, substituted parties, malformed event ABI or boolean, unfinalized blocks and source disagreement. A successful outer transaction containing a reverted user operation returns success=false with the exact paid EntryPoint debit. It does not assign failure responsibility or authorize a customer debit. All amounts remain exact integer strings, including values above JavaScript's safe integer range.
