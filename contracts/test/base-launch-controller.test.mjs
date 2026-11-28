@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createBlock } from '@ethereumjs/block';
 import { Interface, TypedDataEncoder, Wallet, ZeroHash, id } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { createFixture } from './helpers/vm.mjs';
+import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
+import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
 
 const factoryFile='src/ORIOBaseLaunchController.sol',factoryName='ORIOBaseLaunchController';
 const masterAddress='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -13,6 +17,48 @@ const rejected=result=>assert.notEqual(result.execResult.exceptionError,undefine
 const child=(address,path,name)=>({address,api:new Interface(artifacts[path][name].abi)});
 const launchArgs=(a,b,company,authority)=>[a.address,b.address,company,60,authority];
 const fakeFeed=vm=>vm.deploy('test/AutonomousFixtures.sol','AutonomousTestFeed',[]);
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+
+async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
+ const roles={'controller':controller.address,'launch-authority':f.authority.address,'master':masterAddress,
+  'currency':currency.address,'reserve-vault':vault,'withdrawal-claims':payouts.address,
+  'reserve-oracle':(await f.read(controller,'oracle'))[0],'settlement-locks':(await f.read(controller,'locks'))[0],
+  'price-feed-first':a.address,'price-feed-second':b.address};
+ // Distinct code-bearing placeholders only for the preflight's separate service roles.
+ for(const role of ['entry-point','paymaster','wallet-factory'])roles[role]=(await fakeFeed(f)).address;
+ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
+  await Promise.all(Object.entries(roles).map(async([role,address])=>({role,address:address.toLowerCase(),
+   runtimeSha256:sha(await f.vm.stateManager.getCode(createAddressFromString(address)))})))}));
+ const deployment={mode:'public-live',chainId:'8453',releaseDigest:'a'.repeat(64),projectId:'orio-spc-3-prod',contractSetDigest:sha(runtimeManifest)};
+ const keys=generateKeyPairSync('ed25519'),signerId='disconnected-owner',now=Number(f.time())*1000,expiresAt=now+120_000;
+ const trustRegistryBytes=Buffer.from(JSON.stringify([{id:signerId,principalId:signerId,roles:gates,
+  publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false}]));
+ const gateEvidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from('synthetic '+gate)]));
+ const approvals=gates.map(gate=>{
+  const entry={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]),signerId,issuedAt:now,expiresAt};
+  return {...entry,signature:sign(null,approvalBytes(entry),keys.privateKey).toString('base64')};
+ });
+ const blockHash=id('disconnected launch checkpoint');
+ const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
+ let queue=Promise.resolve();
+ const reader=sourceId=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:'0x'+f.time().toString(16)};
+  assert.deepEqual(params[1],{blockHash,requireCanonical:true});
+  if(method==='eth_getCode')return bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(params[0])));
+  assert.equal(method,'eth_call');
+  const call=queue.then(async()=>{
+   const result=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
+    data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
+   assert.equal(result.execResult.exceptionError,undefined,params[0].data);
+   return bytesToHex(result.execResult.returnValue);
+  });
+  queue=call.then(()=>{},()=>{});
+  return call;
+ }});
+ return prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+  runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>now});
+}
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async()=>{
  const f=await createFixture(artifacts,8453),owner=new Wallet(bytesToHex(f.key)),outsider=new Wallet(bytesToHex(f.outsiderKey));
@@ -38,19 +84,24 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  rejected(await f.call(controller,'purchase',purchase));
  assert.equal((await f.read(master,'balanceOf',[vault]))[0],0n);
  const record=id('synthetic exact approval set');
- rejected(await f.call(controller,'activateIssuance',[record],f.outsiderKey));
- rejected(await f.call(controller,'activateIssuance',[record],f.key));
- rejected(await f.govern(controller,'activateIssuance',[ZeroHash]));
+ const expiration=f.time()+120n,argsFor=digest=>[digest,expiration];
+ rejected(await f.call(controller,'activateIssuance',argsFor(record),f.outsiderKey));
+ rejected(await f.call(controller,'activateIssuance',argsFor(record),f.key));
+ rejected(await f.govern(controller,'activateIssuance',[record,f.time()+5n])); // expires at execution
+ rejected(await f.govern(controller,'activateIssuance',argsFor(ZeroHash)));
  ok(await f.call(a,'set',[99_000_000,f.time()]));
  ok(await f.call(b,'set',[99_000_000,f.time()]));
- rejected(await f.govern(controller,'activateIssuance',[record]));
+ rejected(await f.govern(controller,'activateIssuance',argsFor(record)));
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
  ok(await f.call(a,'set',[100_000_000,f.time()]));
  ok(await f.call(b,'set',[100_000_000,f.time()]));
- const activated=await f.govern(controller,'activateIssuance',[record]);ok(activated);
- assert.equal(f.logs(activated,controller).find(log=>log.name==='IssuanceActivated').args[0],record);
- rejected(await f.govern(controller,'activateIssuance',[id('replacement approval')]));
- assert.equal((await f.read(controller,'launchApprovalDigest'))[0],record);
+ const draft=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
+ const generated=[...controller.api.decodeFunctionData('activateIssuance',draft.calldata)];
+ assert.deepEqual(generated,[draft.approvalSetDigest,BigInt(draft.authorizationExpiresAt)]);
+ const activated=await f.govern(controller,'activateIssuance',generated);ok(activated);
+ assert.deepEqual([...f.logs(activated,controller).find(log=>log.name==='IssuanceActivated').args],generated);
+ rejected(await f.govern(controller,'activateIssuance',argsFor(id('replacement approval'))));
+ assert.equal((await f.read(controller,'launchApprovalDigest'))[0],draft.approvalSetDigest);
  ok(await f.call(controller,'purchase',purchase));
  const atoms=(await f.read(currency,'balanceOf',[owner.address]))[0];
  assert.equal(atoms,990_000_000_000_000_000n);

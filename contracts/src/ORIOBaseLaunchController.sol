@@ -15,7 +15,7 @@ contract ORIOBaseLaunchController is ORIOAutonomousControllerCore {
     error InvalidBaseLaunchConfiguration();
     error InvalidIssuanceActivation();
     error IssuanceNotActivated();
-    event IssuanceActivated(bytes32 indexed approvalDigest);
+    event IssuanceActivated(bytes32 indexed approvalDigest, uint48 authorizationExpiresAt);
 
     constructor(ORIOPriceRound sourceA, ORIOPriceRound sourceB, address company, uint48 period, address authority)
         ORIOAutonomousControllerCore(_baseMaster(), sourceA, sourceB, company, period) {
@@ -26,13 +26,14 @@ contract ORIOBaseLaunchController is ORIOAutonomousControllerCore {
 
     /// @dev Digest is the public commitment to externally verified exact release approvals.
     /// The immutable authority, not this contract, verifies those approvals before execution.
-    function activateIssuance(bytes32 approvalDigest) external {
-        if (msg.sender != launchAuthority || launchApprovalDigest != bytes32(0) || approvalDigest == bytes32(0))
+    function activateIssuance(bytes32 approvalDigest, uint48 authorizationExpiresAt) external {
+        if (msg.sender != launchAuthority || launchApprovalDigest != bytes32(0) || approvalDigest == bytes32(0)
+            || authorizationExpiresAt <= block.timestamp)
             revert InvalidIssuanceActivation();
         (, bool allowed) = oracle.read();
         if (!allowed) revert InvalidIssuanceActivation();
         launchApprovalDigest = approvalDigest;
-        emit IssuanceActivated(approvalDigest);
+        emit IssuanceActivated(approvalDigest, authorizationExpiresAt);
     }
 
     function _baseMaster() private view returns (IERC20Metadata) {

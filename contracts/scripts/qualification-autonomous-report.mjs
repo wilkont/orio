@@ -24,6 +24,7 @@ const inputs = [
   control + 'scripts/build-valuation-journal-lambda.mjs',
   control + 'scripts/replay-autonomous-qualification.ts',
   control + 'scripts/verify-runtime-contracts.ts',
+  control + 'scripts/prepare-base-activation.ts',
   'infrastructure/aws/autonomous-import-qualification-artifacts.json',
   'infrastructure/aws/autonomous-import-qualification-foundation.json',
   'infrastructure/aws/autonomous-import-qualification-worker.json',
