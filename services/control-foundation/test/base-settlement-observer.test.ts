@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import type { Pool } from 'pg';
-import { observeBaseSettlement } from '../src/base-settlement-observer.ts';
+import { observeBaseSettlement, verifyActivatedBaseDeployment } from '../src/base-settlement-observer.ts';
 import type { BaseSettlementReader } from '../src/base-settlement-observer.ts';
 import { AutonomousSettlement } from '../src/autonomous-settlement.ts';
 import { autonomousTopics } from '../src/finalized-autonomous.ts';
 import type { AutonomousDeployment } from '../src/finalized-autonomous.ts';
+import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
+import { baseLedgerAdmissionBytes, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
+import type { BaseLedgerAdmission } from '../src/base-ledger-admission.ts';
+import { approvalBytes, gates } from '../src/release.ts';
+import type { Deployment } from '../src/release.ts';
+import { gasDigest } from '../src/gas-policy.ts';
 
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
@@ -28,8 +34,9 @@ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453'
  'withdrawal-claims':deployment.claims,'master':deployment.master,'launch-authority':authority}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
 
 function fixture(opts:{expiry?:number;payoutBlock?:number;differentUnits?:boolean;wrongCommitment?:boolean;
- badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean}={}){
+ badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean;approvalSetDigest?:string}={}){
  const expiry=opts.expiry??950,expiryWord=hash(expiry);
+ const approved=opts.approvalSetDigest??activation.approvalSetDigest;
  const reader=(sourceId:string):BaseSettlementReader=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getBlockByNumber'){
@@ -45,23 +52,23 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;differentUnits?:boolea
     return hash(opts.incomplete?2:3);
    }
    assert.equal(call.to,deployment.controller);
-   return opts.wrongCommitment&&call.data==='0x3c2b3f54'?hash(666):bindings.get(call.data);
+   return call.data==='0x3c2b3f54'?opts.wrongCommitment?hash(666):approved:bindings.get(call.data);
   }
   assert.equal(method,'eth_getTransactionReceipt');
   const tx=params[0],isLaunch=tx===activation.transactionHash,n=isLaunch?11:opts.payoutBlock??12;
   const identity={transactionHash:tx,blockNumber:quantity(n),blockHash:hash(n)};
   const log=(i:number,address:string,topics:string[],data:string)=>({...identity,logIndex:quantity(i),address,topics,data,removed:false});
   const units=hash(opts.differentUnits&&sourceId==='second'?101:100),recipient=addrWord(address(50));
-  const payload='f5a8fbfb'+activation.approvalSetDigest.slice(2)+expiryWord.slice(2);
+  const payload='f5a8fbfb'+approved.slice(2)+expiryWord.slice(2);
   const executionData=addrWord(deployment.controller)+[opts.badExecutionData?1:0,96,68].map(n=>hash(n).slice(2)).join('')+payload.padEnd(192,'0');
   return {...identity,status:'0x1',logs:isLaunch?
-   [log(2,deployment.controller,['0x5926150a0070f9d523bfbd0d8ad9be3d6806e99f6636adbc8e05ec4828593a9b',activation.approvalSetDigest],
+   [log(2,deployment.controller,['0x5926150a0070f9d523bfbd0d8ad9be3d6806e99f6636adbc8e05ec4828593a9b',approved],
     opts.wrongExpiry?hash(expiry+1):expiryWord),log(3,authority,['0xc2617efa69bab66782fa219543714338489c4e9e178271560a91b82c3f612b58',
      opts.badOperation?hash(52):activation.operationId,hash(0)],executionData)]:
    [log(3,deployment.master,[autonomousTopics.transfer,addrWord(deployment.claims),recipient],units),
     log(4,deployment.claims,[autonomousTopics.claim,recipient],units)]};
  }});
- return {deployment,contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...activation,authorizationExpiresAt:String(expiry)},receipt,
+ return {deployment,contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...activation,approvalSetDigest:approved,authorizationExpiresAt:String(expiry)},receipt,
   first:reader('first'),second:reader('second'),nowSeconds:940};
 }
 
@@ -89,4 +96,107 @@ test('allowing Base receipt observations does not allow the database writer to s
  const f=fixture(),unused={} as Pool;
  for(const role of ['maintenance','scoped'] as const)
   assert.throws(()=>new AutonomousSettlement(unused,f.first,f.second,f.deployment,role),/mainnet database writes are disabled/);
+});
+
+async function admittedFixture(){
+ const releaseKeys=generateKeyPairSync('ed25519'),writerKeys=generateKeyPairSync('ed25519');
+ const authority=(pair:typeof releaseKeys,id:string,roles:readonly string[])=>Buffer.from(JSON.stringify([
+  {id,principalId:id,roles,publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}),revoked:false},
+ ]));
+ const launchTrustBytes=authority(releaseKeys,'launch-owner',gates),writerTrustBytes=authority(writerKeys,'writer-owner',['operations']);
+ const release:Deployment={mode:'public-live',chainId:'8453',projectId:'orio-spc-3-prod',
+  releaseDigest:'a'.repeat(64),contractSetDigest:sha(runtimeManifest)};
+ const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('exact evidence '+g)]));
+ const approvals=gates.map(gate=>{
+  const body={...release,gate,signerId:'launch-owner',issuedAt:910000,expiresAt:950000,evidenceDigest:sha(gateEvidence[gate]!)};
+  return {...body,signature:sign(null,approvalBytes(body),releaseKeys.privateKey).toString('base64')};
+ });
+ const expectedLaunchTrustDigest=sha(launchTrustBytes),expectedWriterTrustDigest=sha(writerTrustBytes);
+ const {approvalSetDigest}=verifyBaseActivationApprovalSet({deployment:release,approvals,gateEvidence,
+  trustRegistryBytes:launchTrustBytes,expectedTrustDigest:expectedLaunchTrustDigest,evaluatedAtMs:911000});
+ const observed=fixture({approvalSetDigest});
+ const result=await verifyActivatedBaseDeployment(observed);
+ const activationArchiveBytes=Buffer.from(JSON.stringify({deployment,contractSetDigest:release.contractSetDigest,activation:observed.activation}));
+ const p:BaseLedgerAdmission={
+  schemaVersion:1,purpose:'BASE_LEDGER_INSTALL',chainId:'8453',projectId:release.projectId,releaseDigest:release.releaseDigest,
+  contractSetDigest:release.contractSetDigest,activationArchiveSha256:sha(activationArchiveBytes),
+  finalizedActivationDigest:gasDigest(result.activation),approvalSetDigest,writerTrustDigest:expectedWriterTrustDigest,
+  authorizationId:'b'.repeat(64),signerId:'writer-owner',issuedAt:959000,expiresAt:965000,
+  databaseArn:'arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod',databaseResourceId:'db-ABC123DEF456',
+  databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',databaseName:'orio_base_ledger',databaseLogin:'orio_base_ledger_worker',
+  functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod:4',
+  executionRoleArn:'arn:aws:iam::720232346199:role/orio-base-ledger-runtime',
+  codeSha256Base64:Buffer.alloc(32,1).toString('base64'),providers:['first','second'],
+ };
+ const signed=(payload:BaseLedgerAdmission=p)=>({payload,signature:sign(null,baseLedgerAdmissionBytes(payload),writerKeys.privateKey).toString('base64')});
+ const input={permit:signed(),writerTrustBytes,expectedWriterTrustDigest,deployment:release,approvals,gateEvidence,launchTrustBytes,
+  expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,first:observed.first,second:observed.second,clock:()=>960000};
+ return {input,p,signed,authority,writerKeys};
+}
+test('production ledger installation pins a finalized historical launch and a distinct current signed scope without writing',async()=>{
+ const {input,p}=await admittedFixture();
+ const result=await verifyBaseLedgerAdmission(input);
+ assert.equal(result.authorizationId,p.authorizationId);
+ assert.equal(result.scope.functionVersionArn,p.functionVersionArn);
+ assert.deepEqual(result.cursor,{blockNumber:'11',logIndex:'2',blockHash:hash(11)});
+ assert.equal(result.awsReadbackRequired,true);
+ assert.equal(result.authorizationConsumed,false);
+ assert.equal(result.ledgerPosted,false);
+ assert.equal(result.financialExecutionEnabled,false);
+});
+test('paused readback requires the exact physical RDS identity, immutable Lambda and zero concurrency',async()=>{
+ const {input,p}=await admittedFixture(),admission=await verifyBaseLedgerAdmission(input);
+ const readback={
+  observedAt:960000,identity:{Account:'720232346199'},
+  rds:{DBInstances:[{DBInstanceArn:p.databaseArn,DbiResourceId:p.databaseResourceId,Engine:'postgres',
+   DBInstanceStatus:'available',DBName:p.databaseName,PubliclyAccessible:false,StorageEncrypted:true,IAMDatabaseAuthenticationEnabled:true,
+   Endpoint:{Address:p.databaseHost,Port:5432},DBSubnetGroup:{VpcId:'vpc-123abcde'}}]},
+  function:{FunctionArn:p.functionVersionArn,CodeSha256:p.codeSha256Base64,Role:p.executionRoleArn,State:'Active',LastUpdateStatus:'Successful',
+   VpcConfig:{VpcId:'vpc-123abcde',SubnetIds:['subnet-123abcde'],SecurityGroupIds:['sg-123abcde']},Environment:{Variables:{
+    ORIO_LEDGER_MODE:'BASE_LEDGER_PAUSED',ORIO_DATABASE_HOST:p.databaseHost,ORIO_DATABASE_NAME:p.databaseName,
+    ORIO_DATABASE_USER:p.databaseLogin,ORIO_LEDGER_INSTALL_AUTHORIZATION_ID:p.authorizationId,
+   }}},concurrency:{ReservedConcurrentExecutions:0},
+ };
+ const result=verifyPausedBaseLedgerAwsReadback(admission,readback,960001);
+ assert.equal(result.status,'PAUSED_BASE_LEDGER_TARGET_MATCHED');
+ assert.equal(result.policyAuditRequired,true);
+ assert.equal(result.authorizationConsumed,false);
+ for(const corrupt of [
+  (r:typeof readback)=>{r.rds.DBInstances[0]!.DbiResourceId='db-RESTORECOPY';},
+  (r:typeof readback)=>{r.rds.DBInstances[0]!.PubliclyAccessible=true;},
+  (r:typeof readback)=>{r.rds.DBInstances[0]!.DBSubnetGroup.VpcId='vpc-ffff0000';},
+  (r:typeof readback)=>{r.function.Role+='-other';},
+  (r:typeof readback)=>{r.function.CodeSha256=Buffer.alloc(32,2).toString('base64');},
+  (r:typeof readback)=>{r.function.Environment.Variables.ORIO_LEDGER_INSTALL_AUTHORIZATION_ID='c'.repeat(64);},
+  (r:typeof readback)=>{Object.assign(r.function.Environment.Variables,{PGPASSWORD:'synthetic-rejected'});},
+  (r:typeof readback)=>{r.concurrency.ReservedConcurrentExecutions=1;},
+ ]){
+  const changed=structuredClone(readback);corrupt(changed);
+  assert.throws(()=>verifyPausedBaseLedgerAwsReadback(admission,changed,960001),/signed scope|paused worker/);
+ }
+ assert.throws(()=>verifyPausedBaseLedgerAwsReadback(admission,readback,965000),/permit expired/);
+});
+test('ledger installation denies modified package, mutable ARN, other database, wrong approval, revoked signer and expiry',async()=>{
+ const {input,p,signed,authority,writerKeys}=await admittedFixture();
+ let unexpectedRpc=0;
+ const guarded={...input,first:{sourceId:input.first.sourceId,async request(){unexpectedRpc++;throw Error('Untrusted request');}}};
+ await assert.rejects(verifyBaseLedgerAdmission({...guarded,permit:{...input.permit,payload:{...p,
+  codeSha256Base64:Buffer.alloc(32,2).toString('base64')}}}),/signature/);
+ assert.equal(unexpectedRpc,0);
+ for(const fields of [{functionVersionArn:p.functionVersionArn.replace(/4$/,'$LATEST')},
+   {databaseHost:'existing-production.abc123.us-east-1.rds.amazonaws.com'},{databaseName:'orio_control'},
+   {expiresAt:p.issuedAt+86_400_001}])
+  await assert.rejects(verifyBaseLedgerAdmission({...input,permit:signed({...p,...fields})}),/Invalid or expired/);
+ await assert.rejects(verifyBaseLedgerAdmission({...input,permit:signed({...p,finalizedActivationDigest:'c'.repeat(64)})}),/does not match/);
+ await assert.rejects(verifyBaseLedgerAdmission({...input,expectedWriterTrustDigest:'d'.repeat(64)}),/Untrusted installation/);
+ const wrongRole=authority(writerKeys,'writer-owner',['legal']);
+ await assert.rejects(verifyBaseLedgerAdmission({...input,writerTrustBytes:wrongRole,expectedWriterTrustDigest:sha(wrongRole),
+  permit:signed({...p,writerTrustDigest:sha(wrongRole)})}),/No authorized/);
+ const revoked=Buffer.from(input.writerTrustBytes.toString().replace('"revoked":false','"revoked":true'));
+ await assert.rejects(verifyBaseLedgerAdmission({...input,writerTrustBytes:revoked,expectedWriterTrustDigest:sha(revoked),
+  permit:signed({...p,writerTrustDigest:sha(revoked)})}),/No authorized/);
+ await assert.rejects(verifyBaseLedgerAdmission({...input,approvals:input.approvals.slice(1)}),/Exact public launch approvals/);
+ await assert.rejects(verifyBaseLedgerAdmission({...input,activationArchiveBytes:Buffer.concat([input.activationArchiveBytes,Buffer.from('\n')])}),/Untrusted activation archive/);
+ let reads=0;
+ await assert.rejects(verifyBaseLedgerAdmission({...input,clock:()=>reads++===0?960000:965000}),/expired during verification/);
 });

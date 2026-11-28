@@ -66,6 +66,22 @@ The local writer requires the dual-provider, finalized verification of the contr
 
 This exercise uses events emitted by locally compiled contracts with synthetic canonical block anchors. It is not hosted qualification, authority to connect a write-capable importer to live Base, a production checkpoint, or a reserve reconciliation. A production binding, independently qualified providers, verified startup/restore and monitored restart, and authorized infrastructure changes remain necessary.
 
+### Private production ledger installation evidence
+
+The production admission verifier checks the exact historical launch approvals against the finalized activation timestamp and reconstructs the approval-set digest committed by the controller. The installation then needs a separate, currently valid Ed25519 approval from a configured operations approver. The v1 installation permit binds Base, release and contract digests, exact activation archive and finalized activation, ordered provider identities, dedicated database and physical RDS resource, immutable Lambda version and exact code hash, execution role, and a unique authorization ID. The permit is for one proposed installation, not ongoing financial authority; v1 limits its issue-to-expiry interval to at most 24 hours. These are candidate rules for a new dedicated production database, not authority to add privileges to the original ORIO database.
+
+Select the authorization ID before staging. Staging the candidate immutably with that ID allows the signed permit to bind the actual published version afterward; it does not require predicting a version, modifying it after signing, or placing a signature or password in Lambda settings. The proposed target must remain at reserved concurrency zero. Do not stage, fund, or sign a real resource under this document alone.
+
+With exact approvals and independently authenticated, fresh AWS metadata, invoke this read-only report tool from `services/control-foundation`:
+
+```text
+node scripts/verify-base-ledger-admission.ts <private-bundle> <launch-trust-sha256> <writer-trust-sha256> <aws-readback-sha256> <new-private-report.json>
+```
+
+The bundle contains `deployment.json`, `approvals.json`, the five `<gate>.manifest` evidence files, `trust-registry.json`, `ledger-writer-trust.json`, `ledger-install-permit.json`, `activation-archive.json`, `runtime-contracts.json`, and `paused-aws-readback.json`. The last is an operator-collected, private projection with UTC epoch-millisecond `observedAt` and the approved account identity, exact RDS instance, published Lambda configuration, and reserved concurrency. Collect it through an authenticated AWS read-only session, exclude any secrets, and pin its hash independently. The CLI checks correspondence and freshness of the bytes; it does not independently authenticate the AWS response against AWS. RPC requests verify the two finalized launch receipts and positions and cannot submit. Keep inputs and results outside source control.
+
+A matching report is not a role grant, an IAM policy audit, a tested database login, or an authorization consumption receipt. Before hosted use, a separately approved installer must enforce atomic one-time consumption of the ID, verify actual scoped IAM/SQL permissions and TLS identity, and rehearse restart against an independently retained checkpoint. No production writer is installed or enabled by this verifier.
+
 ### Unsigned mainnet feed update preparation
 
 `base-reserve-feed-update.mjs` accepts admitted Base source bindings and an authenticated provider response through a private caller, not a browser quote. The Chainlink candidate decodes the v3 body only as a preliminary freshness/feed filter, preserves the full envelope for the adapter's verifier, and proposes zero transaction value only in admitted subscription mode. The Pyth candidate accepts one configured feed, filters stale or imprecise display metadata, and binds an exact single-update payload to a two-provider `getUpdateFee` quote at the same recent canonical block. The dedicated HTTP reader permits only that read call on the configured contract and rejects value, other targets, state overrides and submission. [Chainlink Streams verification](https://docs.chain.link/data-streams/tutorials/evm-onchain-report-verification) · [Pyth Core update and fee flow](https://docs.pyth.network/pro/use-prices-on-blockchain/evm)

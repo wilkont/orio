@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ReserveReader } from './chain-rpc.ts';
-import { approvalBytes, evaluateRelease, gates } from './release.ts';
-import type { Approval, Deployment } from './release.ts';
+import type { Deployment } from './release.ts';
+import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
 import { verifyRuntimeContractEvidence } from './runtime-contract-evidence.ts';
 import { chainObject } from './chain-evidence.ts';
 
@@ -52,15 +52,9 @@ export async function prepareBaseActivation(input:{
       !digestWord.test(request.expectedOperationId)||request.expectedOperationId==='0x'+zero)))
     throw Error('Invalid timelock draft request');
   const now=clock();
-  if (deployment?.mode!=='public-live'||deployment.chainId!=='8453'||
-      !Buffer.isBuffer(trustRegistryBytes)||!trustRegistryBytes.length||trustRegistryBytes.length>1_048_576||
-      sha256(trustRegistryBytes)!==expectedTrustDigest) throw Error('Unapproved trust registry or release scope');
-  const trust:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(trustRegistryBytes));
-  if (!evaluateRelease(deployment,approvals,trust,now,gateEvidence).financialEnabled) throw Error('Exact public launch approvals are not valid');
+  const {approvalSetDigest,earliestExpiryMs:earliestExpiry}=verifyBaseActivationApprovalSet({deployment,approvals,
+    gateEvidence,trustRegistryBytes,expectedTrustDigest,evaluatedAtMs:now});
   const gasPolicy=readyGasPolicy((gateEvidence as {operations:Buffer}).operations);
-  const byGate=new Map((approvals as Approval[]).map(approval=>[approval.gate,approval]));
-  const ordered=gates.map(gate=>byGate.get(gate)!);
-  const earliestExpiry=Math.min(...ordered.map(approval=>approval.expiresAt));
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
   const runtime=await verifyRuntimeContractEvidence(deployment,runtimeManifest,first,second,Math.floor(now/1000));
@@ -117,10 +111,6 @@ export async function prepareBaseActivation(input:{
   const price=BigInt('0x'+approval.slice(0,64));
   if (approval.slice(64)!==word(1n)||price<995n*10n**33n||price>1005n*10n**33n) throw Error('Oracle did not allow issuance at the checkpoint');
   const delay=BigInt('0x'+delayWord);
-  const approvalSetDigest='0x'+sha256(Buffer.from(JSON.stringify([
-    'ORIO-SPC-PUBLIC-ACTIVATION/v1',expectedTrustDigest,
-    ordered.map(approval=>[approvalBytes(approval).toString('base64'),approval.signature]),
-  ])));
   const calldata='0xf5a8fbfb'+approvalSetDigest.slice(2)+word(expiry);
   const observedTime=BigInt(runtime.blockTimestamp);
   let timelockDraft;
