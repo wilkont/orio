@@ -28,10 +28,8 @@ CREATE FUNCTION orio_autonomous.base_release_binding() RETURNS TABLE (
  deployment_id text,contract_set_digest text,activation_digest text
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
- SELECT b.deployment_id,b.contract_set_digest,b.activation_digest FROM orio_autonomous.base_import_bindings b
- JOIN orio_autonomous.deployments d ON d.id=b.deployment_id
- WHERE current_database()='orio_base_ledger_qualification' AND b.login_role=session_user
-   AND session_user='orio_base_ledger_worker' AND d.configuration->>'chainId'='8453'
+ -- Inert until the separate installer schema supplies a consumption receipt.
+ SELECT NULL::text,NULL::text,NULL::text WHERE false
 $$;
 CREATE TABLE orio_autonomous.base_import_accounts (
   deployment_id text NOT NULL REFERENCES orio_autonomous.deployments(id),

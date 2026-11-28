@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
+import { prepareBaseLedgerInstallCommand, verifyBaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { HttpsBaseSettlementReader, parseRpcHeaders } from '../src/chain-rpc.ts';
 import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
 
@@ -42,12 +42,11 @@ if(process.argv.length!==7||!bundle||!expectedLaunchTrustDigest||!hash.test(expe
    object('approvals.json'),load('trust-registry.json'),load('activation-archive.json'),load('runtime-contracts.json'),
    Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),load('paused-aws-readback.json')]);
  if(createHash('sha256').update(awsReadbackBytes).digest('hex')!==expectedReadbackDigest)throw Error('AWS observation archive changed');
- const awsReadback:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(awsReadbackBytes));
  const admission=await verifyBaseLedgerAdmission({permit,writerTrustBytes,expectedWriterTrustDigest,deployment,approvals,
   gateEvidence:Object.fromEntries(entries),launchTrustBytes,expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,
   first:reader('FIRST'),second:reader('SECOND')});
- const pausedTarget=verifyPausedBaseLedgerAwsReadback(admission,awsReadback);
- await writeFile(report,JSON.stringify({admission,pausedTarget,readbackSha256:expectedReadbackDigest},null,2)+'\n',{flag:'wx',mode:0o600});
+ const installation=prepareBaseLedgerInstallCommand(admission,awsReadbackBytes,expectedReadbackDigest);
+ await writeFile(report,JSON.stringify({admission,installation},null,2)+'\n',{flag:'wx',mode:0o600});
  console.log('Signed installation scope and paused AWS readback verified. No installation or ledger write occurred.');
 }catch{
  console.error('No installation report created: verify the signed scope, private evidence, providers, and paused AWS readback.');

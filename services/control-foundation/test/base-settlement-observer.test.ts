@@ -8,7 +8,7 @@ import { AutonomousSettlement } from '../src/autonomous-settlement.ts';
 import { autonomousTopics } from '../src/finalized-autonomous.ts';
 import type { AutonomousDeployment } from '../src/finalized-autonomous.ts';
 import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
-import { baseLedgerAdmissionBytes, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
+import { baseLedgerAdmissionBytes, prepareBaseLedgerInstallCommand, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
 import type { BaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { approvalBytes, gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
@@ -161,6 +161,18 @@ test('paused readback requires the exact physical RDS identity, immutable Lambda
  assert.equal(result.status,'PAUSED_BASE_LEDGER_TARGET_MATCHED');
  assert.equal(result.policyAuditRequired,true);
  assert.equal(result.authorizationConsumed,false);
+ const readbackBytes=Buffer.from(JSON.stringify(readback));
+ const plan=prepareBaseLedgerInstallCommand(admission,readbackBytes,sha(readbackBytes),960001);
+ assert.equal(plan.command.installer,'orio_base_ledger_install_worker');
+ assert.equal(plan.command.readbackDigest,sha(readbackBytes));
+ assert.equal(plan.command.deploymentId,deployment.id);
+ assert.equal(plan.command.activationBlock,'11');
+ assert.equal(plan.command.initialState.supplyAtoms,'0');
+ assert.equal(plan.command.readbackObservedAtMs,readback.observedAt);
+ assert.equal(plan.command.issuedAtMs,p.issuedAt);
+ assert.equal(plan.command.expiresAtMs,p.expiresAt);
+ assert.equal(plan.installationAuthorizedByTool,false);
+ assert.throws(()=>prepareBaseLedgerInstallCommand(admission,readbackBytes,'d'.repeat(64),960001),/archive changed/);
  for(const corrupt of [
   (r:typeof readback)=>{r.rds.DBInstances[0]!.DbiResourceId='db-RESTORECOPY';},
   (r:typeof readback)=>{r.rds.DBInstances[0]!.PubliclyAccessible=true;},

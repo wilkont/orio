@@ -5,6 +5,7 @@ import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts
 import { verifyActivatedBaseDeployment } from './base-settlement-observer.ts';
 import type { ActivatedBaseEvidenceInput, BaseSettlementReader } from './base-settlement-observer.ts';
 import type { Deployment } from './release.ts';
+import { initialMonetaryState } from './monetary-engine.ts';
 
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const hex=/^[a-f0-9]{64}(?![\s\S])/;
@@ -108,14 +109,33 @@ export async function verifyBaseLedgerAdmission(input:{
  const finished=clock();
  if(!Number.isSafeInteger(finished)||finished<now||finished>=permit.expiresAt)throw Error('Installation approval expired during verification');
  return {status:'SIGNED_BASE_LEDGER_INSTALLATION_VERIFIED' as const,authorizationId:permit.authorizationId,
-  authorizationDigest:sha(Buffer.concat([message,signature])),expiresAt:permit.expiresAt,releaseDigest:permit.releaseDigest,
+  authorizationDigest:sha(Buffer.concat([message,signature])),issuedAt:permit.issuedAt,expiresAt:permit.expiresAt,releaseDigest:permit.releaseDigest,
   contractSetDigest:permit.contractSetDigest,activationDigest:permit.finalizedActivationDigest,
+  configuration:observed.configuration,
   cursor:{blockNumber:observed.activation.blockNumber,logIndex:observed.activation.logIndex,blockHash:observed.activation.blockHash},
   scope:{databaseArn:permit.databaseArn,databaseResourceId:permit.databaseResourceId,databaseHost:permit.databaseHost,
    databaseName:permit.databaseName,databaseLogin:permit.databaseLogin,functionVersionArn:permit.functionVersionArn,
    executionRoleArn:permit.executionRoleArn,
    codeSha256Base64:permit.codeSha256Base64,providers:permit.providers},
   awsReadbackRequired:true,authorizationConsumed:false,financialExecutionEnabled:false,ledgerPosted:false};
+}
+
+/** Translate verified evidence into the fixed staging row without touching PostgreSQL.
+ * Call only with an in-memory verified admission and an independently pinned readback. */
+export function prepareBaseLedgerInstallCommand(admission:Awaited<ReturnType<typeof verifyBaseLedgerAdmission>>,
+ bytes:Buffer,expectedReadbackDigest:string,now=Date.now()){
+ if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>maxDocument||sha(bytes)!==expectedReadbackDigest)
+  throw Error('AWS observation archive changed');
+ const pausedTarget=verifyPausedBaseLedgerAwsReadback(admission,json(bytes),now);
+ const configuration=structuredClone(admission.configuration);
+ const initialState=initialMonetaryState(`erc20:8453:${configuration.master}`,'autonomous:fixed-master',configuration.masterDecimals);
+ return {pausedTarget,readbackSha256:expectedReadbackDigest,command:{
+   installer:'orio_base_ledger_install_worker',authorizationId:admission.authorizationId,
+   authorizationDigest:admission.authorizationDigest,readbackDigest:expectedReadbackDigest, deploymentId:configuration.id,
+   contractSetDigest:admission.contractSetDigest,activationDigest:admission.activationDigest,configuration,initialState,
+   activationBlock:admission.cursor.blockNumber,activationLog:admission.cursor.logIndex,
+   readbackObservedAtMs:pausedTarget.observedAt,issuedAtMs:admission.issuedAt,expiresAtMs:admission.expiresAt,
+  },installationAuthorizedByTool:false as const,authorizationConsumed:false as const,financialExecutionEnabled:false as const};
 }
 
 /** Inspect freshly collected AWS metadata. This does not prove the IAM policy,
