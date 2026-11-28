@@ -47,9 +47,10 @@ const artifacts = Object.keys(compiled).filter(path => path.startsWith('src/')).
   })));
 const report = {
   schemaVersion: 1,
-  purpose: 'Autonomous settlement qualification source and bytecode inventory',
+  purpose: 'Autonomous settlement qualification and inactive Base controller source and bytecode inventory',
   compiler: solc.version(),
   candidateNetworks: ['84532', '31337'],
+  inactiveMainnetArtifact: { chainId: '8453', contract: 'ORIOBaseLaunchController', issuanceInitiallyEnabled: false },
   productionQualified: false,
   financialExecutionEnabled: false,
   releaseDigest: sha256(JSON.stringify(sourceDigests)),

@@ -11,11 +11,11 @@ import {ORIORuleReserveOracle, ORIOPriceRound} from "./ORIORuleReserveOracle.sol
 import {ORIOWithdrawalClaims} from "./ORIOWithdrawalClaims.sol";
 import {ORIOAutonomousLocks} from "./ORIOAutonomousLocks.sol";
 
-/// @notice Separate qualification controller for protocol-only redemption access.
+/// @notice Shared monetary execution for protocol-only redemption access.
 /// No operator/valuation-signing key, governance pause, upgrade or reserve sweep.
-/// @dev Fixed master and immutable feeds. Mainnet/migration/provider admission and
-/// production gas abstraction remain separate qualification work; no live switch.
-contract ORIOAutonomousController is ReentrancyGuard {
+/// @dev Fixed master and immutable feeds. Network admission and initial issuance
+/// authorization are selected by the concrete controller constructor.
+abstract contract ORIOAutonomousControllerCore is ReentrancyGuard {
     uint256 public constant USD36 = 1e36;
     uint256 public constant MAX_REQUESTS = 64;
     bytes32 public constant POLICY_ID = keccak256("orio-final-monetary-2026-11-13-v1");
@@ -61,7 +61,6 @@ contract ORIOAutonomousController is ReentrancyGuard {
     mapping(bytes32 => bool) public usedPurchases;
 
     constructor(IERC20Metadata asset, ORIOPriceRound sourceA, ORIOPriceRound sourceB, address company, uint48 period) {
-        require(block.chainid == 84532 || block.chainid == 31337, "Qualification networks only");
         require(address(asset).code.length > 0 && asset.decimals() <= 18 && company != address(0)
             && company != address(this) && period > 0 && period <= 300, "Invalid autonomous configuration");
         master = asset; companyRecipient = company; unitScale = 10 ** (18 - asset.decimals());
@@ -82,6 +81,7 @@ contract ORIOAutonomousController is ReentrancyGuard {
             r.requestId, r.epochId, r.owner, r.recipient, r.atoms, r.minimumPayout, r.nonce, r.deadline))));
     }
     function purchase(bytes32 operationId, uint256 expectedVersion, uint256 gross, uint256 minimumMinted) external nonReentrant {
+        _requireIssuance();
         require(activeEpoch.id == 0 && phase != Phase.ZERO_SUPPLY_PENDING && expectedVersion == stateVersion
             && operationId != bytes32(0) && !usedPurchases[operationId], "Stale or unavailable purchase");
         emit AutonomousStart(stateVersion);
@@ -98,6 +98,7 @@ contract ORIOAutonomousController is ReentrancyGuard {
         emit PurchaseSettled(operationId,msg.sender,gross,fee,company,minted);
         _checkpoint(0,operationId,usd);
     }
+    function _requireIssuance() internal view virtual {}
     function enqueue(Withdrawal calldata r, bytes calldata signature) external nonReentrant {
         uint256 id = currentEpochId(); uint48 close = origin + uint48(id * admissionSeconds);
         require(phase == Phase.ACTIVE && r.epochId == id && (activeEpoch.id == 0 || activeEpoch.id == id)
@@ -223,5 +224,13 @@ contract ORIOAutonomousController is ReentrancyGuard {
     function _solvent(uint256 unitValue) private view {
         require(vault.reserveUnits() * unitValue >= currency.totalSupply() * referencePriceUsd36 + roundingUsd54, "Reserve impairment");
         require(master.balanceOf(address(vault)) >= vault.reserveUnits() + vault.companyFees(address(master)), "Reserve custody mismatch");
+    }
+}
+
+/// @notice Existing Sepolia/local controller surface; it cannot target Base mainnet.
+contract ORIOAutonomousController is ORIOAutonomousControllerCore {
+    constructor(IERC20Metadata asset, ORIOPriceRound sourceA, ORIOPriceRound sourceB, address company, uint48 period)
+        ORIOAutonomousControllerCore(asset, sourceA, sourceB, company, period) {
+        require(block.chainid == 84532 || block.chainid == 31337, "Qualification networks only");
     }
 }
