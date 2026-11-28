@@ -60,6 +60,18 @@ For a financial decision supply five files named `legal.manifest`, `security.man
 
 The CLI exits 1 for denied financial release or unreadable evidence; the evidence directory may be omitted for testnet or production-read-only. Authorized signers obtain signing bytes via `approvalBytes` in their secure signing system; production signing keys are never generated here. A signed controlled-live approval cannot activate public-live mode. `financialEnabled` must be checked together with the specific capability at execution time; a successful read-only result must never authorize conversion.
 
+### Deployed runtime evidence
+
+For a deployed release, `contractSetDigest` is the SHA-256 of the exact runtime manifest bytes, not the source candidate's template inventory. Manifest schema: `{schemaVersion:1,chainId:"8453",contracts:[{role,address,runtimeSha256},...]}`, with unique roles and lowercase addresses. `runtimeSha256` hashes decoded Ethereum runtime bytes (not the hex string), with immutable constructor values already resolved. Build the expected manifest from reviewed and independently reconciled deployment evidence, not by trusting whatever bytes a current RPC returns.
+
+```powershell
+node scripts/verify-runtime-contracts.ts manifest.json 8453 <approved-contract-set-digest> new-evidence.json
+```
+
+Supply two independently operated HTTPS providers via `ORIO_RUNTIME_RPC_FIRST` and `ORIO_RUNTIME_RPC_SECOND`, with optional JSON `_HEADERS` variables. The verifier checks each provider's chain ID, agrees a canonical block at the lower finalized height (at most 3,600 seconds old) and requests code at that block by hash. It writes a new proof file only when every listed entry matches on both providers. A separate Base Sepolia evidence run is supported with chain ID 84532 and a separately pinned testnet manifest. There is no transaction or signing capability.
+
+The result is only a proof of listed bytecode. It does not establish set completeness, current configuration, proxy implementation/storage, deployment ownership, or provider independence merely because DNS hosts differ. Before launch, separately reconcile all required dependencies, including child contracts, addresses and immutable bindings, external proxies/implementations and their authorities, plus runtime settings to the approved deployment. Archive those records and the output with the `security.manifest`; a standalone runtime result cannot enable execution.
+
 ## Source references
 
 - Requirements and boundaries: `../../docs/CONTROL_FOUNDATION_SPEC.md`, directive parts 1–3.

@@ -23,6 +23,7 @@ const inputs = [
   control + 'config/initial-master.json', control + 'scripts/bootstrap-autonomous-qualification.ts',
   control + 'scripts/build-valuation-journal-lambda.mjs',
   control + 'scripts/replay-autonomous-qualification.ts',
+  control + 'scripts/verify-runtime-contracts.ts',
   'infrastructure/aws/autonomous-import-qualification-artifacts.json',
   'infrastructure/aws/autonomous-import-qualification-foundation.json',
   'infrastructure/aws/autonomous-import-qualification-worker.json',

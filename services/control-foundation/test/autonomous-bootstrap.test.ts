@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {readFile,readdir} from 'node:fs/promises';
+import {setTimeout as pause} from 'node:timers/promises';
 import {Pool} from 'pg';
 import {auditHostedSchema,auditSchemaInMaintenanceTransaction} from '../src/schema-audit.ts';
 import {installAutonomousLedger,reviewedAutonomousSql} from '../src/autonomous-bootstrap.ts';
@@ -50,7 +51,18 @@ test('hash-pinned autonomous schema rehearses atomically, preserves prior record
     (e:unknown)=>e instanceof UpgradeFailure&&e.outcome==='COMMITTED_POSTCHECK_FAILED');
    assert.equal((await client.query('SELECT count(*)::text AS n FROM orio_autonomous.deployments')).rows[0].n,'0');
   }finally{client.release();}
- }finally{if(pool)await pool.end();if(created)await root.query('DROP DATABASE '+name+' WITH (FORCE)');await root.query('DROP ROLE IF EXISTS '+runtime);await root.end();}
+ }finally{
+  try{
+   if(pool)await pool.end();
+   if(created){
+    // pg-pool can resolve end() before its sockets have finished closing.
+    // Avoid force-terminating those connections during normal fixture teardown.
+    for(let attempt=0;;attempt++)try{await root.query('DROP DATABASE '+name);break;}
+    catch(error){if((error as {code?:string}).code!=='55006'||attempt===4)throw error;await pause(100);}
+   }
+   await root.query('DROP ROLE IF EXISTS '+runtime);
+  }finally{await root.end();}
+ }
 });
 test('autonomous rehearsal refuses changed SQL before acquiring credentials or a database connection',async()=>{
  await assert.rejects(reviewedAutonomousSql(async()=> 'BEGIN; DROP SCHEMA orio_ledger CASCADE; COMMIT;'),/Unreviewed/);
