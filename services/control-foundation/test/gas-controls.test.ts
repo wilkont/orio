@@ -10,6 +10,8 @@ import { quoteGas } from '../src/gas-policy.ts';
 import type { GasCost, GasQuote } from '../src/gas-policy.ts';
 import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base-final-fee.ts';
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
+import { gasDigest } from '../src/gas-policy.ts';
+import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
 
 const rootUrl = new URL(process.env.ORIO_TEST_DATABASE_URL ?? 'about:blank');
 if (!['127.0.0.1', 'localhost'].includes(rootUrl.hostname) || rootUrl.pathname !== '/orio_test')
@@ -148,7 +150,7 @@ test('disposable Base gas closer gives a bound worker exactly one idempotent clo
  await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
  await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,'0x'+'d'.repeat(64));
  await controls.bindExecution(q.transactionId,input.operationId,prepared,proof.cost.executionRef,signed);
- const password='fixture-'+randomUUID(),roles=['orio_base_gas_bound_fixture','orio_base_gas_unbound_fixture'] as const;
+ const password='fixture-'+randomUUID(),roles=['orio_base_gas_worker','orio_base_gas_unbound_fixture'] as const;
  const root=new Pool({connectionString:rootUrl.href}),workers:Pool[]=[];
  try{
   for(const role of roles){
@@ -170,6 +172,9 @@ test('disposable Base gas closer gives a bound worker exactly one idempotent clo
   const same=await Promise.all([bound!.query(command),bound!.query(command)]);
   assert.deepEqual(same[0]!.rows[0].result,{...proof.projection,status:'SETTLED'});
   assert.deepEqual(same[0]!.rows,same[1]!.rows);
+  const entry=createBaseGasCloseHandler(()=>bound!.connect());
+  assert.deepEqual(await entry({action:'close-bound-qualification'}),{ok:true,scope:'DISPOSABLE_BASE_GAS_QUALIFICATION',
+   closureDigest:gasDigest(same[0]!.rows[0].result),financialExecutionEnabled:false});
   assert.equal(await balance(ledger,a.prepaid),'9180');assert.equal(await balance(ledger,a.ethAvailable),'9180');
   assert.equal((await ledger.verify()).head.sequence,'4');assert.equal((await ledger.verify()).ok,true);
  }finally{

@@ -1,0 +1,103 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Paused private Base gas closure qualification worker; no original database or financial activation",
+  "Parameters": {
+    "DatabaseId": { "Type": "String", "AllowedPattern": "db-[A-Z0-9]+" },
+    "DatabaseHost": { "Type": "String", "AllowedPattern": "orio-base-gas-close-q1\\.[a-z0-9]+\\.us-east-1\\.rds\\.amazonaws\\.com" },
+    "Subnet": { "Type": "AWS::EC2::Subnet::Id" },
+    "VpcId": { "Type": "AWS::EC2::VPC::Id" },
+    "DatabaseGroup": { "Type": "AWS::EC2::SecurityGroup::Id" },
+    "CodeBucket": { "Type": "String", "AllowedPattern": "orio-base-gas-close-artifacts-720232346199-q1" },
+    "CodeKey": { "Type": "String", "AllowedPattern": "base-gas-close/[a-f0-9]{64}\\.zip" },
+    "CodeVersion": { "Type": "String", "MinLength": 1 },
+    "CodeSha256": { "Type": "String", "AllowedPattern": "[A-Za-z0-9+/]{43}=" }
+  },
+  "Conditions": {
+    "Target": { "Fn::And": [
+      { "Fn::Equals": [ { "Ref": "AWS::AccountId" }, "720232346199" ] },
+      { "Fn::Equals": [ { "Ref": "AWS::Region" }, "us-east-1" ] }
+    ] }
+  },
+  "Resources": {
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Condition": "Target",
+      "Properties": { "LogGroupName": "/aws/lambda/orio-base-gas-close-q1", "RetentionInDays": 1 }
+    },
+    "WorkerGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Condition": "Target",
+      "Properties": {
+        "GroupDescription": "Bound gas qualification; egress only to isolated PostgreSQL",
+        "VpcId": { "Ref": "VpcId" },
+        "SecurityGroupEgress": [{ "IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432,
+          "DestinationSecurityGroupId": { "Ref": "DatabaseGroup" } }]
+      }
+    },
+    "DatabaseIngress": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Condition": "Target",
+      "Properties": { "GroupId": { "Ref": "DatabaseGroup" }, "IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432,
+        "SourceSecurityGroupId": { "Ref": "WorkerGroup" } }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "Target",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [ { "Effect": "Allow", "Principal": { "Service": "lambda.amazonaws.com" }, "Action": "sts:AssumeRole" } ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "OneQualificationDatabaseLogin",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                { "Effect": "Allow", "Action": "rds-db:connect", "Resource": { "Fn::Sub": "arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseId}/orio_base_gas_worker" } },
+                { "Effect": "Allow", "Action": ["logs:CreateLogStream","logs:PutLogEvents"], "Resource": "arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-gas-close-q1:log-stream:*" },
+                {
+                  "Effect": "Allow",
+                  "Action": ["ec2:CreateNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DeleteNetworkInterface","ec2:AssignPrivateIpAddresses","ec2:UnassignPrivateIpAddresses"],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Deny",
+                  "Action": ["ec2:CreateNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DeleteNetworkInterface","ec2:AssignPrivateIpAddresses","ec2:UnassignPrivateIpAddresses"],
+                  "Resource": "*",
+                  "Condition": { "ArnEquals": { "lambda:SourceFunctionArn": "arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-q1" } }
+                },
+                { "Effect": "Deny", "Action": ["kms:Sign","secretsmanager:GetSecretValue","rds-data:*","lambda:InvokeFunction","sts:AssumeRole","iam:*"], "Resource": "*" }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Worker": {
+      "Type": "AWS::Lambda::Function",
+      "Condition": "Target",
+      "DependsOn": "Logs",
+      "Properties": {
+        "FunctionName": "orio-base-gas-close-q1",
+        "Role": { "Fn::GetAtt": ["Role","Arn"] },
+        "Runtime": "nodejs24.x",
+        "Handler": "src/base-gas-close-lambda-entry.handler",
+        "MemorySize": 256,
+        "Timeout": 20,
+        "ReservedConcurrentExecutions": 0,
+        "Code": { "S3Bucket": { "Ref": "CodeBucket" }, "S3Key": { "Ref": "CodeKey" }, "S3ObjectVersion": { "Ref": "CodeVersion" } },
+        "VpcConfig": { "SubnetIds": [{ "Ref": "Subnet" }], "SecurityGroupIds": [{ "Ref": "WorkerGroup" }] },
+        "Environment": { "Variables": {
+          "ORIO_GAS_CLOSE_MODE": "SCOPED_BASE_GAS_QUALIFICATION_IAM", "ORIO_DATABASE_NAME": "orio_base_gas_qualification",
+          "ORIO_DATABASE_USER": "orio_base_gas_worker", "ORIO_DATABASE_HOST": { "Ref": "DatabaseHost" }
+        } }
+      }
+    },
+    "Version": {
+      "Type": "AWS::Lambda::Version",
+      "Condition": "Target",
+      "Properties": { "FunctionName": { "Ref": "Worker" }, "CodeSha256": { "Ref": "CodeSha256" } }
+    }
+  }
+}

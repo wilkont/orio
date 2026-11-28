@@ -31,6 +31,7 @@ const inputs = [
   'infrastructure/aws/autonomous-import-qualification-artifacts.json',
   'infrastructure/aws/autonomous-import-qualification-foundation.json',
   'infrastructure/aws/autonomous-import-qualification-worker.json',
+  'infrastructure/aws/base-gas-close-qualification-worker.json',
 ];
 const tracked = execFileSync('git', ['ls-files', '-z', '--', ...inputs], { cwd: fileURLToPath(root), encoding: 'utf8' });
 const paths = Array.from(new Set(tracked.split('\0').filter(Boolean))).sort();
