@@ -63,6 +63,8 @@ jobs:
         working-directory: contracts
       - run: npm run test:provider-session
         working-directory: services/control-foundation
+      - run: node --test test/autonomous-replay-qualification.test.ts
+        working-directory: services/control-foundation
       - run: npm run test:local
         working-directory: services/control-foundation
       - run: npm test

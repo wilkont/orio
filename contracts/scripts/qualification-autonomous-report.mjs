@@ -22,6 +22,7 @@ const inputs = [
   control + 'config/approved-monetary-policy.json', control + 'config/approved-reserve-risk-policy.json',
   control + 'config/initial-master.json', control + 'scripts/bootstrap-autonomous-qualification.ts',
   control + 'scripts/build-valuation-journal-lambda.mjs',
+  control + 'scripts/replay-autonomous-qualification.ts',
   'infrastructure/aws/autonomous-import-qualification-artifacts.json',
   'infrastructure/aws/autonomous-import-qualification-foundation.json',
   'infrastructure/aws/autonomous-import-qualification-worker.json',
