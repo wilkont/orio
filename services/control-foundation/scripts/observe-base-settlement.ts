@@ -1,4 +1,5 @@
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { open, writeFile } from 'node:fs/promises';
 import { observeBaseSettlement,verifyObservedBaseSettlement } from '../src/base-settlement-observer.ts';
 import { rehearseBaseAccounting } from '../src/base-shadow-accounting.ts';
@@ -6,13 +7,14 @@ import type { BaseShadowFact } from '../src/base-shadow-accounting.ts';
 import { HttpsBaseSettlementReader,parseRpcHeaders } from '../src/chain-rpc.ts';
 import { maximumRuntimeManifestBytes } from '../src/runtime-contract-evidence.ts';
 
-const [archive,contractSetDigest,manifest,action,transactionHash,logIndex,singleOut]=process.argv.slice(2);
+const [archive,archiveDigest,contractSetDigest,manifest,action,transactionHash,logIndex,singleOut]=process.argv.slice(2);
 const rehearsal=action==='rehearse',out=rehearsal?logIndex:singleOut;
 const single=action==='execution'||action==='payout';
+const digest=/^[a-f0-9]{64}(?![\s\S])/;
 if(!archive?.endsWith('.json')||!manifest?.endsWith('.json')||!out?.endsWith('.json')||
-  !contractSetDigest||!transactionHash||!logIndex||
-  !(single&&process.argv.length===9||rehearsal&&process.argv.length===8&&transactionHash.endsWith('.json'))){
- console.error('Usage: node scripts/observe-base-settlement.ts archive.json approved-contract-set-sha256 runtime-contracts.json (execution|payout tx-hash log-index | rehearse receipts.json) new-proof.json');
+  !archiveDigest||!digest.test(archiveDigest)||!contractSetDigest||!digest.test(contractSetDigest)||!transactionHash||!logIndex||
+  !(single&&process.argv.length===10||rehearsal&&process.argv.length===9&&transactionHash.endsWith('.json'))){
+ console.error('Usage: node scripts/observe-base-settlement.ts archive.json trusted-archive-sha256 approved-contract-set-sha256 runtime-contracts.json (execution|payout tx-hash log-index | rehearse receipts.json) new-proof.json');
  process.exitCode=2;
 }else{
  try{
@@ -37,7 +39,9 @@ if(!archive?.endsWith('.json')||!manifest?.endsWith('.json')||!out?.endsWith('.j
    const sourceId=new URL(endpoint).hostname,headers=parseRpcHeaders(process.env[`ORIO_RUNTIME_RPC_${slot}_HEADERS`]);
    return new HttpsBaseSettlementReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
   };
-  const scope=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await read(archive)));
+  const archiveBytes=await read(archive);
+  if(createHash('sha256').update(archiveBytes).digest('hex')!==archiveDigest)throw Error('Untrusted activation archive');
+  const scope=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(archiveBytes));
   if(scope.contractSetDigest!==contractSetDigest)throw Error('Activation archive differs from trusted release');
   const first=reader('FIRST'),second=reader('SECOND');
   const common={deployment:scope.deployment,activation:scope.activation,contractSetDigest,

@@ -49,7 +49,8 @@ class ReadOnlyHttpsRpc {
     this.fetch = fetchImplementation;
   }
 
-  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[], feeObservation=false,pythFeeTarget?:string): Promise<unknown> {
+  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[], feeObservation=false,
+    pythFeeTarget?:string, baseLaunchObservation=false): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -68,7 +69,8 @@ class ReadOnlyHttpsRpc {
       Object.keys(params[0]).sort().join(',')==='data,to'&&target((params[0] as Record<string,unknown>).to)&&
       typeof (params[0] as Record<string,unknown>).data==='string'&&
       (/^0x[0-9a-f]{8}(?:[0-9a-f]{64}){0,4}(?![\s\S])/.test((params[0] as Record<string,unknown>).data as string)||
-       (params[0] as Record<string,unknown>).to===pythFeeTarget&&singlePythFee((params[0] as Record<string,unknown>).data as string))&&pinned(params[1]);
+       (params[0] as Record<string,unknown>).to===pythFeeTarget&&singlePythFee((params[0] as Record<string,unknown>).data as string)||
+       baseLaunchObservation&&baseLaunchOperationHash((params[0] as Record<string,unknown>).data as string))&&pinned(params[1]);
     const filter=params[0] as Record<string,unknown>|undefined;
     const logs=method==='eth_getLogs'&&params.length===1&&filter!==null&&typeof filter==='object'&&!Array.isArray(filter)&&
       Object.keys(filter).sort().join(',')==='address,fromBlock,toBlock,topics'&&
@@ -114,6 +116,20 @@ class ReadOnlyHttpsRpc {
       throw new Error('Chain RPC request failed');
     }
   }
+}
+
+/** One ABI-shaped TimelockController hashOperation read for the fixed launch call. */
+function baseLaunchOperationHash(data:string):boolean {
+  if(!/^0x8065657f[0-9a-f]{576}(?![\s\S])/.test(data))return false;
+  const fields=data.slice(10).match(/.{64}/g);
+  if(!fields||fields.length!==9)return false;
+  const word=(n:bigint)=>n.toString(16).padStart(64,'0');
+  return /^0{24}[0-9a-f]{40}$/.test(fields[0]!)&&fields[0]!==word(0n)&&fields[1]===word(0n)&&
+    fields[2]===word(160n)&&fields[3]===word(0n)&&fields[4]!==word(0n)&&fields[5]===word(68n)&&
+    /^f5a8fbfb[0-9a-f]{56}$/.test(fields[6]!)&&
+    /^[0-9a-f]{8}0{52}[0-9a-f]{4}$/.test(fields[7]!)&&/^[0-9a-f]{8}0{56}$/.test(fields[8]!)&&
+    BigInt('0x'+fields[6]!.slice(8)+fields[7]!.slice(0,8))!==0n&&
+    BigInt('0x'+fields[7]!.slice(60)+fields[8]!.slice(0,8))!==0n;
 }
 
 function singlePythFee(data:string):boolean{
@@ -172,6 +188,19 @@ export class HttpsReserveReader implements ReserveReader {
   if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call'].includes(method))throw Error('Unsupported read-only reserve RPC request');
   return this.transport.request(method,params);
  }
+}
+
+/** Adds only the fixed activation-operation hash read to canonical reserve observations. */
+export class HttpsBaseLaunchReader implements ReserveReader {
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.transport.sourceId;
+  }
+  async request(method:ReserveMethod,params:unknown[]):Promise<unknown>{
+    if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call'].includes(method))throw Error('Unsupported read-only launch request');
+    return this.transport.request(method,params,false,undefined,true);
+  }
 }
 
 /** Settlement reader deliberately excludes bundler and broadcast methods. */

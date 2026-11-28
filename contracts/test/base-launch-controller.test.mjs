@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createBlock } from '@ethereumjs/block';
-import { Interface, TypedDataEncoder, Wallet, ZeroHash, id, keccak256 } from 'ethers';
+import { Interface, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
@@ -58,7 +58,6 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   return {...entry,signature:sign(null,approvalBytes(entry),keys.privateKey).toString('base64')};
  });
  const blockHash=id('disconnected launch checkpoint');
- const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  let queue=Promise.resolve();
  const reader=sourceId=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
@@ -67,6 +66,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   if(method==='eth_getCode')return bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(params[0])));
   assert.equal(method,'eth_call');
   const call=queue.then(async()=>{
+   const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
    const result=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
     data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
    assert.equal(result.execResult.exceptionError,undefined,params[0].data);
@@ -75,13 +75,13 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   queue=call.then(()=>{},()=>{});
   return call;
  }});
- const preflight=()=>prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
-  runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>now});
+ const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+  runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>Number(f.time())*1000,timelock});
  await assert.rejects(preflight(),/Gas Treasury deposit/);
  ok(await f.call(pm,'deposit',[],f.key,minimumDepositWei));
- const draft=await preflight();
+ const draft=await preflight({stage:'schedule'});
  assert.equal(draft.gasTreasury.depositWei,String(minimumDepositWei));
- return {draft,runtimeManifest,reader};
+ return {draft,runtimeManifest,reader,preflight};
 }
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async()=>{
@@ -119,10 +119,26 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
  ok(await f.call(a,'set',[100_000_000,f.time()]));
  ok(await f.call(b,'set',[100_000_000,f.time()]));
- const {draft,runtimeManifest,reader}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
+ const {draft,runtimeManifest,reader,preflight}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
  const generated=[...controller.api.decodeFunctionData('activateIssuance',draft.calldata)];
  assert.deepEqual(generated,[draft.approvalSetDigest,BigInt(draft.authorizationExpiresAt)]);
- const activated=await f.govern(controller,'activateIssuance',generated);ok(activated);
+ const proposal=draft.timelock;
+ const execute={stage:'execute',expectedOperationId:proposal.operationId};
+ assert.equal(proposal.status,'UNSIGNED_TIMELOCK_SCHEDULE');
+ await assert.rejects(preflight(execute),/not finalized and ready/);
+ const decoded=[...f.authority.api.decodeFunctionData('schedule',proposal.data)];
+ assert.deepEqual(decoded,[getAddress(controller.address),0n,draft.calldata,ZeroHash,proposal.salt,5n]);
+ assert.equal((await f.read(f.authority,'hashOperation',decoded.slice(0,5)))[0],proposal.operationId);
+ ok(await f.transact(proposal.data,proposal.to));
+ await assert.rejects(preflight({stage:'schedule'}),/already known/);
+ await assert.rejects(preflight(execute),/not finalized and ready/);
+ f.advance(5);
+ await assert.rejects(preflight({...execute,expectedOperationId:id('unexpected proposal')}),/unexpected exact timelock operation ID/i);
+ const ready=(await preflight(execute)).timelock;
+ assert.equal(ready.status,'UNSIGNED_TIMELOCK_EXECUTION');
+ assert.equal(ready.observedReadyAt,String(f.time()));
+ const activated=await f.transact(ready.data,ready.to);ok(activated);
+ await assert.rejects(preflight(execute),/fresh inactive/);
  const activationTime=f.time();
  assert.deepEqual([...f.logs(activated,controller).find(log=>log.name==='IssuanceActivated').args],generated);
  rejected(await f.govern(controller,'activateIssuance',argsFor(id('replacement approval'))));
@@ -155,6 +171,9 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
   return {transactionHash,logIndex:String(position)};
  };
  const launch=recordReceipt(activated,2,activationTime,'IssuanceActivated(bytes32,uint48)');
+ const timelockLogIndex=records.get(launch.transactionHash).receipt.logs.findIndex(log=>
+  log.topics[0]===id('CallExecuted(bytes32,uint256,address,uint256,bytes)'));
+ assert.ok(timelockLogIndex>=0);
  const execution=recordReceipt(bought,3,purchaseTime,'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
  const redemption=recordReceipt(settled,4,f.time(),'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
  const payout=recordReceipt(paid,5,f.time(),'PayoutClaimed(address,uint256)');
@@ -171,7 +190,8 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  }});
  const scope={deployment:{id:'base-fixture',chainId:'8453',deploymentBlock:'1',controller:controller.address,
    currency:currency.address,vault,master:masterAddress,claims:payouts.address,companyRecipient:owner.address,masterDecimals:6},
-  contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...launch,approvalSetDigest:draft.approvalSetDigest},
+  contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...launch,approvalSetDigest:draft.approvalSetDigest,
+   operationId:proposal.operationId,timelockLogIndex:String(timelockLogIndex),authorizationExpiresAt:draft.authorizationExpiresAt},
   first:observedReader('vm-provider-one'),second:observedReader('vm-provider-two'),nowSeconds:Number(f.time())};
  const facts=[];
  for(const [action,receipt] of [['execution',execution],['execution',redemption],['payout',payout]]){

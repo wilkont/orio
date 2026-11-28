@@ -18,6 +18,7 @@ const bindings=[
 const operationalRoles=['entry-point','paymaster','wallet-factory'] as const;
 const digestWord=/^0x[0-9a-f]{64}(?![\s\S])/;
 const addressWord=/^0x[0-9a-f]{40}(?![\s\S])/;
+export type BaseTimelockDraftRequest = { stage:'schedule' } | { stage:'execute'; expectedOperationId:string };
 function readyGasPolicy(operations:Buffer) {
   const fail=()=>Error('Signed operations evidence lacks a complete Base Gas Treasury policy');
   let document,gas;
@@ -41,9 +42,15 @@ function readyGasPolicy(operations:Buffer) {
 export async function prepareBaseActivation(input:{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
   expectedTrustDigest:string; runtimeManifest:Buffer; first:ReserveReader; second:ReserveReader; clock?:()=>number;
+  timelock?:BaseTimelockDraftRequest;
 }) {
   const {deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest,runtimeManifest,first,second}=input;
   const clock=input.clock??Date.now;
+  const request=input.timelock;
+  if(request&&(request.stage!=='schedule'&&request.stage!=='execute'||
+     request.stage==='execute'&&(typeof request.expectedOperationId!=='string'||
+      !digestWord.test(request.expectedOperationId)||request.expectedOperationId==='0x'+zero)))
+    throw Error('Invalid timelock draft request');
   const now=clock();
   if (deployment?.mode!=='public-live'||deployment.chainId!=='8453'||
       !Buffer.isBuffer(trustRegistryBytes)||!trustRegistryBytes.length||trustRegistryBytes.length>1_048_576||
@@ -109,19 +116,52 @@ export async function prepareBaseActivation(input:{
     throw Error('Controller is not a fresh inactive zero-balance deployment');
   const price=BigInt('0x'+approval.slice(0,64));
   if (approval.slice(64)!==word(1n)||price<995n*10n**33n||price>1005n*10n**33n) throw Error('Oracle did not allow issuance at the checkpoint');
-  const delay=BigInt('0x'+delayWord),finished=clock();
-  if (!Number.isSafeInteger(finished)||finished<now||delay<=0n||BigInt(Math.floor(finished/1000))+delay>=expiry||
-      finished>=earliestExpiry||BigInt(Math.floor(finished/1000))-BigInt(runtime.blockTimestamp)>3600n)
-    throw Error('Approved activation cannot fit the current timelock window');
+  const delay=BigInt('0x'+delayWord);
   const approvalSetDigest='0x'+sha256(Buffer.from(JSON.stringify([
     'ORIO-SPC-PUBLIC-ACTIVATION/v1',expectedTrustDigest,
     ordered.map(approval=>[approvalBytes(approval).toString('base64'),approval.signature]),
   ])));
+  const calldata='0xf5a8fbfb'+approvalSetDigest.slice(2)+word(expiry);
+  const observedTime=BigInt(runtime.blockTimestamp);
+  let timelockDraft;
+  if(request){
+    // The signed release scope and exact calldata select one operation ID.
+    // Salt is a domain-separated artifact identifier, not an authorization.
+    const salt=sha256(Buffer.from(JSON.stringify(['ORIO-BASE-LAUNCH-TIMELOCK/v1',
+      deployment.projectId,deployment.releaseDigest,deployment.contractSetDigest,authority,controller,calldata])));
+    const data=calldata.slice(2);
+    const payload=word(BigInt(data.length/2))+data.padEnd(Math.ceil(data.length/64)*64,'0');
+    const args=(schedule:boolean)=>slot(controller)+zero+word(schedule?192n:160n)+zero+salt+
+       (schedule?delayWord:'')+payload;
+    const operationId='0x'+await call(authority,'0x8065657f'+args(false));
+    if(operationId==='0x'+zero||
+       request.stage==='execute'&&request.expectedOperationId!==operationId)throw Error('Unexpected exact timelock operation ID');
+    const [timestamp,state]=await Promise.all([
+      call(authority,'0xd45c4435'+operationId.slice(2)),call(authority,'0x7958004c'+operationId.slice(2)),
+    ]);
+    const readyAt=BigInt('0x'+timestamp);
+    if(request.stage==='schedule'){
+      if(state!==zero||readyAt!==0n)throw Error('Exact activation operation is already known to the timelock');
+    }else if(state!==word(2n)||readyAt<=1n||readyAt>observedTime||readyAt>=expiry){
+      throw Error('Exact activation operation is not finalized and ready before approval expiry');
+    }
+    timelockDraft={status:request.stage==='schedule'?'UNSIGNED_TIMELOCK_SCHEDULE' as const:'UNSIGNED_TIMELOCK_EXECUTION' as const,
+      to:authority,value:'0',data:(request.stage==='schedule'?'0x01d5062a':'0x134008d3')+args(request.stage==='schedule'),
+      operationId,salt:'0x'+salt,predecessor:'0x'+zero,observedReadyAt:request.stage==='execute'?String(readyAt):null};
+  }
+  const finished=clock();
+  if(!Number.isSafeInteger(finished)||finished<now)throw Error('Invalid activation recheck clock');
+  const wallSeconds=BigInt(Math.floor(finished/1000));
+  if (delay<=0n||
+      wallSeconds+(request?.stage==='execute'?0n:delay)>=expiry||
+      finished>=earliestExpiry||wallSeconds-observedTime>3600n)
+    throw Error('Approved activation cannot fit the current timelock window');
   return {status:'UNSIGNED_ACTIVATION_DRAFT' as const,chainId:'8453',authority,target:controller,value:'0',
-    calldata:'0xf5a8fbfb'+approvalSetDigest.slice(2)+word(expiry),approvalSetDigest,
+    calldata,approvalSetDigest,
     authorizationExpiresAt:String(expiry),minimumTimelockDelay:String(delay),
     releaseDigest:deployment.releaseDigest,contractSetDigest:deployment.contractSetDigest,
     gasTreasury:{paymaster,walletFactory,depositWei:BigInt('0x'+entryPointDeposit).toString(),
       minimumDepositWei:gasPolicy.minimumDepositWei,revision:gasPolicy.revision},
-    blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false};
+    blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
+    ...(timelockDraft?{timelock:timelockDraft}:{})};
 }

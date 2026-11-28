@@ -2,13 +2,16 @@ import { constants } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { prepareBaseActivation } from '../src/base-launch-preflight.ts';
-import { HttpsReserveReader, parseRpcHeaders } from '../src/chain-rpc.ts';
+import type { BaseTimelockDraftRequest } from '../src/base-launch-preflight.ts';
+import { HttpsBaseLaunchReader, parseRpcHeaders } from '../src/chain-rpc.ts';
 import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
 import { maximumRuntimeManifestBytes } from '../src/runtime-contract-evidence.ts';
 
-const [bundle,trustDigest,output]=process.argv.slice(2);
-if (process.argv.length!==5||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(trustDigest)||!output?.endsWith('.json')) {
-  console.error('Usage: node scripts/prepare-base-activation.ts private-release-bundle expected-trust-sha256 new-draft.json');
+const [bundle,trustDigest,output,stage,expectedOperationId]=process.argv.slice(2);
+const timelock:BaseTimelockDraftRequest|undefined=stage==='--schedule'&&process.argv.length===6?{stage:'schedule'}:
+  stage==='--execute'&&process.argv.length===7&&expectedOperationId?{stage:'execute',expectedOperationId}:undefined;
+if ((process.argv.length!==5&&!timelock)||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(trustDigest)||!output?.endsWith('.json')) {
+  console.error('Usage: node scripts/prepare-base-activation.ts private-release-bundle expected-trust-sha256 new-draft.json [--schedule | --execute reviewed-operation-id]');
   process.exitCode=2;
 } else {
   try {
@@ -34,7 +37,7 @@ if (process.argv.length!==5||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.t
       if (!endpoint) throw Error('Missing runtime provider');
       const sourceId=new URL(endpoint).hostname;
       const headers=parseRpcHeaders(process.env[`ORIO_RUNTIME_RPC_${slot}_HEADERS`]);
-      return new HttpsReserveReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
+      return new HttpsBaseLaunchReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
     };
     const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries]=await Promise.all([
       parse('deployment.json'),parse('approvals.json'),load('trust-registry.json'),
@@ -42,7 +45,7 @@ if (process.argv.length!==5||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.t
       Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),
     ]);
     const result=await prepareBaseActivation({deployment,approvals,trustRegistryBytes,expectedTrustDigest:trustDigest,
-      runtimeManifest,gateEvidence:Object.fromEntries(entries),first:reader('FIRST'),second:reader('SECOND')});
+      runtimeManifest,gateEvidence:Object.fromEntries(entries),first:reader('FIRST'),second:reader('SECOND'),...(timelock?{timelock}:{})});
     await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
     console.log('Wrote unsigned Base activation draft. No action signed, scheduled or submitted.');
   } catch {
