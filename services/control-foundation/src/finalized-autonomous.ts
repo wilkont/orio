@@ -132,7 +132,7 @@ export async function verifyAutonomousClaim(first:ChainReader,second:ChainReader
  * Large offline gaps fail closed rather than silently choosing a new starting point.
  */
 export async function verifyAutonomousCoverage(first:AutonomousReader,second:AutonomousReader,c:AutonomousDeployment,
- cursor:{block_number:string;log_index:string},target:{blockNumber:string;logIndex:string;transactionHash:string},ownedIndexes:string[]|null){
+ cursor:{block_number:string;log_index:string},target:{blockNumber:string;logIndex:string;transactionHash:string;blockHash?:string},ownedIndexes:string[]|null){
  const from=BigInt(cursor.block_number),to=BigInt(target.blockNumber);
  if(to<from||to-from>10000n)throw Error('Autonomous history requires bounded catch-up before import');
  const read=async(source:AutonomousReader)=>{
@@ -161,6 +161,8 @@ export async function verifyAutonomousCoverage(first:AutonomousReader,second:Aut
   const position=l.blockNumber+':'+l.logIndex;if(seen.has(position))throw Error('Duplicate autonomous history position');seen.add(position);
   if(isZeroWalletTransfer(c.currency,l.address,l.topics,l.data))continue;
   if(l.transactionHash!==target.transactionHash||!owned.has(l.logIndex))throw Error('Missing preceding autonomous event; import it first');
+  if(l.blockNumber!==target.blockNumber||target.blockHash!==undefined&&l.blockHash!==target.blockHash)
+   throw Error('Autonomous history position disagrees with finalized receipt');
  }
  if(ownedIndexes!==null&&!a.some(l=>l.transactionHash===target.transactionHash&&l.logIndex===target.logIndex))throw Error('Target missing from autonomous history');
 }

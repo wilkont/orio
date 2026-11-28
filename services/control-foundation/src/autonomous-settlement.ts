@@ -9,23 +9,78 @@ import {gasDigest} from './gas-policy.ts';
 import type {Posting,Account} from './ledger.ts';
 import {verifyFinalizedTokenTransfer} from './finalized-transfer.ts';
 import {ChainFinalityPending,chainHash,chainObject,chainQuantity} from './chain-evidence.ts';
+import {verifyActivatedBaseDeployment} from './base-settlement-observer.ts';
+import type {ActivatedBaseEvidenceInput} from './base-settlement-observer.ts';
 const same=(a:unknown,b:unknown)=>gasDigest(a)===gasDigest(b);
+const localBaseScope=Symbol('verified local Base ledger scope');
+const baseDb='orio_base_ledger_qualification',baseLogin='orio_base_ledger_worker';
+const lastLog=((1n<<256n)-1n).toString();
+type BaseScope={proof:ReturnType<typeof gasDigest>;contractSet:string;block:string;log:string;hash:string};
 interface StateRow {configuration:AutonomousDeployment;state:MonetaryState;version:string;pending_units:string;company_units:string;block_number:string;log_index:string}
-interface Position {transactionHash:string;blockNumber:string;logIndex:string}
-/** Qualification-only trusted importer. It never signs, sends or grants access.
+interface Position {transactionHash:string;blockNumber:string;logIndex:string;blockHash:string}
+/** Trusted qualification importer. It never signs, sends or grants access.
  * Finalized two-source facts, receipt ownership, cash/claim journals and cursor commit atomically.
  * Facts must arrive in chain log order; missing transfers/distributions fail reconciliation.
  */
 export class AutonomousSettlement {
  private readonly c:AutonomousDeployment;private readonly pool:Pool;private readonly first:AutonomousReader;private readonly second:AutonomousReader;
- private readonly access:'maintenance'|'scoped';
- constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'='maintenance'){
-  this.pool=pool;this.first=first;this.second=second;this.c=autonomousConfiguration(input);this.access=access;
-  if(this.c.chainId==='8453')throw Error('Autonomous mainnet database writes are disabled');
+ private readonly functions:'import_'|'base_import_'|null;
+ private baseScope?:BaseScope;
+ constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'|typeof localBaseScope='maintenance'){
+  this.pool=pool;this.first=first;this.second=second;this.c=autonomousConfiguration(input);
+  this.functions=access===localBaseScope?'base_import_':access==='scoped'?'import_':null;
+  if(this.c.chainId==='8453'&&access!==localBaseScope)throw Error('Autonomous mainnet database writes are disabled');
   if(access==='scoped'&&this.c.chainId!=='84532')throw Error('Scoped autonomous import requires Base Sepolia');
  }
+ /** Rehearse the production proof/accounting path without granting any hosted write access. */
+ static async forLocalBaseRehearsal(pool:Pool,input:ActivatedBaseEvidenceInput&{first:AutonomousReader;second:AutonomousReader}){
+  const url=new URL(pool.options.connectionString??'about:blank');
+  if(url.protocol!=='postgresql:'||url.hostname!=='127.0.0.1'||!url.port||url.pathname!=='/'+baseDb||
+    url.username!==baseLogin||url.search||url.hash||process.env.ORIO_TEST_DATABASE_URL===undefined)
+   throw Error('Base settlement rehearsal requires the disposable loopback database and scoped login');
+  const testUrl=new URL(process.env.ORIO_TEST_DATABASE_URL);
+  if(testUrl.hostname!==url.hostname||testUrl.port!==url.port||testUrl.pathname!=='/orio_test')
+   throw Error('Unexpected isolated test harness database identity');
+  const {first,second}=input;
+  const verified=await verifyActivatedBaseDeployment({...input,first,second});
+  const role=new AutonomousSettlement(pool,first,second,verified.configuration,localBaseScope);
+  role.baseScope={contractSet:verified.runtime.contractSetDigest,proof:gasDigest(verified.activation),
+   block:verified.activation.blockNumber,log:verified.activation.logIndex,hash:verified.activation.blockHash};
+  await role.cursor(); // Check the immutable role/release fence and canonical starting point.
+  return role;
+ }
+ private async checkBaseAnchor(client:Pool|PoolClient,row:Pick<StateRow,'block_number'|'log_index'>){
+  const b=this.baseScope;if(!b)return;
+  const identity=(await client.query<{database:string;login:string;effective:string;deployment_id:string;contract_set_digest:string;activation_digest:string}>(
+   'SELECT current_database() AS database,session_user AS login,current_user AS effective,* FROM orio_autonomous.base_release_binding()')).rows[0];
+  if(identity?.database!==baseDb||identity.login!==baseLogin||identity.effective!==baseLogin||
+    identity.deployment_id!==this.c.id||identity.contract_set_digest!==b.contractSet||identity.activation_digest!==b.proof)
+   throw Error('Unexpected Base rehearsal login or release binding');
+  const height=BigInt(row.block_number),log=BigInt(row.log_index);
+  if(height<BigInt(b.block)||height===BigInt(b.block)&&log<BigInt(b.log))
+   throw Error('Base rehearsal cursor precedes verified activation');
+  let expected=b.hash;
+  if(row.block_number!==b.block||row.log_index!==b.log){
+   const witnesses=(await client.query<{hash:string}>(`SELECT proof->>'blockHash' AS hash FROM orio_autonomous.facts
+    WHERE deployment_id=$1 AND ((proof->>'blockNumber'=$2 AND coalesce(
+      proof->>'checkpointLogIndex',proof->>'logIndex')=$3) OR
+      (proof->>'kind'='EMPTY_RANGE' AND proof->>'throughBlock'=$2 AND $3=$4)) LIMIT 2`,
+    [this.c.id,row.block_number,row.log_index,lastLog])).rows;
+   if(witnesses.length!==1)throw Error('Base rehearsal cursor lacks a unique receipt witness');
+   expected=chainHash(witnesses[0]!.hash);
+  }
+  await Promise.all([this.first,this.second].map(async source=>{
+   if(chainQuantity(await source.request('eth_chainId',[]))!==8453n)throw Error('Base rehearsal source chain changed');
+   const final=chainObject(await source.request('eth_getBlockByNumber',['finalized',false]));
+   if(chainQuantity(final.number)<height)throw new ChainFinalityPending('Base rehearsal cursor is not finalized');
+   const anchor=chainObject(await source.request('eth_getBlockByNumber',['0x'+height.toString(16),false]));
+   if(chainQuantity(anchor.number)!==height||chainHash(anchor.hash)!==expected||
+      chainQuantity(final.number)===height&&chainHash(final.hash)!==expected)
+    throw Error('Base rehearsal durable cursor no longer canonical');
+  }));
+ }
  async initialize(){
-  if(this.access==='scoped')throw Error('Scoped importer cannot initialize a deployment');
+  if(this.functions)throw Error('Scoped importer cannot initialize a deployment');
   const state=initialMonetaryState(`erc20:${this.c.chainId}:${this.c.master}`,'autonomous:fixed-master',this.c.masterDecimals);
   await this.pool.query('INSERT INTO orio_autonomous.deployments(id,configuration,state,block_number) VALUES($1,$2::jsonb,$3::jsonb,$4) ON CONFLICT DO NOTHING',[this.c.id,JSON.stringify(this.c),JSON.stringify(state),this.c.deploymentBlock]);
   const row=(await this.pool.query<{configuration:AutonomousDeployment}>('SELECT configuration FROM orio_autonomous.deployments WHERE id=$1',[this.c.id])).rows[0];
@@ -34,15 +89,16 @@ export class AutonomousSettlement {
  async cursor(){
   const row=(await this.pool.query<StateRow>('SELECT configuration,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1',[this.c.id])).rows[0];
   if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
+  await this.checkBaseAnchor(this.pool,row);
   return {blockNumber:row.block_number,logIndex:row.log_index};
  }
  private ref(tx:string,index:string){return `eip155:${this.c.chainId}/tx:${tx}/log:${index}`;}
  private async claim(client:PoolClient,ref:string,empty=false){
-  if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_claim($1)',[ref]);
+  if(this.functions)await client.query(`SELECT orio_autonomous.${this.functions}claim($1)`,[ref]);
   else await client.query('INSERT INTO orio_settlement.receipt_claims VALUES($1,$2,$3)',[ref,'monetary',(empty?'autonomous-empty:':'autonomous:')+this.c.id]);
  }
  private async record(client:PoolClient,ref:string,fact:unknown,sequence:string|null){
-  if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_fact($1,$2::jsonb,$3::bigint)',[ref,JSON.stringify(fact),sequence]);
+  if(this.functions)await client.query(`SELECT orio_autonomous.${this.functions}fact($1,$2::jsonb,$3::bigint)`,[ref,JSON.stringify(fact),sequence]);
   else await client.query('INSERT INTO orio_autonomous.facts VALUES($1,$2,$3::jsonb,$4)',[ref,this.c.id,JSON.stringify(fact),sequence]);
  }
  private async apply(proof:Position,indices:string[],fact:unknown,transition:(row:StateRow,post:AutonomousJournalSink)=>StateRow,committedOnly=false){
@@ -51,6 +107,7 @@ export class AutonomousSettlement {
    await client.query('BEGIN');
    const row=(await client.query<StateRow>('SELECT configuration,state,version::text,pending_units::text,company_units::text,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1 FOR UPDATE',[this.c.id])).rows[0];
    if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
+   await this.checkBaseAnchor(client,row);
    if(committedOnly&&(row.block_number!==proof.blockNumber||row.log_index!==proof.logIndex))
     throw Error('Committed payout journal required at the current cursor');
    const prior=(await client.query<{proof:unknown;journal_sequence:string|null}>('SELECT proof,journal_sequence::text FROM orio_autonomous.facts WHERE external_ref=$1 AND deployment_id=$2',[ref,this.c.id])).rows[0];
@@ -70,7 +127,7 @@ export class AutonomousSettlement {
    const next=transition(row,post);
    for(const index of new Set(indices))await this.claim(client,this.ref(proof.transactionHash,index));
    for(const a of accounts.values()){
-    if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_account($1,$2,$3,$4)',[a.id,a.asset,a.label,a.normalSide]);
+    if(this.functions)await client.query(`SELECT orio_autonomous.${this.functions}account($1,$2,$3,$4)`,[a.id,a.asset,a.label,a.normalSide]);
     else await client.query('SELECT orio_ledger.create_account($1,$2,$3,$4)',[a.id,a.asset,a.normalSide,false]);
    }
    const postings:Posting[]=[...amounts].filter(([,n])=>n!==0n).map(([accountId,n])=>({accountId,side:n>0n?'debit':'credit',units:String(n>0n?n:-n)}));
@@ -90,15 +147,15 @@ export class AutonomousSettlement {
    for (const [index, journal] of journals.entries()) {
     if (!journal.length) continue;
     const journalRef = index === 0 ? ref : `${ref}/part:${index + 1}`;
-    const result = this.access==='scoped'
-     ? await client.query<{sequence:string}>('SELECT orio_autonomous.import_journal($1,$2::jsonb) AS sequence',[journalRef,JSON.stringify(journal)])
+    const result = this.functions
+     ? await client.query<{sequence:string}>(`SELECT orio_autonomous.${this.functions}journal($1,$2::jsonb) AS sequence`,[journalRef,JSON.stringify(journal)])
      : await client.query<{sequence:string}>('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
      ['autonomous:'+journalRef,journalRef,'Finalized autonomous reserve, token and funded-claim accounting',JSON.stringify(journal)]);
     sequence ??= result.rows[0]!.sequence;
    }
    for(const [label,units] of [['reserve_cash',next.state.reserveMasterUnits],['company_cash',next.company_units],['claim_cash',next.pending_units]]){
     const id='aut_'+gasDigest([this.c.id,`erc20:${this.c.chainId}:${this.c.master}`,label]);
-    const query=this.access==='scoped'?'SELECT orio_autonomous.import_balance($1) AS units':'SELECT units::text FROM orio_ledger.balances WHERE id=$1';
+    const query=this.functions?`SELECT orio_autonomous.${this.functions}balance($1) AS units`:'SELECT units::text FROM orio_ledger.balances WHERE id=$1';
     const actual=(await client.query<{units:string}>(query,[id])).rows[0]?.units??'0';
     if(actual!==units)throw Error('Unreconciled autonomous cash');
    }
@@ -124,7 +181,8 @@ export class AutonomousSettlement {
   const request=structuredClone(input);
   const p=await verifyFinalizedTokenTransfer(this.first,this.second,{...request,chainId:this.c.chainId,tokenAddress:this.c.currency});
   if([p.senderAddress,p.recipientAddress].includes('0x'+'0'.repeat(40)))throw Error('Mint and burn require monetary settlement');
-  return this.apply({...p,transactionHash:request.transactionHash.toLowerCase(),logIndex:request.logIndex},[request.logIndex],p,(row,post)=>{
+  const position={...p,transactionHash:request.transactionHash.toLowerCase(),logIndex:request.logIndex};
+  return this.apply(position,[request.logIndex],this.baseScope?position:p,(row,post)=>{
    const n=BigInt(p.units);post('wallet:'+p.senderAddress,true,'credit','debit',n);post('wallet:'+p.recipientAddress,true,'credit','credit',n);return row;
   });
  }
@@ -132,11 +190,12 @@ export class AutonomousSettlement {
  async advanceEmptyHistory(throughBlock:string){
   if(typeof throughBlock!=='string'||!/^(0|[1-9][0-9]{0,77})$/.test(throughBlock))throw Error('Invalid history catch-up block');
   const end=BigInt(throughBlock),client=await this.pool.connect(),ref=`eip155:${this.c.chainId}/autonomous:${this.c.id}/empty-through:${throughBlock}`;
-  const lastIndex=((1n<<256n)-1n).toString();
+  const lastIndex=lastLog;
   try{
    await client.query('BEGIN');
    const row=(await client.query<StateRow>('SELECT configuration,state,version::text,pending_units::text,company_units::text,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1 FOR UPDATE',[this.c.id])).rows[0];
    if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
+   await this.checkBaseAnchor(client,row);
    if((await client.query('SELECT 1 FROM orio_autonomous.facts WHERE external_ref=$1',[ref])).rowCount){await client.query('COMMIT');return;}
    if(end<BigInt(row.block_number)||end===BigInt(row.block_number)&&row.log_index===lastIndex)throw Error('History catch-up is out of order');
    const read=async(source:AutonomousReader)=>{

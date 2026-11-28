@@ -84,7 +84,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  return {draft,runtimeManifest,reader,preflight};
 }
 
-test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async()=>{
+test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async t=>{
  const f=await createFixture(artifacts,8453),owner=new Wallet(bytesToHex(f.key)),outsider=new Wallet(bytesToHex(f.outsiderKey));
  const [a,b]=[await fakeFeed(f),await fakeFeed(f)];
  const args=launchArgs(a,b,owner.address,f.authority.address);
@@ -147,6 +147,8 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  const purchaseTime=f.time();
  const atoms=(await f.read(currency,'balanceOf',[owner.address]))[0];
  assert.equal(atoms,990_000_000_000_000_000n);
+ const moved=await f.call(currency,'transfer',[outsider.address,1n]);ok(moved);
+ const returned=await f.call(currency,'transfer',[owner.address,1n],f.outsiderKey);ok(returned);
  const origin=(await f.read(controller,'origin'))[0],epochId=(await f.read(controller,'currentEpochId'))[0],close=origin+epochId*60n;
  const request={requestId:id('public full payout'),epochId,owner:owner.address,recipient:outsider.address,atoms,minimumPayout:980_100n,nonce:1n,deadline:close+120n};
  const types={Withdrawal:[['requestId','bytes32'],['epochId','uint256'],['owner','address'],['recipient','address'],
@@ -175,17 +177,26 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
   log.topics[0]===id('CallExecuted(bytes32,uint256,address,uint256,bytes)'));
  assert.ok(timelockLogIndex>=0);
  const execution=recordReceipt(bought,3,purchaseTime,'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
- const redemption=recordReceipt(settled,4,f.time(),'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
- const payout=recordReceipt(paid,5,f.time(),'PayoutClaimed(address,uint256)');
+ recordReceipt(moved,4,purchaseTime,'Transfer(address,address,uint256)');
+ recordReceipt(returned,5,purchaseTime,'Transfer(address,address,uint256)');
+ const redemption=recordReceipt(settled,6,f.time(),'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
+ const payout=recordReceipt(paid,7,f.time(),'PayoutClaimed(address,uint256)');
+ let disputedCursor=false;
  const observedReader=sourceId=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getTransactionReceipt')return records.get(params[0]).receipt;
-  if(method==='eth_getBlockByNumber'){
-   const n=params[0]==='finalized'?6:Number(BigInt(params[0]));
-   const timestamp=[...records.values()].find(r=>r.height===n)?.timestamp??f.time();
-   return {number:hex(n),hash:blockHash(n),timestamp:hex(timestamp)};
+  if(method==='eth_getLogs'){
+   const q=params[0];
+   return structuredClone([...records.values()].flatMap(r=>r.receipt.logs).filter(l=>
+    BigInt(l.blockNumber)>=BigInt(q.fromBlock)&&BigInt(l.blockNumber)<=BigInt(q.toBlock)&&
+    q.address.includes(l.address)&&q.topics[0].includes(l.topics[0])));
   }
-  assert.deepEqual(params[1],{blockHash:blockHash(6),requireCanonical:true});
+  if(method==='eth_getBlockByNumber'){
+   const n=params[0]==='finalized'?8:Number(BigInt(params[0]));
+   const timestamp=[...records.values()].find(r=>r.height===n)?.timestamp??f.time();
+   return {number:hex(n),hash:disputedCursor&&sourceId==='vm-provider-two'&&n===4?id('changed cursor'):blockHash(n),timestamp:hex(timestamp)};
+  }
+  assert.deepEqual(params[1],{blockHash:blockHash(8),requireCanonical:true});
   return reader(sourceId).request(method,[params[0],{blockHash:id('disconnected launch checkpoint'),requireCanonical:true}]);
  }});
  const scope={deployment:{id:'base-fixture',chainId:'8453',deploymentBlock:'1',controller:controller.address,
@@ -210,6 +221,10 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  assert.throws(()=>rehearseBaseAccounting(scope.deployment,[...facts,facts[2]],now),/out-of-order/);
  const altered=structuredClone(facts);altered[1].proof.allocations[0].fee='999999';
  assert.throws(()=>rehearseBaseAccounting(scope.deployment,altered,now),/allocation mismatch/);
+ if(process.env.ORIO_TEST_CONTAINER)await t.test('scoped PostgreSQL mainnet-shaped rehearsal imports finalized events without skipping or replaying money',async()=>{
+  const {verifyBaseLedgerFixture}=await import('./helpers/base-ledger-fixture.mjs');
+  await verifyBaseLedgerFixture(scope,{payout},change=>{disputedCursor=change;});
+ });
 });
 
 test('Base launch controller refuses a qualification chain',async()=>{
