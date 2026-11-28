@@ -10,6 +10,7 @@ import { verifyActivatedBaseDeployment } from '../../../services/control-foundat
 import { initialMonetaryState } from '../../../services/control-foundation/src/monetary-engine.ts';
 import { ControlLedger } from '../../../services/control-foundation/src/ledger.ts';
 import { gasDigest } from '../../../services/control-foundation/src/gas-policy.ts';
+import { auditLocalBaseLedgerSqlPolicy } from '../../../services/control-foundation/src/base-ledger-sql-policy.ts';
 
 const database='orio_base_ledger_qualification',login='orio_base_ledger_worker',runtime='orio_base_local_runtime';
 const installerLogin='orio_base_ledger_install_worker';
@@ -49,6 +50,23 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   const installerPassword='local-'+randomUUID();
   await owner.query(`CREATE ROLE ${installerLogin} LOGIN PASSWORD '${installerPassword}';
    GRANT orio_base_ledger_installer TO ${installerLogin}`);
+  await owner.query(`REVOKE CONNECT,TEMPORARY ON DATABASE ${database} FROM PUBLIC;
+   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+   GRANT CONNECT ON DATABASE ${database} TO ${login},${installerLogin}`);
+  const audit=async()=>{
+   const client=await owner.connect();
+   try{return await auditLocalBaseLedgerSqlPolicy(client);}finally{client.release();}
+  };
+  assert.equal((await audit()).status,'LOCAL_BASE_LEDGER_SQL_POLICY_VERIFIED');
+  await owner.query(`GRANT SELECT ON orio_autonomous.base_install_receipts TO ${installerLogin}`);
+  await assert.rejects(audit(),/tables, columns or routines/);
+  await owner.query(`REVOKE SELECT ON orio_autonomous.base_install_receipts FROM ${installerLogin}`);
+  await owner.query(`GRANT TEMPORARY ON DATABASE ${database} TO ${login}`);
+  await assert.rejects(audit(),/database privileges/);
+  await owner.query(`REVOKE TEMPORARY ON DATABASE ${database} FROM ${login}`);
+  await owner.query(`CREATE POLICY rejected_fixture_public ON orio_autonomous.facts FOR SELECT TO PUBLIC USING (true)`);
+  await assert.rejects(audit(),/row policies/);
+  await owner.query(`DROP POLICY rejected_fixture_public ON orio_autonomous.facts`);
   const workerDb=new URL(db);workerDb.username=login;workerDb.password=password;
   scoped=new pg.Pool({connectionString:workerDb.href});
   const installDb=new URL(db);installDb.username=installerLogin;installDb.password=installerPassword;

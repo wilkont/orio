@@ -84,6 +84,20 @@ A matching report is not a role grant, an IAM policy audit, a tested database lo
 
 The local command fixtures use synthetic authorization and readback evidence. A trusted stager must independently authenticate the signed evidence; PostgreSQL enforces the stored scope, not the Ed25519 signatures or AWS metadata. Use the one-shot invocation in autocommit mode. Real hosted use still needs a separately approved installer, effective IAM/SQL policy and TLS verification, and a hosted restart/recovery drill against an independently retained checkpoint. Neither local migration is authorized for production.
 
+### Scoped installer and writer permission evidence
+
+`baseLedgerRolePolicy` defines separate candidate Lambda roles. Each connects only to its own database login on the signed physical RDS instance and writes only streams in its pre-created log group. The Lambda service retains the necessary ENI operations; the same calls are explicitly denied from function code using the unqualified source function ARN. No signing, vault API, secret retrieval, role changes or general database-control authority is allowed by these role documents. See [AWS Lambda VPC permissions](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html) and [source-function ARN behavior](https://docs.aws.amazon.com/lambda/latest/dg/permissions-source-function-arn.html).
+
+Collect installer and writer IAM inventories independently in a separately authorized read-only session. Include full trust, permission-boundary and inline/attached policy inventories, all function consumers of the role (including published versions), the account and observation timestamp. Reconcile consumer evidence to the unqualified function ARN and reject any other function. Keep file fingerprints separately and supply the exact physical RDS ID from the signed permit. From `services/control-foundation`, the offline verifier is:
+
+```text
+node scripts/verify-base-ledger-role-inventory.ts <physical-db-id> <installer.json> <installer-sha256> <writer.json> <writer-sha256> <new-private-report.json>
+```
+
+The separate local PostgreSQL audit reads effective role membership, login attributes, database/schema/table/column/sequence and routine privileges, and the two reviewed row policies from a repeatable read-only snapshot. It records digests of the allowed routine definitions as additional comparison evidence. The Docker fixture checks that an extra receipt read, temporary database privilege or public row policy causes the audit to fail. No customer rows are read by this audit.
+
+IAM document correspondence is not a live authorization result. AWS [policy simulations have limitations](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html); before production, verify effective resource policies, endpoint restrictions, TLS logins, actual role use and the guarded runtime behavior, without attempting signing or customer writes. The role documents and test databases do not establish any deployed permissions.
+
 ### Unsigned mainnet feed update preparation
 
 `base-reserve-feed-update.mjs` accepts admitted Base source bindings and an authenticated provider response through a private caller, not a browser quote. The Chainlink candidate decodes the v3 body only as a preliminary freshness/feed filter, preserves the full envelope for the adapter's verifier, and proposes zero transaction value only in admitted subscription mode. The Pyth candidate accepts one configured feed, filters stale or imprecise display metadata, and binds an exact single-update payload to a two-provider `getUpdateFee` quote at the same recent canonical block. The dedicated HTTP reader permits only that read call on the configured contract and rejects value, other targets, state overrides and submission. [Chainlink Streams verification](https://docs.chain.link/data-streams/tutorials/evm-onchain-report-verification) · [Pyth Core update and fee flow](https://docs.pyth.network/pro/use-prices-on-blockchain/evm)
