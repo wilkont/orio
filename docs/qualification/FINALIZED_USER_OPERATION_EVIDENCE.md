@@ -1,5 +1,13 @@
 # Finalized UserOperation debit evidence
 
+## Base dedicated-bundle reconciliation preview
+
+`node scripts/preview-base-gas-reconciliation.ts private-reservation-archive.json new-preview.json` rehearses accounting without write access. The private archive contains the committed `quote`, `walletActionDigest` and `feeBasisDigest`, exact expected `operation` and `operationId`, reviewed `relayerAddress` and admitted `attribution` mode. Source these fields from the private reservation and submission records, not customer input. The CLI does not authenticate or create a database reservation. It uses the runtime verifier's two HTTPS provider settings.
+
+Both sources must agree on the finalized EntryPoint event, its direct type-2 transaction from the admitted relayer, exactly one UserOperation event, the quote's validity window, receipt L2 gas and L1 fee, and the operator fee read at the historical block hash. In separate mode, EntryPoint debit must not exceed actual outer L2 cost, and verified L1 and operator costs are each included once. In inclusive mode, the debit must fit under the measured total and no additional fee is added. The trusted bundler policy still must establish which costs it embeds. Unsupported, ambiguous or disputed receipts produce no preview. [Base network fees](https://docs.base.org/specifications/transactions/network-fees)
+
+The existing quote rules project a surplus only if component limits and the failure policy allow it. Reverts or costs above authorized limits leave debit and refund for review. The preview does not change balances, issue a refund, enforce idempotency in a hosted writer, or authorize a user charge.
+
 The read-only verifier in services/control-foundation/src/finalized-user-operation.ts checks the exact final EntryPoint UserOperationEvent through two configured chain readers. It binds chain, EntryPoint, account, paymaster, nonce, UserOperation hash, outer transaction and log index. Both sources must agree on the canonical finalized block, execution result, debit and gas used. The shared chain-evidence helpers also preserve the ERC-20 verifier's existing finality/log checks.
 
 It rejects an unsuccessful outer bundle, missing/duplicated/removed logs, substituted parties, malformed event ABI or boolean, unfinalized blocks and source disagreement. A successful outer transaction containing a reverted user operation returns success=false with the exact paid EntryPoint debit. It does not assign failure responsibility or authorize a customer debit. All amounts remain exact integer strings, including values above JavaScript's safe integer range.

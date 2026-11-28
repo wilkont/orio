@@ -8,6 +8,11 @@ const abiWord=(n:bigint)=>n.toString(16).padStart(64,'0');
 const digest=/^[0-9a-f]{64}(?![\s\S])/;
 const cap=(n:bigint,bps:bigint)=>(n*bps+9_999n)/10_000n;
 
+export function bindBaseWalletFeeBasis(walletActionDigest:string,feeBasisDigest:string){
+ if(!digest.test(walletActionDigest)||!digest.test(feeBasisDigest))throw Error('Invalid Base fee basis binding');
+ return gasDigest(['ORIO-BASE-WALLET-QUOTE/v2',walletActionDigest,feeBasisDigest]);
+}
+
 export async function observeBaseFeeOracle(first:ReserveReader,second:ReserveReader,unsignedBundleBytes:string,
  outerGasLimit:string,clock=()=>Math.floor(Date.now()/1000)){
  const size=gasUnits(unsignedBundleBytes,true),gas=gasUnits(outerGasLimit,true);

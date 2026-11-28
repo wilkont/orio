@@ -2,7 +2,7 @@ import { AbiCoder, Interface, getAddress, keccak256, sha256 } from 'ethers';
 import { quoteGas } from '../../services/control-foundation/src/gas-policy.ts';
 import { baseAutonomousWallet } from './autonomous-wallet.mjs';
 import { prepareGasPermit } from './gas-permit.mjs';
-import { applyBaseFeeTerms } from '../../services/control-foundation/src/base-network-fees.ts';
+import { applyBaseFeeTerms,bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
 
 const accountAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
@@ -62,8 +62,7 @@ export function quoteBaseWalletAction({verified,account,phase,input,estimate,cha
  if(BigInt(estimate.feeObservation.unsignedBundleBytes)<=BigInt((action.callData.length-2)/2)||
   Date.parse(estimate.expiresAt)>(Number(estimate.feeObservation.blockTimestamp)+60)*1000)
   throw Error('Bundle size or quote expiry is outside the admitted fee basis');
- const quotedActionDigest=keccak256(AbiCoder.defaultAbiCoder().encode(['string','bytes32','bytes32'],
-  ['ORIO-BASE-WALLET-QUOTE/v2','0x'+action.actionDigest,'0x'+fees.basisDigest])).slice(2);
+ const quotedActionDigest=bindBaseWalletFeeBasis(action.actionDigest,fees.basisDigest);
  const quote=quoteGas({transactionId:charge.transactionId,ownerRef:action.sender,chainId:action.chainId,
   action:action.action,actionDigest:quotedActionDigest,paymentAsset:charge.paymentAsset,paymentKind:charge.paymentKind,
   paymentMethod:charge.paymentMethod,rate:charge.rate,estimatedAt:estimate.estimatedAt,expiresAt:estimate.expiresAt,
