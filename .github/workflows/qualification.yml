@@ -46,6 +46,8 @@ jobs:
         working-directory: contracts
       - run: npm run qualification:autonomous -- "$RUNNER_TEMP/orio-autonomous-inventory.json"
         working-directory: contracts
+      - run: node scripts/build-base-gas.mjs "$RUNNER_TEMP/orio-base-gas-artifacts.json"
+        working-directory: contracts
       - run: node scripts/build-metadata-lambda.mjs /tmp/orio-metadata-qualification.zip
         working-directory: services/control-foundation
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-valuation-journal-qualification.zip

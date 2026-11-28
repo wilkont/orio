@@ -5,11 +5,12 @@ import solc from 'solc';
 
 // readSource is a trusted build/test seam, never a financial request parameter.
 // Canonical line endings make metadata and bytecode identical across checkouts.
-export function compileContracts(includeFixtures = false, readSource = url => readFileSync(url, 'utf8')) {
+export function compileContracts(includeFixtures = false, readSource = url => readFileSync(url, 'utf8'), includeBaseGas = false) {
   const sourceText = url => readSource(url).replace(/\r\n?/g, '\n');
   const names = ['ORIOGovernanceTimelock', 'MasterAssetRegistry', 'ORIOTreasuryPaymaster', 'ORIOGasAccount', 'ORIOGasAccountFactory',
     'ORIOCurrency', 'ORIOReserveVault', 'ORIOMonetaryController', 'ORIORedemptionLocks', 'ORIORecoverableGasAccount', 'ORIORecoverableGasAccountFactory'];
   const files = names.map(name => 'src/' + name + '.sol');
+  if (includeBaseGas) files.push('src/ORIOBaseGasContracts.sol');
   if (includeFixtures) files.push('test/MockTokenMetadata.sol', 'test/GasExecutionTarget.sol', 'test/MonetaryFixtures.sol',
     '@account-abstraction/contracts/core/EntryPoint.sol');
   const sources = Object.fromEntries(files.map(file => [file, {
@@ -33,6 +34,10 @@ export function compileContracts(includeFixtures = false, readSource = url => re
   const compiled = { ...compile(files.filter(file => !monetary.has(file)), false), ...compile([...monetary], true) };
   for (const name of names) {
     const artifact = compiled['src/' + name + '.sol'][name];
+    if (artifact.evm.deployedBytecode.object.length / 2 > 24576 || artifact.evm.bytecode.object.length / 2 > 49152)
+      throw new Error(name + ' exceeds EVM deployment limits');
+  }
+  if (includeBaseGas) for (const [name, artifact] of Object.entries(compiled['src/ORIOBaseGasContracts.sol'])) {
     if (artifact.evm.deployedBytecode.object.length / 2 > 24576 || artifact.evm.bytecode.object.length / 2 > 49152)
       throw new Error(name + ' exceeds EVM deployment limits');
   }

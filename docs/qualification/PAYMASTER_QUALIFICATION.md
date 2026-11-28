@@ -1,5 +1,11 @@
 # Paymaster candidate and production qualification
 
+## Base-only source candidate
+
+`ORIOBaseTreasuryPaymaster`, `ORIOBaseRecoverableGasAccount`, and its deterministic factory compile separately for chain ID 8453. The original named Sepolia/local constructors still reject mainnet; use the recorded deployment revision to reproduce their existing bytecode. The Base paymaster verifies the upstream v0.8 EntryPoint address and a reviewed runtime Keccak-256 at construction and starts paused with no signer or deposit. The BASE factory verifies that EntryPoint hash, the supplied paymaster's exact runtime hash, and the paymaster's immutable EntryPoint binding. Each deterministic wallet binds the guardian set, threshold, delay and both reviewed gas dependencies. A hash supplied by an installer is not proof of approval; the verified release must pin those values. [Upstream EntryPoint v0.8 release](https://github.com/eth-infinitism/account-abstraction/releases/tag/v0.8.0)
+
+`node scripts/build-base-gas.mjs <new-output.json>` writes the exact three ABI/bytecode templates and digests. It does not configure a bundler, sign, deploy, or fund anything. A disconnected chain-8453 test used the locked reference EntryPoint at its canonical address with an already-created wallet, recorded an actual operation debit and rejected replay. Its funding, signs and guardians were synthetic. It does not qualify counterfactual submission with a live bundler, ERC-7562 validation, EntryPoint stake, Base L1 fees, paid recovery relays, refunds or the signing/collection services. The separate historical testnet readme below describes the existing qualification build.
+
 November 13, 2026. Status: local qualification candidate, not production-qualified. External independent review is advisory under owner-approved ADR 0002; it is no longer a release prerequisite. No public testnet/mainnet deployment, paid provider, treasury funding or external transaction was performed. The final economics are founder-approved under ADR 0003; actual monetary execution integration remains unfinished. The candidate account, factory and paymaster constructors accept only chain IDs 84532 and 31337 and reject Base mainnet 8453.
 
 ## What now runs

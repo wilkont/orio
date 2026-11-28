@@ -9,9 +9,9 @@ import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/Signa
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-/// @notice Separate qualification candidate: delayed threshold recovery, no privileged asset transfer.
+/// @notice Shared delayed threshold recovery, no privileged asset transfer.
 /// @dev Guardian independence, passkey enrollment and relayer gas collection are operational qualification inputs.
-contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyGuard {
+abstract contract ORIORecoverableGasAccountCore is BaseAccount, IERC1271, EIP712, ReentrancyGuard {
     struct Approval { address guardian; bytes signature; }
     struct Recovery { address nextOwner; uint48 readyAt; bytes32 authorization; }
     bytes32 private constant AUTHORIZATION = keccak256("AccountAuthorization(bytes32 digest,uint256 ownerRevision)");
@@ -36,7 +36,7 @@ contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyG
     constructor(IEntryPoint entry, address approvedPaymaster, address initialOwner, address[] memory recoveryGuardians,
         uint256 requiredApprovals, uint48 delay) EIP712("ORIO Recoverable Account", "1")
     {
-        require((block.chainid == 84532 || block.chainid == 31337) && address(entry).code.length > 0
+        require(address(entry).code.length > 0
             && approvedPaymaster.code.length > 0 && initialOwner != address(0) && initialOwner != address(this)
             && recoveryGuardians.length >= 2 && recoveryGuardians.length <= 5 && requiredApprovals >= 2
             && requiredApprovals <= recoveryGuardians.length && delay >= 2 days && delay <= 30 days, InvalidConfiguration());
@@ -107,4 +107,14 @@ contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyG
         return isValidSignature(userOpHash,operation.signature) == IERC1271.isValidSignature.selector ? 0 : 1;
     }
     function _payPrefund(uint256 missingAccountFunds) internal pure override {require(missingAccountFunds==0,Unauthorized());}
+}
+
+/// @notice Qualification-only network surface.
+contract ORIORecoverableGasAccount is ORIORecoverableGasAccountCore {
+    constructor(IEntryPoint entry, address approvedPaymaster, address initialOwner, address[] memory recoveryGuardians,
+        uint256 requiredApprovals, uint48 delay)
+        ORIORecoverableGasAccountCore(entry, approvedPaymaster, initialOwner, recoveryGuardians, requiredApprovals, delay)
+    {
+        if (block.chainid != 84532 && block.chainid != 31337) revert InvalidConfiguration();
+    }
 }
