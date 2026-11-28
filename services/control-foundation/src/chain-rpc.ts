@@ -49,13 +49,13 @@ class ReadOnlyHttpsRpc {
     this.fetch = fetchImplementation;
   }
 
-  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[]): Promise<unknown> {
+  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[], feeObservation=false): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
       typeof params[0] === 'string' && /^0x[0-9a-f]{64}$/.test(params[0]);
     const block = method === 'eth_getBlockByNumber' && params.length === 2 && params[1] === false &&
-      typeof params[0] === 'string' && (params[0] === 'finalized' || /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(params[0]));
+      typeof params[0] === 'string' && (params[0] === 'finalized' || feeObservation&&params[0]==='latest' || /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(params[0]));
     const supported = method === 'eth_supportedEntryPoints' && params.length === 0;
     const pinned=(value:unknown)=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&
       Object.keys(value).sort().join(',')==='blockHash,requireCanonical'&&
@@ -168,6 +168,24 @@ export class HttpsBaseSettlementReader implements ChainReader, ReserveReader {
     if (!['eth_chainId','eth_getTransactionReceipt','eth_getBlockByNumber','eth_getCode','eth_call'].includes(method))
       throw Error('Unsupported read-only Base settlement request');
     return this.transport.request(method,params);
+  }
+}
+
+/** Pricing only: latest is not a settlement/finality anchor. */
+export class HttpsBaseFeeReader implements ReserveReader {
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+    this.sourceId=this.transport.sourceId;
+  }
+  async request(method:ReserveMethod,params:unknown[]):Promise<unknown>{
+    if(method==='eth_call'){
+      const input=params[0] as Record<string,unknown>|undefined;
+      if(input?.to!=='0x420000000000000000000000000000000000000f'||typeof input?.data!=='string'||
+        !/^0x(?:f1c7a58b|275aedd2)[0-9a-f]{64}(?![\s\S])/.test(input.data))throw Error('Unsupported Base fee call');
+    }else if(method!=='eth_getBlockByNumber'&&method!=='eth_chainId')throw Error('Unsupported Base fee request');
+    return this.transport.request(method,params,true);
   }
 }
 

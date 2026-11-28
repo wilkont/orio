@@ -20,9 +20,13 @@ const owner=address(10),input={requestId:id('purchase-1'),version:'0',grossMaste
 const now='2026-11-28T22:00:05.000Z';
 function fixture(phase='PURCHASE',params=input){
  const action=prepareBaseWalletAction(verified,owner,phase,params);
- const estimate={...action,operationId:'bundled-operation:1',executionGasLimit:'1200000',maxFeePerGasWei:'1000000',
-  l1DataFeeCapWei:'20000000000',otherNetworkFeeCapWei:'0',estimatedAt:'2026-11-28T22:00:00.000Z',
-  expiresAt:'2026-11-28T22:01:00.000Z'};
+ const estimate={...action,operationId:'bundled-operation:1',estimatedAt:'2026-11-28T22:00:00.000Z',
+  expiresAt:'2026-11-28T22:01:00.000Z',feeObservation:{status:'UNFINALIZED_PRICE_ESTIMATE_ONLY',chainId:'8453',
+   oracle:'0x420000000000000000000000000000000000000f',blockNumber:'1',blockHash:id('pricing'),
+   blockTimestamp:String(Date.parse('2026-11-28T22:00:00Z')/1000),baseFeeWei:'100000',l1FeeWei:'20000000000',
+   operatorFeeWei:'0',unsignedBundleBytes:'2048',outerGasLimit:'1500000',sources:['one','two']},
+  feePolicy:{bundleOperationCount:1,executionGasLimit:'1200000',preVerificationGas:'50000',maxFeePerGasWei:'1000000',
+   maxPriorityFeePerGasWei:'100000',bufferBps:10000,policyDigest:'1'.repeat(64),coverageDigest:'2'.repeat(64),attribution:{mode:'SEPARATE'}}};
  return {verified,account:owner,phase,input:params,estimate,charge:{transactionId:'wallet-flow:1',paymentAsset:`erc20:8453:${native}`,
   paymentKind:'STABLECOIN',paymentMethod:'PREPAID',rate:{unitsNumerator:'3',weiDenominator:'1000000000',evidenceDigest:'b'.repeat(64)}},now};
 }
@@ -51,8 +55,14 @@ test('Base purchase plans one bounded quote for the exact approval and purchase 
  assert.equal(permit.domain.verifyingContract.toLowerCase(),roles.paymaster);
  assert.equal(permit.permit.maximumPaymentUnits,result.quote.maximumPaymentUnits);
  assert.throws(()=>prepareReservedBaseWalletPermit(f,reservation,{...operation,initCode:'0x01'},'1'),/existing wallet/);
+ assert.throws(()=>prepareReservedBaseWalletPermit(f,reservation,{...operation,preVerificationGas:'49999'},'1'),/fee fields/);
  assert.throws(()=>prepareReservedBaseWalletPermit(f,reservation,{...operation,paymasterAndData:address(99)+'0'.repeat(64)},'1'),/Wrong paymaster/);
  assert.throws(()=>prepareReservedBaseWalletPermit(f,{...reservation,quote:{...reservation.quote,digest:'0'.repeat(64)}},operation,'1'),/committed quote/);
+ const included=quoteBaseWalletAction({...f,estimate:{...f.estimate,feePolicy:{...f.estimate.feePolicy,
+  attribution:{mode:'ENTRYPOINT_INCLUSIVE',includedL1Wei:'20000000000',includedOperatorWei:'0'}}}});
+ assert.equal(included.quote.operations[0].l1DataFeeCapWei,'0');
+ assert.equal(included.quote.maximumNetworkWei,'1200000000000');
+ assert.notEqual(included.quote.actionDigest,result.quote.actionDigest);
 });
 
 test('changed wallet, release, calls, estimate, or prepaid method cannot be quoted',()=>{

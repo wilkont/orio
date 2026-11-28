@@ -2,6 +2,7 @@ import { AbiCoder, Interface, getAddress, keccak256, sha256 } from 'ethers';
 import { quoteGas } from '../../services/control-foundation/src/gas-policy.ts';
 import { baseAutonomousWallet } from './autonomous-wallet.mjs';
 import { prepareGasPermit } from './gas-permit.mjs';
+import { applyBaseFeeTerms } from '../../services/control-foundation/src/base-network-fees.ts';
 
 const accountAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
@@ -57,12 +58,18 @@ export function quoteBaseWalletAction({verified,account,phase,input,estimate,cha
  // This adapter only supports the already-qualified prepaid ledger flow.
  // A future proceeds/additional balance adapter must not be implied by a quote.
  if(charge.paymentMethod!=='PREPAID')throw Error('Base candidate requires prepaid gas accounting');
+ const fees=applyBaseFeeTerms(estimate.feeObservation,estimate.feePolicy,Math.floor(current/1000));
+ if(BigInt(estimate.feeObservation.unsignedBundleBytes)<=BigInt((action.callData.length-2)/2)||
+  Date.parse(estimate.expiresAt)>(Number(estimate.feeObservation.blockTimestamp)+60)*1000)
+  throw Error('Bundle size or quote expiry is outside the admitted fee basis');
+ const quotedActionDigest=keccak256(AbiCoder.defaultAbiCoder().encode(['string','bytes32','bytes32'],
+  ['ORIO-BASE-WALLET-QUOTE/v2','0x'+action.actionDigest,'0x'+fees.basisDigest])).slice(2);
  const quote=quoteGas({transactionId:charge.transactionId,ownerRef:action.sender,chainId:action.chainId,
-  action:action.action,actionDigest:action.actionDigest,paymentAsset:charge.paymentAsset,paymentKind:charge.paymentKind,
+  action:action.action,actionDigest:quotedActionDigest,paymentAsset:charge.paymentAsset,paymentKind:charge.paymentKind,
   paymentMethod:charge.paymentMethod,rate:charge.rate,estimatedAt:estimate.estimatedAt,expiresAt:estimate.expiresAt,
-  operations:[{operationId:estimate.operationId,callDigest:action.callDigest,executionGasLimit:estimate.executionGasLimit,
-   maxFeePerGasWei:estimate.maxFeePerGasWei,l1DataFeeCapWei:estimate.l1DataFeeCapWei,otherNetworkFeeCapWei:estimate.otherNetworkFeeCapWei}]},now);
- return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,ledgerReserved:false,submitted:false};
+  operations:[{operationId:estimate.operationId,callDigest:action.callDigest,executionGasLimit:fees.executionGasLimit,
+   maxFeePerGasWei:fees.maxFeePerGasWei,l1DataFeeCapWei:fees.l1DataFeeCapWei,otherNetworkFeeCapWei:fees.otherNetworkFeeCapWei}]},now);
+ return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,feeBasisDigest:fees.basisDigest,ledgerReserved:false,submitted:false};
 }
 
 /** The reservation must come from GasControls.signingReservation. */
@@ -70,6 +77,12 @@ export function prepareReservedBaseWalletPermit(quoteInput,reservation,userOpera
  const {quote,action}=quoteBaseWalletAction(quoteInput);
  if(reservation.quote.digest!==quote.digest||userOperation.initCode!=='0x')
   throw Error('Base permit requires the committed quote and an existing wallet');
+ const policy=quoteInput.estimate.feePolicy;
+ if(userOperation.preVerificationGas!==policy.preVerificationGas||
+  typeof userOperation.gasFees!=='string'||!/^0x[0-9a-f]{64}(?![\s\S])/.test(userOperation.gasFees)||
+  BigInt(userOperation.gasFees.slice(0,34))!==BigInt(policy.maxPriorityFeePerGasWei)||
+  BigInt('0x'+userOperation.gasFees.slice(34))!==BigInt(policy.maxFeePerGasWei))
+  throw Error('Base permit fee fields differ from the admitted estimate');
  return prepareGasPermit({quote:reservation.quote,operationId:quote.operations[0].operationId,
   reserveReceipt:reservation.reserveReceipt,entryPoint:action.entryPoint,paymaster:action.paymaster,
   userOperation,revision,now:quoteInput.now});

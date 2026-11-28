@@ -26,6 +26,7 @@ const inputs = [
   control + 'scripts/verify-runtime-contracts.ts',
   control + 'scripts/prepare-base-activation.ts',
   control + 'scripts/observe-base-settlement.ts',
+  control + 'scripts/observe-base-network-fees.ts',
   'infrastructure/aws/autonomous-import-qualification-artifacts.json',
   'infrastructure/aws/autonomous-import-qualification-foundation.json',
   'infrastructure/aws/autonomous-import-qualification-worker.json',
