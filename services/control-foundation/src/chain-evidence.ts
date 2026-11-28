@@ -2,6 +2,8 @@ export interface ChainReader {
   readonly sourceId: string;
   request(method: 'eth_chainId' | 'eth_getTransactionReceipt' | 'eth_getBlockByNumber', params: unknown[]): Promise<unknown>;
 }
+/** A provider has not yet finalized the required height. Identity and proof failures are separate. */
+export class ChainFinalityPending extends Error {}
 export function chainObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Missing chain evidence');
   return value as Record<string, unknown>;
@@ -32,7 +34,7 @@ export async function finalizedReceipt(source: ChainReader, chainId: string, tra
     throw new Error('Transaction failed or receipt mismatch');
   const height = chainQuantity(receipt.blockNumber), blockHash = chainHash(receipt.blockHash);
   const finalized = chainObject(await source.request('eth_getBlockByNumber', ['finalized', false]));
-  if (height > chainQuantity(finalized.number)) throw new Error('Receipt is not finalized');
+  if (height > chainQuantity(finalized.number)) throw new ChainFinalityPending('Receipt is not finalized');
   const finalizedHash = chainHash(finalized.hash);
   const canonical = chainObject(await source.request('eth_getBlockByNumber', [receipt.blockNumber, false]));
   if (chainQuantity(canonical.number) !== height || chainHash(canonical.hash) !== blockHash)

@@ -6,7 +6,7 @@ import type {MonetaryState,Ratio} from './monetary-engine.ts';
 import {gasDigest} from './gas-policy.ts';
 import type {Posting,Account} from './ledger.ts';
 import {verifyFinalizedTokenTransfer} from './finalized-transfer.ts';
-import {chainHash,chainObject,chainQuantity} from './chain-evidence.ts';
+import {ChainFinalityPending,chainHash,chainObject,chainQuantity} from './chain-evidence.ts';
 const same=(a:unknown,b:unknown)=>gasDigest(a)===gasDigest(b);
 function ratio(n:bigint,d:bigint):Ratio{let a=n,b=d;while(b)[a,b]=[b,a%b];return {numerator:String(n/a),denominator:String(d/a)};}
 interface StateRow {configuration:AutonomousDeployment;state:MonetaryState;version:string;pending_units:string;company_units:string;block_number:string;log_index:string}
@@ -167,7 +167,7 @@ export class AutonomousSettlement {
    const read=async(source:AutonomousReader)=>{
     if(chainQuantity(await source.request('eth_chainId',[])).toString()!==this.c.chainId)throw Error('History chain mismatch');
     const final=chainObject(await source.request('eth_getBlockByNumber',['finalized',false]));
-    if(chainQuantity(final.number)<end)throw Error('History interval is not finalized');
+    if(chainQuantity(final.number)<end)throw new ChainFinalityPending('History interval is not finalized');
     const block=chainObject(await source.request('eth_getBlockByNumber',['0x'+end.toString(16),false]));
     if(chainQuantity(block.number)!==end||chainQuantity(final.number)===end&&chainHash(final.hash)!==chainHash(block.hash))throw Error('History block mismatch');return chainHash(block.hash);
    };

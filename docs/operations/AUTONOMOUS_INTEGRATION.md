@@ -70,4 +70,6 @@ Live two-source feed admission must include proxy powers, update cadence, source
 
 Run `npm run qualification:autonomous -- <new-inventory.json>` from `contracts` to pin the tracked autonomous contracts, SDK, importer, policy, migrations and private worker setup. The inventory records compiler and bytecode digests and cannot authorize financial execution. CI regenerates it as part of qualification.
 
+The private importer may mark a failure `retryable` when a provider reports a finalized height below the required receipt or history range. The caller can retry the same `step` after bounded backoff. Each call re-reads the durable cursor and repeats chain and accounting checks. Other verification or database failures retain the generic rejection, with no RPC or credential details in the response.
+
 Remaining release work includes live feed adapters and their evidence, larger-epoch processing, hosted wallet/recovery/provider connections, alternative relay/gas funding and actual Base cost allocation, deployment/signing permission scoped to new artifacts, hosted SQL/importer qualification, source/target migration evidence, actual reserve/customer rights and capital arrangements, and owner release acceptance. External review remains advisory. Production financial execution remains disabled.

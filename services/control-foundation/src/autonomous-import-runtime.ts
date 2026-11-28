@@ -4,6 +4,7 @@ import {Pool} from 'pg';
 import {AutonomousImportWorker} from './autonomous-import-worker.ts';
 import {AutonomousSettlement} from './autonomous-settlement.ts';
 import {HttpsAutonomousReader} from './chain-rpc.ts';
+import {ChainFinalityPending} from './chain-evidence.ts';
 import {autonomousConfiguration} from './finalized-autonomous.ts';
 import type {AutonomousDeployment} from './finalized-autonomous.ts';
 import {metadataCaSha256,metadataHost} from './metadata-iam.ts';
@@ -20,7 +21,9 @@ export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker
       Object.keys(event).length!==1||!Object.hasOwn(event,'action')||Reflect.get(event,'action')!=='step')
     throw Error('Invalid importer invocation');
    return {ok:true,result:await worker.step()};
-  } catch {
+  } catch (error) {
+   if(error instanceof ChainFinalityPending)
+    return {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED',retryable:true};
    // Provider endpoints and postgres diagnostics can contain private details.
    return {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};
   }

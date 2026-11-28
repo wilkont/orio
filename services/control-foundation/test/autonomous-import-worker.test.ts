@@ -2,6 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {AutonomousImportWorker} from '../src/autonomous-import-worker.ts';
 import type {AutonomousImportTarget} from '../src/autonomous-import-worker.ts';
+import {createAutonomousImportHandler} from '../src/autonomous-import-runtime.ts';
+import {ChainFinalityPending} from '../src/chain-evidence.ts';
 import {autonomousTopics} from '../src/finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from '../src/finalized-autonomous.ts';
 const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0'),hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
@@ -10,6 +12,15 @@ const topicAddress=(n:number)=>'0x'+'0'.repeat(24)+address(n).slice(2);
 function transfer(index=0,from=7,to=8){return {blockNumber:'0x2',blockHash:hash(2),logIndex:'0x'+index.toString(16),transactionHash:hash(20),address:c.currency,
  topics:[autonomousTopics.transfer,topicAddress(from),topicAddress(to)],data:hash(100),removed:false};}
 const checkpoint=(index=1)=>({...transfer(index),address:c.controller,topics:[autonomousTopics.checkpoint,hash(1),hash(0),hash(20)],data:'0x'});
+test('private invocation identifies delayed finality without exposing provider or database errors',async()=>{
+ const request={action:'step'};
+ const signal={ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};
+ const pending=createAutonomousImportHandler({step:async()=>{throw new ChainFinalityPending('Receipt is not finalized');}});
+ assert.deepEqual(await pending(request),{...signal,retryable:true});
+ assert.deepEqual(await pending({action:'step',throughBlock:'2'}),signal);
+ const failure=createAutonomousImportHandler({step:async()=>{throw Error('private provider error');}});
+ assert.deepEqual(await failure(request),signal);
+});
 function fixture(logs:unknown[]=[],mutate?:(source:string,method:string,params:unknown[],value:unknown)=>unknown){
  const calls:unknown[][]=[];
  const target:AutonomousImportTarget={cursor:async()=>({blockNumber:'1',logIndex:'-1'}),
