@@ -68,6 +68,7 @@ try{
   replay.result.journalSequence!==qualificationSettlement.payout.journalSequence)throw Error('Committed payout replay did not return the original journal');
  if(!signerDisabled()||aws('lambda','get-function-configuration','--function-name',fn).CodeSha256!==code)
   throw Error('Signing controls or function code changed during qualification');
- await writeFile(out,JSON.stringify({...result,committedPayoutReplay:replay.result,functionName:fn,codeSha256:code,checkedAt:new Date().toISOString()},null,2)+'\n');
+ await writeFile(out,JSON.stringify({...result,committedPayoutReplay:replay.result,functionName:fn,codeSha256:code,
+  databaseHost:env.ORIO_DATABASE_HOST,checkedAt:new Date().toISOString()},null,2)+'\n');
  console.log(JSON.stringify(result));
 }finally{await rm(dir,{recursive:true,force:true});}
