@@ -20,6 +20,7 @@ export class AutonomousSettlement {
  private readonly access:'maintenance'|'scoped';
  constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'='maintenance'){
   this.pool=pool;this.first=first;this.second=second;this.c=autonomousConfiguration(input);this.access=access;
+  if(this.c.chainId==='8453')throw Error('Autonomous mainnet database writes are disabled');
   if(access==='scoped'&&this.c.chainId!=='84532')throw Error('Scoped autonomous import requires Base Sepolia');
  }
  async initialize(){

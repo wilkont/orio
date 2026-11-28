@@ -8,6 +8,7 @@ import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
+import { observeBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
 
 const factoryFile='src/ORIOBaseLaunchController.sol',factoryName='ORIOBaseLaunchController';
 const masterAddress='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -56,8 +57,9 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   queue=call.then(()=>{},()=>{});
   return call;
  }});
- return prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ const draft=await prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>now});
+ return {draft,runtimeManifest,reader};
 }
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async()=>{
@@ -95,14 +97,16 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
  ok(await f.call(a,'set',[100_000_000,f.time()]));
  ok(await f.call(b,'set',[100_000_000,f.time()]));
- const draft=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
+ const {draft,runtimeManifest,reader}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
  const generated=[...controller.api.decodeFunctionData('activateIssuance',draft.calldata)];
  assert.deepEqual(generated,[draft.approvalSetDigest,BigInt(draft.authorizationExpiresAt)]);
  const activated=await f.govern(controller,'activateIssuance',generated);ok(activated);
+ const activationTime=f.time();
  assert.deepEqual([...f.logs(activated,controller).find(log=>log.name==='IssuanceActivated').args],generated);
  rejected(await f.govern(controller,'activateIssuance',argsFor(id('replacement approval'))));
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],draft.approvalSetDigest);
- ok(await f.call(controller,'purchase',purchase));
+ const bought=await f.call(controller,'purchase',purchase);ok(bought);
+ const purchaseTime=f.time();
  const atoms=(await f.read(currency,'balanceOf',[owner.address]))[0];
  assert.equal(atoms,990_000_000_000_000_000n);
  const origin=(await f.read(controller,'origin'))[0],epochId=(await f.read(controller,'currentEpochId'))[0],close=origin+epochId*60n;
@@ -113,10 +117,43 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  ok(await f.call(controller,'enqueue',[request,owner.signingKey.sign(digest).serialized],f.outsiderKey));
  f.setTime(close);
  ok(await f.call(controller,'settleEpoch',[],f.outsiderKey));
- ok(await f.call(payouts,'claimFor',[outsider.address],f.outsiderKey));
+ const paid=await f.call(payouts,'claimFor',[outsider.address],f.outsiderKey);ok(paid);
  assert.equal((await f.read(master,'balanceOf',[outsider.address]))[0],980_100n);
  assert.equal((await f.read(currency,'totalSupply'))[0],0n);
  for(const name of ['pause','unpause','setLaunchAuthority','sweep','upgradeToAndCall']) assert.equal(controller.api.hasFunction(name),false);
+ // Observer uses actual logs from the disconnected execution, with synthetic canonical RPC anchors.
+ const hex=value=>'0x'+BigInt(value).toString(16),blockHash=height=>id('offline block '+height);
+ const records=new Map();
+ const recordReceipt=(result,height,timestamp,topic)=>{
+  const transactionHash=id('offline transaction '+height),identity={transactionHash,blockNumber:hex(height),blockHash:blockHash(height)};
+  const logs=result.execResult.logs.map(([address,topics,data],index)=>({...identity,address:bytesToHex(address),
+   topics:topics.map(bytesToHex),data:bytesToHex(data),logIndex:hex(index),removed:false}));
+  const position=logs.findIndex(log=>log.topics[0]===id(topic));assert.ok(position>=0);
+  records.set(transactionHash,{height,timestamp,receipt:{...identity,status:'0x1',logs}});
+  return {transactionHash,logIndex:String(position)};
+ };
+ const launch=recordReceipt(activated,2,activationTime,'IssuanceActivated(bytes32,uint48)');
+ const execution=recordReceipt(bought,3,purchaseTime,'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
+ const payout=recordReceipt(paid,4,f.time(),'PayoutClaimed(address,uint256)');
+ const observedReader=sourceId=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getTransactionReceipt')return records.get(params[0]).receipt;
+  if(method==='eth_getBlockByNumber'){
+   const n=params[0]==='finalized'?5:Number(BigInt(params[0]));
+   const timestamp=[...records.values()].find(r=>r.height===n)?.timestamp??f.time();
+   return {number:hex(n),hash:blockHash(n),timestamp:hex(timestamp)};
+  }
+  assert.deepEqual(params[1],{blockHash:blockHash(5),requireCanonical:true});
+  return reader(sourceId).request(method,[params[0],{blockHash:id('disconnected launch checkpoint'),requireCanonical:true}]);
+ }});
+ const scope={deployment:{id:'base-fixture',chainId:'8453',deploymentBlock:'1',controller:controller.address,
+   currency:currency.address,vault,master:masterAddress,claims:payouts.address,companyRecipient:owner.address,masterDecimals:6},
+  contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...launch,approvalSetDigest:draft.approvalSetDigest},
+  first:observedReader('vm-provider-one'),second:observedReader('vm-provider-two'),nowSeconds:Number(f.time())};
+ for(const [action,fact] of [['execution',execution],['payout',payout]]){
+  const observation=await observeBaseSettlement({...scope,receipt:{...fact,action}});
+  assert.equal(observation.receipt.transactionHash,fact.transactionHash);assert.equal(observation.ledgerPosted,false);
+ }
 });
 
 test('Base launch controller refuses a qualification chain',async()=>{

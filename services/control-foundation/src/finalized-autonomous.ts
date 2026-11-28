@@ -2,19 +2,21 @@ import {chainAddress,chainHash,chainObject,chainQuantity,finalizedReceipt,finali
 import type {ChainReader} from './chain-evidence.ts';
 import {gasDigest} from './gas-policy.ts';
 export interface AutonomousDeployment {
- id:string;chainId:'84532'|'31337';deploymentBlock:string;controller:string;currency:string;vault:string;master:string;claims:string;companyRecipient:string;masterDecimals:number;
+ id:string;chainId:'8453'|'84532'|'31337';deploymentBlock:string;controller:string;currency:string;vault:string;master:string;claims:string;companyRecipient:string;masterDecimals:number;
 }
 export interface AutonomousReader extends ChainReader {
  request(method:'eth_chainId'|'eth_getTransactionReceipt'|'eth_getBlockByNumber'|'eth_getLogs',params:unknown[]):Promise<unknown>;
 }
 export function autonomousConfiguration(input:AutonomousDeployment):AutonomousDeployment {
  const c=structuredClone(input);
- if(!/^[a-z][a-z0-9_-]{0,63}$/.test(c.id)||!['84532','31337'].includes(c.chainId)||!Number.isInteger(c.masterDecimals)||c.masterDecimals<0||c.masterDecimals>18)
+ if(!/^[a-z][a-z0-9_-]{0,63}$/.test(c.id)||!['8453','84532','31337'].includes(c.chainId)||!Number.isInteger(c.masterDecimals)||c.masterDecimals<0||c.masterDecimals>18)
   throw Error('Invalid autonomous qualification deployment');
  if(typeof c.deploymentBlock!=='string'||!/^(0|[1-9][0-9]{0,77})$/.test(c.deploymentBlock))throw Error('Invalid autonomous deployment block');
  const keys=['controller','currency','vault','master','claims'] as const;
  for(const key of keys)c[key]=chainAddress(c[key]);
  c.companyRecipient=chainAddress(c.companyRecipient);
+ if(c.chainId==='8453'&&(c.master!=='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||c.masterDecimals!==6||c.deploymentBlock==='0'))
+  throw Error('Base mainnet observation requires native USDC and a deployment block');
  if(new Set(keys.map(key=>c[key])).size!==5||keys.some(key=>c[key]===zero)||c.companyRecipient===zero||keys.some(key=>c[key]===c.companyRecipient))throw Error('Invalid autonomous identities');
  return c;
 }

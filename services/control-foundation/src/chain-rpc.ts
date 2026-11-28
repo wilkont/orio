@@ -156,6 +156,21 @@ export class HttpsChainReader implements ChainReader {
   }
 }
 
+/** Evidence reader for the read-only activated-Base settlement observer. */
+export class HttpsBaseSettlementReader implements ChainReader, ReserveReader {
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+    this.sourceId=this.transport.sourceId;
+  }
+  async request(method:Method|ReserveMethod,params:unknown[]):Promise<unknown>{
+    if (!['eth_chainId','eth_getTransactionReceipt','eth_getBlockByNumber','eth_getCode','eth_call'].includes(method))
+      throw Error('Unsupported read-only Base settlement request');
+    return this.transport.request(method,params);
+  }
+}
+
 /** Capability diagnostics only; no estimation, sponsorship, signing or submission. */
 export class HttpsBundlerReader implements BundlerReader {
   readonly sourceId: string;
