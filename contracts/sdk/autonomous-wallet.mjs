@@ -11,8 +11,9 @@ const uint=(n,positive=false)=>{
 };
 const address=a=>{const v=getAddress(a);if(v==='0x'+'0'.repeat(40))throw Error('Zero wallet address');return v;};
 const hash=h=>{if(typeof h!=='string'||!/^0x[0-9a-fA-F]{64}$/.test(h)||BigInt(h)===0n)throw Error('Invalid wallet request ID');return h;};
-function configuration(input){
- const c=structuredClone(input);if(!['84532','31337'].includes(c.chainId))throw Error('Autonomous wallet qualification chains only');
+function configuration(input,mainnet=false){
+ const c=structuredClone(input);
+ if(mainnet?c.chainId!=='8453':!['84532','31337'].includes(c.chainId))throw Error('Wrong autonomous wallet network');
  for(const k of ['controller','currency','vault','master','claims'])c[k]=address(c[k]);
  if(new Set(['controller','currency','vault','master','claims'].map(k=>c[k])).size!==5)throw Error('Conflicting wallet identities');return c;
 }
@@ -22,8 +23,7 @@ const plan=(phase,calls)=>({phase,calls,actionDigest:keccak256(AbiCoder.defaultA
  * Deployment and snapshot must come from admitted chain readers, never a website form.
  * Each returned phase needs a separately authorized full network-cost quote.
  */
-export function autonomousWallet(input){
- const c=configuration(input);
+function buildWallet(c){
  return {
   purchase({requestId,version,grossMasterUnits,minimumAtoms}){
    hash(requestId);uint(version);uint(grossMasterUnits,true);uint(minimumAtoms,true);
@@ -54,4 +54,23 @@ export function autonomousWallet(input){
   release:requestId=>plan('REDEMPTION_RELEASE',[call(c.controller,controller.encodeFunctionData('releaseExpired',[hash(requestId)]))]),
   transfer:({recipient,atoms})=>plan('TRANSFER',[call(c.currency,token.encodeFunctionData('transfer',[address(recipient),uint(atoms,true)]))]),
  };
+}
+
+export function autonomousWallet(input){
+ return buildWallet(configuration(input));
+}
+
+/** Mainnet calldata only. Pass a deployment returned by the read-only finalized
+ * activation verifier. This does not attest gas readiness or broadcast. */
+export function baseAutonomousWallet(verified){
+ const c=configuration(verified.configuration,true);
+ if(c.master.toLowerCase()!=='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
+  verified.runtime?.status!=='VERIFIED_LISTED_RUNTIME_ONLY'||verified.runtime.chainId!=='8453'||
+  !/^[a-f0-9]{64}(?![\s\S])/.test(verified.runtime.contractSetDigest)||
+  !/^0x[0-9a-f]{64}(?![\s\S])/.test(verified.approvalSetDigest)||BigInt(verified.approvalSetDigest)===0n)
+  throw Error('Verified Base launch required');
+ const listed=new Map(verified.runtime.contracts.map(contract=>[contract.role,contract.address]));
+ for(const [role,value] of [['controller',c.controller],['currency',c.currency],['reserve-vault',c.vault],['master',c.master],['withdrawal-claims',c.claims]])
+  if(listed.get(role)!==value.toLowerCase())throw Error('Wallet runtime binding mismatch');
+ return buildWallet(c);
 }

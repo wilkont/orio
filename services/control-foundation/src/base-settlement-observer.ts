@@ -21,17 +21,16 @@ const after=(block:string,log:string,previousBlock:string,previousLog:string)=>
 
 /** Read-only observation. Inputs come from verified release/activation archives,
  * not user-submitted receipts. No database or execution capability is present. */
-export async function verifyObservedBaseSettlement(input:{
+export interface ActivatedBaseEvidenceInput {
  deployment:AutonomousDeployment; contractSetDigest:string; runtimeManifest:Buffer;
  activation:{transactionHash:string;logIndex:string;approvalSetDigest:string};
- receipt:{action:'execution'|'payout';transactionHash:string;logIndex:string};
  first:BaseSettlementReader;second:BaseSettlementReader;nowSeconds?:number;
-}){
+}
+export async function verifyActivatedBaseDeployment(input:ActivatedBaseEvidenceInput){
  const c=autonomousConfiguration(input.deployment),{first,second}=input;
- const tx=chainHash(input.receipt.transactionHash),receiptIndex=index(input.receipt.logIndex),action=input.receipt.action;
  const activationTx=chainHash(input.activation.transactionHash),activationIndex=index(input.activation.logIndex);
  const approvalSetDigest=chainHash(input.activation.approvalSetDigest);
- if(c.chainId!=='8453'||!['execution','payout'].includes(action)||approvalSetDigest==='0x'+'0'.repeat(64))
+ if(c.chainId!=='8453'||approvalSetDigest==='0x'+'0'.repeat(64))
   throw Error('Invalid Base settlement observation scope');
  const runtime=await verifyRuntimeContractEvidence({chainId:c.chainId,contractSetDigest:input.contractSetDigest},
   input.runtimeManifest,first,second,input.nowSeconds);
@@ -61,13 +60,23 @@ export async function verifyObservedBaseSettlement(input:{
  }));
  if(gasDigest(activated[0])!==gasDigest(activated[1]))throw Error('Launch receipt providers disagree');
  const live=activated[0]!;
+ return {configuration:c,runtime,approvalSetDigest,activation:{transactionHash:activationTx,logIndex:activationIndex,...live}};
+}
+
+export async function verifyObservedBaseSettlement(input:ActivatedBaseEvidenceInput&{
+ receipt:{action:'execution'|'payout';transactionHash:string;logIndex:string};
+}){
+ const tx=chainHash(input.receipt.transactionHash),receiptIndex=index(input.receipt.logIndex),action=input.receipt.action;
+ if(!['execution','payout'].includes(action))throw Error('Invalid Base settlement observation action');
+ const {configuration:c,runtime,approvalSetDigest,activation}=await verifyActivatedBaseDeployment(input);
+ const {first,second}=input;
  const fact:BaseShadowFact=action==='execution'?{action,proof:await verifyAutonomousExecution(first,second,c,tx,receiptIndex)}:
   {action,proof:await verifyAutonomousClaim(first,second,c,tx,receiptIndex)};
  const proof=fact.proof;
- if(!after(proof.blockNumber,receiptIndex,live.blockNumber,activationIndex)||BigInt(proof.blockNumber)>BigInt(runtime.blockNumber))
+ if(!after(proof.blockNumber,receiptIndex,activation.blockNumber,activation.logIndex)||BigInt(proof.blockNumber)>BigInt(runtime.blockNumber))
   throw Error('Settlement receipt outside the activated release envelope');
  const observation={status:'VERIFIED_FINALIZED_SETTLEMENT_OBSERVATION' as const,chainId:c.chainId,action,
-  contractSetDigest:runtime.contractSetDigest,approvalSetDigest,activation:{transactionHash:activationTx,logIndex:activationIndex,...live},
+  contractSetDigest:runtime.contractSetDigest,approvalSetDigest,activation,
   receipt:{transactionHash:tx,logIndex:receiptIndex,blockNumber:proof.blockNumber,blockHash:proof.blockHash,proofDigest:gasDigest(proof)},
   checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash},ledgerPosted:false};
  return {observation,fact};
