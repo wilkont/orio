@@ -13,12 +13,24 @@ The on-chain controller/vault model requires actual native master stablecoins he
 ## Ordered preparation
 
 1. Establish and verify protected signing identities and recovery/revocation procedures. Separate governance, settlement, valuation, gas reservation and gas operations authority; one accountable owner may approve multiple categories under current policy, but permissions and signing purposes remain explicit.
-2. Complete qualification contracts and backend event adapters, database migration/recovery, customer authorization/recovery, canonical observation, provider/paymaster admission and full network-cost reconciliation. Current contract candidates reject Base mainnet. No unsigned environment flag or test pass changes that boundary.
+2. Complete qualification contracts and backend event adapters, database migration/recovery, customer authorization/recovery, canonical observation, provider/paymaster admission and full network-cost reconciliation. The older qualification contracts reject Base mainnet; the separate Base mainnet candidates are not proof of deployment, operational readiness or release authority. No unsigned environment flag or test pass changes that boundary.
 3. For a separately accepted production candidate, record exact chain, code hashes, controller, vault, ORIO currency, master asset and governance configuration. Independently reconcile authentic supply, balances, liabilities, company fees, residuals and outstanding gas obligations. Unavailable data is not zero.
 4. Prepare actual funding instructions only after recipients and bytecode are verified. Customer backing must not fund company ETH gas inventory. An empty original-genesis state must be observed, not assumed. Customer issuance must collect validated master value atomically under the approved monetary policy.
 5. The owner performs any actual asset-funding transaction through the authorized financial interface with the exact verified recipient and amount. No transfer, purchase, bank account opening or custody agreement is executed by this runbook. Never ask for private keys in chat.
 6. Reconcile the resulting finalized evidence through the dual-ledger path and retain immutable receipts/checkpoints. A new key, one successful transfer or a funded gas balance does not establish complete production acceptance.
 7. Activate only the specific qualified capabilities and eligible participant scope covered by accountable release evidence. Preserve emergency containment, monitoring, backups/restoration, customer support and treasury replenishment limits. No mandatory external-review waiting period is introduced.
+
+### Signed Base Gas Treasury readiness evidence
+
+The `operations` approval covers the exact operations evidence bytes. For the unsigned Base activation draft, this evidence must be a JSON object with `schemaVersion: 1`, a `baseGas` object containing exactly the five fields below, and any other operational records the approver actually reviewed. Populate it from qualified production observations and approved company limits, not from the test fixture:
+
+- `reservationSigner`: lowercase, nonzero address of the approved protected gas-reservation identity.
+- `revision`: the live paymaster revision as a positive decimal string.
+- `minimumDepositWei`: the explicitly approved positive minimum company gas deposit, as a decimal wei string. No default amount is authorized.
+- `entryPointCodeHash`: the 32-byte Keccak hash used to bind Base EntryPoint v0.8 in the deployment.
+- `paymasterCodeHash`: the 32-byte Keccak hash used to bind the paymaster in the wallet factory deployment.
+
+After separately approved and qualified gas configuration, the read-only preflight checks the canonical EntryPoint, the paymaster's governance, signer, revision and enabled state, the wallet factory's paymaster binding and both constructor code-hash commitments. At the same finalized block it checks that the deposit reported by EntryPoint agrees with the paymaster's view and is at least the signed minimum. The preflight neither funds nor enables gas and does not establish an ongoing gas budget or a live bundler path. A signed minimum is not spending authority. Keep financial settlement disabled until exact activation authorization; recheck time-sensitive state before any separately authorized on-chain scheduling or execution.
 
 ## Current facts and missing work
 

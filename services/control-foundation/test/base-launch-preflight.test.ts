@@ -11,19 +11,26 @@ const now=1_800_000_000_000,time=BigInt(Math.floor(now/1000));
 const blockHash='0x'+'a'.repeat(64);
 const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0');
 const master='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const roles=['controller','launch-authority','master','currency','reserve-vault','reserve-oracle','withdrawal-claims',
  'settlement-locks','price-feed-first','price-feed-second','entry-point','paymaster','wallet-factory'];
-const expected=new Map(roles.map((role,i)=>[role,role==='master'?master:address(i+1)]));
+const expected=new Map(roles.map((role,i)=>[role,role==='master'?master:role==='entry-point'?entryPoint:address(i+1)]));
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
 const key=generateKeyPairSync('ed25519');
 const issuer={id:'test-owner',principalId:'test-owner',roles:[...gates],publicKeyPem:key.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false};
 
-function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string; change?:string; split?:string}={}){
- const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
+const gasPolicy={minimumDepositWei:'100',reservationSigner:address(30),revision:'3',
+ entryPointCodeHash:'0x'+'e'.repeat(64),paymasterCodeHash:'0x'+'f'.repeat(64)};
+function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string; change?:string; split?:string;
+ operations?:unknown; wrongEntryPoint?:boolean; paused?:boolean; deposit?:bigint; mismatchedDeposit?:boolean;
+ wrongFactory?:boolean; wrongSigner?:boolean}={}){
+ const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
+  role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts}));
  const deployment:Deployment={mode:opts.mode??'public-live',chainId:'8453',projectId:'orio-spc-3-prod',
   contractSetDigest:sha(runtimeManifest),releaseDigest:'a'.repeat(64)};
  const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('disconnected fixture '+g)]));
+ gateEvidence.operations=Buffer.from(JSON.stringify(opts.operations??{schemaVersion:1,baseGas:gasPolicy}));
  const approvals=gates.map((gate,i)=>{
   const data={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]!),signerId:issuer.id,issuedAt:now-1,
    expiresAt:now+(opts.window??80000)+i*1000};
@@ -40,12 +47,29 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
   if(method==='eth_getBlockByNumber')return {number:'0x2',hash:blockHash,timestamp:'0x'+(time-60n).toString(16)};
   assert.deepEqual(params[1],{blockHash,requireCanonical:true});
   if(method==='eth_getCode')return '0x60';
-  const {data}=params[0] as {data:string};
+  const {data,to}=params[0] as {data:string;to:string};
   const role=selectors.get(data);
   if((opts.change===data)||(opts.split===data&&sourceId==='second'))return '0x'+word(9n);
   if(role)return '0x'+word(BigInt(expected.get(role)!));
   if(data==='0x57de26a4')return '0x'+word(10n**36n)+word(1n);
   if(data==='0xf27a0c92')return '0x'+word(60n);
+  if(data==='0x70a08231'+word(BigInt(expected.get('paymaster')!))){
+   assert.equal(to,entryPoint);return '0x'+word(opts.deposit??110n);
+  }
+  if(to===expected.get('paymaster')||to===expected.get('wallet-factory')){
+   const gasCalls:Record<string,string>={
+    '0xb0d691fe':'0x'+word(BigInt(opts.wrongFactory&&to===expected.get('wallet-factory')?address(13):entryPoint)),
+    '0xbc98cdec':gasPolicy.entryPointCodeHash,
+    '0x8da5cb5b':'0x'+word(BigInt(expected.get('launch-authority')!)),
+    '0x011a423c':'0x'+word(BigInt(opts.wrongSigner?address(31):gasPolicy.reservationSigner)),
+    '0xc7dee18f':'0x'+word(opts.paused?0n:1n),
+    '0x7cc96380':'0x'+word(BigInt(gasPolicy.revision)),
+    '0x16e4cbf9':'0x'+word(BigInt(expected.get('paymaster')!)),
+    '0xd47f3d3e':gasPolicy.paymasterCodeHash,
+    '0xc399ec88':'0x'+word(opts.mismatchedDeposit?109n:opts.deposit??110n),
+   };
+   assert.ok(gasCalls[data]);return gasCalls[data];
+  }
   assert.ok(['0x3c2b3f54','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d'].includes(data)||data.startsWith('0x70a08231'));
   return '0x'+word(0n);
  }});
@@ -60,7 +84,21 @@ test('draft pins the approval set, controller, chain and earliest expiry without
  assert.equal(result.financialExecutionEnabled,false);
  assert.equal(result.authorizationExpiresAt,String(time+80n));
  assert.equal(result.calldata,'0xf5a8fbfb'+result.approvalSetDigest.slice(2)+word(time+80n));
+ assert.deepEqual(result.gasTreasury,{paymaster:expected.get('paymaster'),walletFactory:expected.get('wallet-factory'),
+  depositWei:'110',minimumDepositWei:'100',revision:'3'});
  assert.deepEqual(await prepareBaseActivation({...f,approvals:f.approvals.reverse()}),result);
+});
+test('launch draft rejects unapproved, unfunded or miswired gas operations',async()=>{
+ await assert.rejects(prepareBaseActivation(fixture({operations:{schemaVersion:1}})),/Signed operations evidence/);
+ await assert.rejects(prepareBaseActivation(fixture({operations:{schemaVersion:1,baseGas:{...gasPolicy,minimumDepositWei:'0'}}})),/Signed operations evidence/);
+ await assert.rejects(prepareBaseActivation(fixture({operations:{schemaVersion:1,baseGas:{...gasPolicy,revision:'18446744073709551616'}}})),/Signed operations evidence/);
+ await assert.rejects(prepareBaseActivation(fixture({wrongEntryPoint:true})),/pin Base EntryPoint/);
+ for(const bad of [{paused:true},{wrongFactory:true},{wrongSigner:true}])
+  await assert.rejects(prepareBaseActivation(fixture(bad)),/paymaster or wallet factory/);
+ await assert.rejects(prepareBaseActivation(fixture({split:'0x011a423c'})),/inconsistent finalized activation state/);
+ await assert.rejects(prepareBaseActivation(fixture({deposit:99n})),/Gas Treasury deposit/);
+ await assert.rejects(prepareBaseActivation(fixture({mismatchedDeposit:true})),/Gas Treasury deposit/);
+ assert.equal((await prepareBaseActivation(fixture({deposit:100n}))).gasTreasury.depositWei,'100');
 });
 test('preflight denies weaker approval scope, tampering, incomplete bindings and unsafe time/state',async()=>{
  await assert.rejects(prepareBaseActivation(fixture({mode:'controlled-live'})),/scope/);

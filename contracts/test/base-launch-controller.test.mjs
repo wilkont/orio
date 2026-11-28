@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createBlock } from '@ethereumjs/block';
-import { Interface, TypedDataEncoder, Wallet, ZeroHash, id } from 'ethers';
+import { Interface, TypedDataEncoder, Wallet, ZeroHash, id, keccak256 } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
+import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -13,7 +14,10 @@ import { rehearseBaseAccounting } from '../../services/control-foundation/src/ba
 
 const factoryFile='src/ORIOBaseLaunchController.sol',factoryName='ORIOBaseLaunchController';
 const masterAddress='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-const artifacts=compileAutonomousContracts(true);
+const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
+const entrySource='@account-abstraction/contracts/core/EntryPoint.sol',gasSource='src/ORIOBaseGasContracts.sol';
+const gasArtifacts=compileContracts(true,undefined,true);
+const artifacts={...compileAutonomousContracts(true),[entrySource]:gasArtifacts[entrySource],[gasSource]:gasArtifacts[gasSource]};
 const ok=result=>assert.equal(result.execResult.exceptionError,undefined,bytesToHex(result.execResult.returnValue));
 const rejected=result=>assert.notEqual(result.execResult.exceptionError,undefined);
 const child=(address,path,name)=>({address,api:new Interface(artifacts[path][name].abi)});
@@ -22,12 +26,23 @@ const fakeFeed=vm=>vm.deploy('test/AutonomousFixtures.sol','AutonomousTestFeed',
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 
 async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
+ const runtime=address=>f.vm.stateManager.getCode(createAddressFromString(address));
+ const entry=await f.deploy(entrySource,'EntryPoint',[]);
+ const entryCode=await runtime(entry.address);
+ // Disconnected VM only; the constructor-bound SenderCreator stays at its
+ // fixture address. Here we use the real deposited balance and getters.
+ await f.vm.stateManager.putCode(createAddressFromString(entryPoint),entryCode);
+ const entryPointCodeHash=keccak256(entryCode);
+ const pm=await f.deploy(gasSource,'ORIOBaseTreasuryPaymaster',[entryPointCodeHash,f.authority.address]);
+ const paymasterCodeHash=keccak256(await runtime(pm.address));
+ const wallet=await f.deploy(gasSource,'ORIOBaseRecoverableGasAccountFactory',[entryPointCodeHash,pm.address,paymasterCodeHash]);
+ ok(await f.govern(pm,'configure',[f.sender,true,0]));
+ const minimumDepositWei=10n**15n;
  const roles={'controller':controller.address,'launch-authority':f.authority.address,'master':masterAddress,
   'currency':currency.address,'reserve-vault':vault,'withdrawal-claims':payouts.address,
   'reserve-oracle':(await f.read(controller,'oracle'))[0],'settlement-locks':(await f.read(controller,'locks'))[0],
-  'price-feed-first':a.address,'price-feed-second':b.address};
- // Distinct code-bearing placeholders only for the preflight's separate service roles.
- for(const role of ['entry-point','paymaster','wallet-factory'])roles[role]=(await fakeFeed(f)).address;
+  'price-feed-first':a.address,'price-feed-second':b.address,'entry-point':entryPoint,
+  paymaster:pm.address,'wallet-factory':wallet.address};
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
   await Promise.all(Object.entries(roles).map(async([role,address])=>({role,address:address.toLowerCase(),
    runtimeSha256:sha(await f.vm.stateManager.getCode(createAddressFromString(address)))})))}));
@@ -36,6 +51,8 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  const trustRegistryBytes=Buffer.from(JSON.stringify([{id:signerId,principalId:signerId,roles:gates,
   publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false}]));
  const gateEvidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from('synthetic '+gate)]));
+ gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
+  minimumDepositWei:String(minimumDepositWei),entryPointCodeHash,paymasterCodeHash}}));
  const approvals=gates.map(gate=>{
   const entry={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]),signerId,issuedAt:now,expiresAt};
   return {...entry,signature:sign(null,approvalBytes(entry),keys.privateKey).toString('base64')};
@@ -58,8 +75,12 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   queue=call.then(()=>{},()=>{});
   return call;
  }});
- const draft=await prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ const preflight=()=>prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>now});
+ await assert.rejects(preflight(),/Gas Treasury deposit/);
+ ok(await f.call(pm,'deposit',[],f.key,minimumDepositWei));
+ const draft=await preflight();
+ assert.equal(draft.gasTreasury.depositWei,String(minimumDepositWei));
  return {draft,runtimeManifest,reader};
 }
 
