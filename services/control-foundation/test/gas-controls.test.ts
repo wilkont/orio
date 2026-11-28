@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash,generateKeyPairSync,randomUUID,sign } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { ControlLedger } from '../src/ledger.ts';
@@ -12,6 +12,7 @@ import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
+import { baseGasQualificationApprovalBytes,stageLocalBaseGasQualificationCommand } from '../src/base-gas-close-preparation.ts';
 
 const rootUrl = new URL(process.env.ORIO_TEST_DATABASE_URL ?? 'about:blank');
 if (!['127.0.0.1', 'localhost'].includes(rootUrl.hostname) || rootUrl.pathname !== '/orio_test')
@@ -165,8 +166,21 @@ test('disposable Base gas closer gives a bound worker exactly one idempotent clo
    "SELECT orio_ledger.create_account('foreign','USD','debit',false)",
   ])await assert.rejects(worker.query(sql),/permission denied/);
   await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
-  await pool.query('INSERT INTO orio_gas.base_close_commands VALUES($1,$2,$3,$4,$5,$6::jsonb,clock_timestamp()+interval \'5 minutes\')',
-   [roles[0],q.transactionId,q.digest,signed,policy,JSON.stringify(proof.cost)]);
+  const keys=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(keys.publicKey.export({type:'spki',format:'pem'}));
+  const trust={publicKeyPem,expectedTrustSha256:createHash('sha256').update(publicKeyPem).digest('hex'),expectedCodeSha256:'6'.repeat(64)};
+  const issuedAt=Date.now(),body={transactionId:q.transactionId,operationId:input.operationId,executionRef:proof.cost.executionRef,
+   quoteDigest:q.digest,evidenceDigest:proof.cost.evidenceDigest,signedPayloadDigest:signed,policyDigest:policy,
+   codeSha256:trust.expectedCodeSha256,issuedAt,expiresAt:issuedAt+60_000};
+  const approve=(details:typeof body)=>({...details,signature:sign(null,baseGasQualificationApprovalBytes(details),keys.privateKey).toString('base64')});
+  const first=baseFeeSource('one',{time:stamp}),second=baseFeeSource('two',{time:stamp});
+  const stage=(approved=approve(body))=>stageLocalBaseGasQualificationCommand(pool,first,second,input,approved,trust);
+  await assert.rejects(stage({...approve(body),evidenceDigest:'5'.repeat(64)}),/signature/);
+  await assert.rejects(stage(approve({...body,signedPayloadDigest:'7'.repeat(64)})),/binding missing/);
+  const assigned=await stage();
+  assert.deepEqual(await stage(),assigned);
+  assert.equal((await pool.query('SELECT approval_digest FROM orio_gas.base_close_commands')).rows[0].approval_digest,assigned.approvalDigest);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.closures')).rowCount,0);
+  await assert.rejects(stage(approve({...body,policyDigest:'8'.repeat(64)})),/Conflicting previously staged/);
   await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
   const command="SELECT orio_gas.apply_bound_base_close() AS result";
   const same=await Promise.all([bound!.query(command),bound!.query(command)]);

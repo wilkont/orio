@@ -16,7 +16,8 @@ CREATE TABLE orio_gas.base_close_commands(
  signed_payload_digest text NOT NULL CHECK(signed_payload_digest ~ '^[a-f0-9]{64}$'),
  policy_digest text NOT NULL CHECK(policy_digest ~ '^[a-f0-9]{64}$'),
  cost jsonb NOT NULL,
- expires_at timestamptz NOT NULL
+ expires_at timestamptz NOT NULL,
+ approval_digest text NOT NULL CHECK(approval_digest ~ '^[a-f0-9]{64}$')
 );
 CREATE TRIGGER immutable_base_close_command BEFORE UPDATE OR DELETE ON orio_gas.base_close_commands
  FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
