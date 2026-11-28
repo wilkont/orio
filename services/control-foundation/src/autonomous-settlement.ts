@@ -43,14 +43,20 @@ export class AutonomousSettlement {
   if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_fact($1,$2::jsonb,$3::bigint)',[ref,JSON.stringify(fact),sequence]);
   else await client.query('INSERT INTO orio_autonomous.facts VALUES($1,$2,$3::jsonb,$4)',[ref,this.c.id,JSON.stringify(fact),sequence]);
  }
- private async apply(proof:Position,indices:string[],fact:unknown,transition:(row:StateRow,post:(label:string,token:boolean|'USD54_MONETARY_MEMO',normal:'debit'|'credit',side:'debit'|'credit',units:bigint)=>void)=>StateRow){
+ private async apply(proof:Position,indices:string[],fact:unknown,transition:(row:StateRow,post:(label:string,token:boolean|'USD54_MONETARY_MEMO',normal:'debit'|'credit',side:'debit'|'credit',units:bigint)=>void)=>StateRow,committedOnly=false){
   const client=await this.pool.connect(),ref=this.ref(proof.transactionHash,proof.logIndex);
   try{
    await client.query('BEGIN');
    const row=(await client.query<StateRow>('SELECT configuration,state,version::text,pending_units::text,company_units::text,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1 FOR UPDATE',[this.c.id])).rows[0];
    if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
-   const prior=(await client.query<{proof:unknown;journal_sequence:string|null}>('SELECT proof,journal_sequence::text FROM orio_autonomous.facts WHERE external_ref=$1',[ref])).rows[0];
-   if(prior){if(!same(prior.proof,fact))throw Error('Autonomous replay conflict');await client.query('COMMIT');return prior.journal_sequence;}
+   if(committedOnly&&(row.block_number!==proof.blockNumber||row.log_index!==proof.logIndex))
+    throw Error('Committed payout journal required at the current cursor');
+   const prior=(await client.query<{proof:unknown;journal_sequence:string|null}>('SELECT proof,journal_sequence::text FROM orio_autonomous.facts WHERE external_ref=$1 AND deployment_id=$2',[ref,this.c.id])).rows[0];
+   if(prior){
+    if(!same(prior.proof,fact)||committedOnly&&prior.journal_sequence===null)throw Error('Autonomous replay conflict');
+    await client.query('COMMIT');return prior.journal_sequence;
+   }
+   if(committedOnly)throw Error('Committed payout journal required for replay probe');
    if(BigInt(proof.blockNumber)<BigInt(row.block_number)||BigInt(proof.blockNumber)===BigInt(row.block_number)&&BigInt(proof.logIndex)<=BigInt(row.log_index))throw Error('Autonomous history is out of order');
    await verifyAutonomousCoverage(this.first,this.second,this.c,row,proof,indices);
    const accounts=new Map<string,Account & {label:string}>(),amounts=new Map<string,bigint>();
@@ -138,12 +144,12 @@ export class AutonomousSettlement {
    return {...row,state,version:p.version,pending_units:String(pending),company_units:String(company)};
   });
  }
- async importClaim(transactionHash:string,logIndex:string){
+ async importClaim(transactionHash:string,logIndex:string,committedOnly=false){
   const p=await verifyAutonomousClaim(this.first,this.second,this.c,transactionHash,logIndex);
   return this.apply(p,[p.logIndex,p.transferLogIndex],p,(row,post)=>{
    const n=BigInt(p.units);post('claim_cash',false,'debit','credit',n);post('claim_due:'+p.recipient,false,'credit','debit',n);
    return {...row,pending_units:String(BigInt(row.pending_units)-n)};
-  });
+  },committedOnly);
  }
  async importTransfer(input:{transactionHash:string;logIndex:string;senderAddress:string;recipientAddress:string;units:string}){
   const request=structuredClone(input);

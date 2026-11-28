@@ -113,7 +113,14 @@ test('actual autonomous checkpoints, funded claims and later payouts reconcile a
   assert.equal(await balance('reserve_cash'),String((await f.read(f.vault,'reserveUnits'))[0]));
   const claim=await f.call(f.claims,'claimFor',[f.owner.address],f.outsiderKey);ok(claim);receipt(claim);
   const index=String(current.logs.findIndex(l=>l.topics[0]===autonomousTopics.claim));
-  assert.equal((await worker.step()).state,'CLAIM_IMPORTED');await importer.importClaim(current.transactionHash,index);
+  await assert.rejects(importer.importClaim(current.transactionHash,index,true),/Committed payout journal required/);
+  assert.equal(await balance('claim_cash'),'99000000');
+  assert.equal((await worker.step()).state,'CLAIM_IMPORTED');
+  const payoutJournal=await importer.importClaim(current.transactionHash,index);
+  assert.match(payoutJournal,/^[1-9][0-9]*$/);
+  const beforePayoutReplay=await ledger.verify();
+  assert.equal(await importer.importClaim(current.transactionHash,index,true),payoutJournal);
+  assert.deepEqual(await ledger.verify(),beforePayoutReplay);
   assert.equal(await balance('claim_cash'),'0');assert.equal(await balance('claim_due:'+f.owner.address.toLowerCase()),'0');
   // A second consumer cannot book the already consumed stablecoin payout transfer.
   const cash=current.logs.find(l=>l.topics[0]===autonomousTopics.transfer);

@@ -4,6 +4,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {observeQualificationReplay} from '../src/autonomous-replay-qualification.ts';
+import {isQualificationSettlementDeployment,qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
+import {autonomousConfiguration} from '../src/finalized-autonomous.ts';
 
 const account='720232346199',region='us-east-1';
 const [mode,fn,code,expires,out]=process.argv.slice(2);
@@ -37,17 +39,8 @@ if(config.FunctionArn!==`arn:aws:lambda:${region}:${account}:function:${fn}`||co
  throw Error('Qualification deployment, function or signing state did not match');
 }
 const env=config.Environment.Variables;
-const deployment=JSON.parse(env.ORIO_AUTONOMOUS_DEPLOYMENT??'{}');
-const addresses={
- controller:'0x60d03014c3cbad5667c087310294e1577721739f',
- currency:'0xe03e56c535ce827980d6096be1cff7301c50351a',
- vault:'0x672ebf4808d62f2cbe8e5a37b20a9f1b2be66243',
- master:'0xbc13eeebbcf9879312c13de3a0db194f3289fbcf',
- claims:'0x5393a03b3925a39aacdca22883aa04d644133378',
- companyRecipient:'0xb1e1d791a518931042fed65778a2f8e11938eae1',
-};
-if(deployment.chainId!=='84532'||deployment.id!=='autonomous-q1'||deployment.deploymentBlock!=='63172720'||
- deployment.masterDecimals!==6||Object.entries(addresses).some(([field,value])=>deployment[field]?.toLowerCase()!==value)||
+const deployment=autonomousConfiguration(JSON.parse(env.ORIO_AUTONOMOUS_DEPLOYMENT??'{}'));
+if(!isQualificationSettlementDeployment(deployment)||
  env.ORIO_DATABASE_NAME!=='orio_control_qualification'||env.ORIO_DATABASE_USER!=='orio_autonomous_worker'||
  !/^orio-autonomous-qualification-q2\.[a-z0-9]+\.us-east-1\.rds\.amazonaws\.com$/.test(env.ORIO_DATABASE_HOST??'')||
  env.ORIO_AUTONOMOUS_RPC_FIRST!=='https://sepolia.base.org'||env.ORIO_AUTONOMOUS_RPC_SECOND!=='https://base-sepolia-rpc.publicnode.com'){
@@ -59,17 +52,22 @@ await writeFile(out,JSON.stringify({status:'STARTED',functionName:fn,codeSha256:
 const dir=await mkdtemp(join(tmpdir(),'orio-replay-response-'));
 const receipt=join(dir,'reply.json');
 try{
+ const invoke=async(action:'step'|'verify-committed-payout')=>{
+  const meta=aws('lambda','invoke','--function-name',fn,'--cli-read-timeout','100','--cli-binary-format','raw-in-base64-out',
+   '--payload',JSON.stringify({action}),receipt);
+  if(meta.StatusCode!==200||meta.FunctionError)throw Error('Private Lambda invocation failed');
+  return JSON.parse(await readFile(receipt,'utf8'));
+ };
  const result=await observeQualificationReplay({checkWindow,wait:()=>pause(15_000),
-  invoke:async()=>{
-   const meta=aws('lambda','invoke','--function-name',fn,'--cli-read-timeout','100','--cli-binary-format','raw-in-base64-out',
-    '--payload','{"action":"step"}',receipt);
-   if(meta.StatusCode!==200||meta.FunctionError)throw Error('Private Lambda invocation failed');
-   return JSON.parse(await readFile(receipt,'utf8'));
-  },
+  invoke:()=>invoke('step'),
   onImported:event=>console.log(JSON.stringify(event)),
  });
+ checkWindow();
+ const replay=await invoke('verify-committed-payout');
+ if(replay?.ok!==true||replay.result?.state!=='COMMITTED_PAYOUT_REPLAYED'||
+  replay.result.journalSequence!==qualificationSettlement.payout.journalSequence)throw Error('Committed payout replay did not return the original journal');
  if(!signerDisabled()||aws('lambda','get-function-configuration','--function-name',fn).CodeSha256!==code)
   throw Error('Signing controls or function code changed during qualification');
- await writeFile(out,JSON.stringify({...result,functionName:fn,codeSha256:code,checkedAt:new Date().toISOString()},null,2)+'\n');
+ await writeFile(out,JSON.stringify({...result,committedPayoutReplay:replay.result,functionName:fn,codeSha256:code,checkedAt:new Date().toISOString()},null,2)+'\n');
  console.log(JSON.stringify(result));
 }finally{await rm(dir,{recursive:true,force:true});}

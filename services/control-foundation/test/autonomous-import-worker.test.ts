@@ -6,6 +6,7 @@ import {createAutonomousImportHandler} from '../src/autonomous-import-runtime.ts
 import {ChainFinalityPending} from '../src/chain-evidence.ts';
 import {autonomousTopics} from '../src/finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from '../src/finalized-autonomous.ts';
+import {isQualificationSettlementDeployment,qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
 const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0'),hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
 const c:AutonomousDeployment={id:'worker',chainId:'84532',deploymentBlock:'1',controller:address(1),currency:address(2),vault:address(3),master:address(4),claims:address(5),companyRecipient:address(6),masterDecimals:6};
 const topicAddress=(n:number)=>'0x'+'0'.repeat(24)+address(n).slice(2);
@@ -20,6 +21,21 @@ test('private invocation identifies delayed finality without exposing provider o
  assert.deepEqual(await pending({action:'step',throughBlock:'2'}),signal);
  const failure=createAutonomousImportHandler({step:async()=>{throw Error('private provider error');}});
  assert.deepEqual(await failure(request),signal);
+});
+test('qualification payout probe cannot accept caller-selected claims and is denied if not configured',async()=>{
+ const command={action:'verify-committed-payout'};
+ const rejected={ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};
+ const worker={step:async()=>{throw Error('Probe must not run the importer step');}};
+ assert.deepEqual(await createAutonomousImportHandler(worker)(command),rejected);
+ let calls=0;
+ const result={state:'COMMITTED_PAYOUT_REPLAYED',journalSequence:'3'};
+ const probe=createAutonomousImportHandler(worker,async()=>{calls++;return result;});
+ assert.deepEqual(await probe({...command,transactionHash:hash(1)}),rejected);
+ assert.equal(calls,0);
+ assert.deepEqual(await probe(command),{ok:true,result});
+ assert.equal(calls,1);
+ assert.equal(isQualificationSettlementDeployment(qualificationSettlement.deployment),true);
+ assert.equal(isQualificationSettlementDeployment({...qualificationSettlement.deployment,controller:c.controller}),false);
 });
 function fixture(logs:unknown[]=[],mutate?:(source:string,method:string,params:unknown[],value:unknown)=>unknown){
  const calls:unknown[][]=[];

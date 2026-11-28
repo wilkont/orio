@@ -8,19 +8,23 @@ import {ChainFinalityPending} from './chain-evidence.ts';
 import {autonomousConfiguration} from './finalized-autonomous.ts';
 import type {AutonomousDeployment} from './finalized-autonomous.ts';
 import {metadataCaSha256,metadataHost} from './metadata-iam.ts';
+import {isQualificationSettlementDeployment,qualificationSettlement} from './autonomous-replay-fixture.ts';
 
 export const autonomousWorkerLogin='orio_autonomous_worker';
 const database='orio_control_qualification';
 const region='us-east-1';
 
-/** The private invocation can select no deployment, database, provider or action. */
-export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker,'step'>){
+/** Private, fixed commands only; callers cannot supply any execution parameters. */
+export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker,'step'>,verifyCommittedPayout?:()=>Promise<unknown>){
  return async (event:unknown)=>{
   try {
    if(event===null||typeof event!=='object'||Object.getPrototypeOf(event)!==Object.prototype||
-      Object.keys(event).length!==1||!Object.hasOwn(event,'action')||Reflect.get(event,'action')!=='step')
+      Object.keys(event).length!==1||!Object.hasOwn(event,'action'))
     throw Error('Invalid importer invocation');
-   return {ok:true,result:await worker.step()};
+   const action=Reflect.get(event,'action');
+   if(action==='step')return {ok:true,result:await worker.step()};
+   if(action==='verify-committed-payout'&&verifyCommittedPayout)return {ok:true,result:await verifyCommittedPayout()};
+   throw Error('Invalid importer invocation');
   } catch (error) {
    if(error instanceof ChainFinalityPending)
     return {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED',retryable:true};
@@ -60,5 +64,14 @@ export function createQualificationAutonomousImporter(env:Readonly<Record<string
  pool.on('error',()=>console.error('Qualification importer database connection unavailable'));
  const target=new AutonomousSettlement(pool,first,second,deployment,'scoped');
  // The public Base Sepolia RPC rejected larger eth_getLogs ranges during qualification.
- return createAutonomousImportHandler(new AutonomousImportWorker(first,second,deployment,target,200n));
+ const worker=new AutonomousImportWorker(first,second,deployment,target,200n);
+ if(!isQualificationSettlementDeployment(deployment))return createAutonomousImportHandler(worker);
+ return createAutonomousImportHandler(worker,async()=>{
+  const payout=qualificationSettlement.payout;
+  const cursor=await target.cursor();
+  if(cursor.blockNumber!==payout.blockNumber||cursor.logIndex!==payout.logIndex)throw Error('Payout probe requires the exact terminal cursor');
+  const sequence=await target.importClaim(payout.transactionHash,payout.logIndex,true);
+  if(sequence!==payout.journalSequence)throw Error('Unexpected committed payout journal');
+  return {state:'COMMITTED_PAYOUT_REPLAYED',journalSequence:sequence};
+ });
 }
