@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Interface, id, sha256 } from 'ethers';
+import { Interface, id, keccak256, sha256 } from 'ethers';
 import { baseAutonomousWallet } from '../sdk/autonomous-wallet.mjs';
 import { prepareBaseWalletAction,quoteBaseWalletAction,prepareReservedBaseWalletPermit } from '../sdk/base-wallet-quote.mjs';
 import { bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
+import { HttpsBaseWalletSimulationReader } from '../../services/control-foundation/src/chain-rpc.ts';
+import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulation.mjs';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -12,7 +14,7 @@ const roles={controller:address(1),currency:address(2),'reserve-vault':address(3
  master:native,'withdrawal-claims':address(5),'entry-point':entryPoint,paymaster:address(7),'wallet-factory':address(8)};
 const verified={configuration:{chainId:'8453',controller:roles.controller,currency:roles.currency,vault:roles['reserve-vault'],
  master:roles.master,claims:roles['withdrawal-claims']},runtime:{status:'VERIFIED_LISTED_RUNTIME_ONLY',chainId:'8453',
- contractSetDigest:'a'.repeat(64),blockHash:id('synthetic finalized block'),blockTimestamp:String(Date.parse('2026-11-28T21:40:00Z')/1000),
+ contractSetDigest:'a'.repeat(64),blockHash:id('synthetic finalized block'),blockNumber:'10',blockTimestamp:String(Date.parse('2026-11-28T21:40:00Z')/1000),
  contracts:Object.entries(roles).map(([role,address])=>({role,address}))},approvalSetDigest:id('synthetic activation')};
 const batchAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const tokenAbi=new Interface(['function approve(address,uint256)','function transfer(address,uint256)']);
@@ -133,4 +135,52 @@ test('redemption admission must use the authenticated owner and each lifecycle p
  assert.equal(transfer.quote.action,'TRANSFER');
  assert.equal(transfer.action.bundledCalls,1);
  assert.equal(transfer.quote.operations.length,1);
+});
+
+test('fresh simulation uses the exact authorized wallet call and rejects stale, mismatched or failed reads',async()=>{
+ const f=fixture(),{quote,action}=quoteBaseWalletAction(f);
+ const userOperation={sender:owner,nonce:'0',initCode:'0x',callData:action.callData,
+  accountGasLimits:'0x'+(400000n).toString(16).padStart(32,'0')+(300000n).toString(16).padStart(32,'0'),
+  preVerificationGas:'50000',gasFees:'0x'+(100000n).toString(16).padStart(32,'0')+(1000000n).toString(16).padStart(32,'0'),
+  paymasterAndData:roles.paymaster+'0'.repeat(64)};
+ const reservation={quote,reserveReceipt:{sequence:'1',requestHash:'b'.repeat(64),eventHash:'c'.repeat(64)}};
+ const memory={quoteInput:f,reservation,userOperation,revision:'1',clock:()=>Date.parse(now),
+  first:{sourceId:'first',endpoint:'https://one.example/'},second:{sourceId:'second',endpoint:'https://two.example/'},
+  expectedWalletRuntimeHash:keccak256('0x6000')};
+ const pinned=id('fresh simulation head');
+ const validBlock={number:'0x15',hash:pinned,timestamp:'0x'+BigInt(Date.parse(now)/1000).toString(16)};
+ const observed=[];
+ const readers=option=>(config,act)=>new HttpsBaseWalletSimulationReader(config,act,async(url,request)=>{
+  assert.equal(request.method,'POST');
+  const {method,params}=JSON.parse(request.body);
+  observed.push([url,method]);
+  let result;
+  if(method==='eth_chainId')result='0x2105';
+  else if(method==='eth_getBlockByNumber'){
+   assert.ok(params[0]==='latest'||params[0]===validBlock.number);
+   result={...validBlock,...(option==='stale'?{timestamp:'0x1'}:{}),
+    ...(option==='split'&&config.sourceId==='second'?{hash:id('divergent canonical anchor')}: {})};
+  }else if(method==='eth_getCode')result=option==='different-wallet'?'0x6001':'0x6000';
+  else{
+   assert.equal(method,'eth_call');
+   assert.deepEqual(params[0],{from:entryPoint,to:owner,data:action.callData,gas:'0x493e0'});
+   assert.equal(params[1].requireCanonical,true);
+   result=option==='revert'?'0x01':'0x';
+  }
+  return Response.json({jsonrpc:'2.0',id:1,result});
+ });
+ const accepted=await simulateReservedBaseWalletCalls(memory,readers());
+ assert.equal(accepted.status,'BASE_WALLET_CALLS_SIMULATED_ONLY');
+ assert.equal(accepted.quoteDigest,quote.digest);
+ assert.equal(accepted.operationDigest,prepareReservedBaseWalletPermit(f,reservation,userOperation,'1').value.operationDigest);
+ assert.equal(accepted.callDigest,action.callDigest);
+ assert.equal(accepted.entryPointValidationVerified,false);
+ assert.equal(accepted.submitted,false);
+ assert.equal(observed.filter(([,method])=>method==='eth_call').length,2);
+ await assert.rejects(simulateReservedBaseWalletCalls(memory,readers('stale')),/stale/);
+ await assert.rejects(simulateReservedBaseWalletCalls(memory,readers('split')),/disagrees/);
+ await assert.rejects(simulateReservedBaseWalletCalls(memory,readers('different-wallet')),/runtime differs/);
+ await assert.rejects(simulateReservedBaseWalletCalls(memory,readers('revert')),/did not return/);
+ await assert.rejects(simulateReservedBaseWalletCalls({...memory,
+  userOperation:{...userOperation,callData:'0x34fcd5be00'}},()=>assert.fail('contacted provider for unapproved call')),/call differs from quoted digest/i);
 });

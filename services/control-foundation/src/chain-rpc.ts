@@ -56,7 +56,7 @@ class ReadOnlyHttpsRpc {
 
   async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod | CustodyMethod | BalanceMethod, params: unknown[], feeObservation=false,
     pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string},baseCustody=false,
-    balanceAddress?:string): Promise<unknown> {
+    balanceAddress?:string, simulation?:{from:string;to:string;data:string;gas:string}): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -75,6 +75,7 @@ class ReadOnlyHttpsRpc {
       (pinned(params[1])||params[1]==='pending');
     const balance=method==='eth_getBalance'&&balanceAddress&&params.length===2&&params[0]===balanceAddress&&pinned(params[1]);
     const transaction=method==='eth_getTransactionByHash'&&treasury?.transactionHash&&params.length===1&&params[0]===treasury.transactionHash;
+    const simulated=method==='eth_call'&&simulation&&params.length===2&&params[0]===simulation&&pinned(params[1]);
     const implementation=method==='eth_getStorageAt'&&baseCustody&&params.length===3&&params[0]===baseNativeUsdc&&
      params[1]===circleImplementationSlot&&pinned(params[2]);
     const call=method==='eth_call'&&params.length===2&&params[0]!==null&&typeof params[0]==='object'&&!Array.isArray(params[0])&&
@@ -92,7 +93,7 @@ class ReadOnlyHttpsRpc {
       Array.isArray(filter.address)&&filter.address.length===3&&filter.address.every(target)&&new Set(filter.address).size===3&&
       Array.isArray(filter.topics)&&filter.topics.length===1&&Array.isArray(filter.topics[0])&&filter.topics[0].length===3&&
       filter.topics[0].every((t:unknown)=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t));
-    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation && !balance)
+    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation && !balance&&!simulated)
       throw new Error('Unsupported read-only chain RPC request');
     try {
       const response = await this.fetch(this.endpoint, {
@@ -129,6 +130,28 @@ class ReadOnlyHttpsRpc {
       throw new Error('Chain RPC request failed');
     }
   }
+}
+
+/** Only one authenticated wallet's exact EntryPoint call; no broadcast or overrides. */
+export class HttpsBaseWalletSimulationReader {
+  readonly sourceId:string;
+  readonly #rpc:ReadOnlyHttpsRpc;
+  readonly #call:Readonly<{from:string;to:string;data:string;gas:string}>;
+  constructor(configuration:ChainRpcConfiguration, action:{sender:string;callData:string;gasLimit:string},fetchImplementation:typeof fetch=fetch){
+    const {sender,callData,gasLimit}=action;
+    if(typeof sender!=='string'||!/^0x[0-9a-f]{40}(?![\s\S])/.test(sender)||BigInt(sender)===0n||
+       typeof callData!=='string'||callData.length>65538||!/^0x34fcd5be(?:[0-9a-f]{2})+(?![\s\S])/.test(callData)||
+       typeof gasLimit!=='string'||!/^[1-9][0-9]{0,8}(?![\s\S])/.test(gasLimit)||BigInt(gasLimit)>30_000_000n)
+      throw Error('Invalid Base wallet simulation scope');
+    this.#rpc=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+    this.sourceId=this.#rpc.sourceId;
+    this.#call=Object.freeze({from:'0x4337084d9e255ff0702461cf8895ce9e3b5ff108',to:sender,data:callData,gas:'0x'+BigInt(gasLimit).toString(16)});
+  }
+  chain(){return this.#rpc.request('eth_chainId',[]);}
+  block(height:string){return this.#rpc.request('eth_getBlockByNumber',[height,false],true);}
+  walletCode(blockHash:string){return this.#rpc.request('eth_getCode',[this.#call.to,{blockHash,requireCanonical:true}]);}
+  simulate(blockHash:string){return this.#rpc.request('eth_call',[this.#call,{blockHash,requireCanonical:true}],false,undefined,false,
+    undefined,false,undefined,this.#call);}
 }
 
 /** Read one declared funding address at a canonical checkpoint; no pending balance or writes. */
