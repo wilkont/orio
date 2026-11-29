@@ -52,7 +52,7 @@ await writeFile(out,JSON.stringify({status:'STARTED',functionName:fn,codeSha256:
 const dir=await mkdtemp(join(tmpdir(),'orio-replay-response-'));
 const receipt=join(dir,'reply.json');
 try{
- const invoke=async(action:'step'|'verify-committed-payout'|'read-replay-progress')=>{
+ const invoke=async(action:'replay-batch'|'verify-committed-payout'|'read-replay-progress')=>{
   const meta=aws('lambda','invoke','--function-name',fn,'--cli-read-timeout','100','--cli-binary-format','raw-in-base64-out',
    '--payload',JSON.stringify({action}),receipt);
   if(meta.StatusCode!==200||meta.FunctionError)throw Error('Private Lambda invocation failed');
@@ -61,7 +61,7 @@ try{
  checkWindow();
  const resume=mode==='--approved-private-replay-resume'?await invoke('read-replay-progress'):undefined;
  const result=await observeQualificationReplay({checkWindow,wait:()=>pause(15_000),
-  invoke:()=>invoke('step'),
+  invoke:()=>invoke('replay-batch'),
   onImported:event=>console.log(JSON.stringify(event)),
   ...(resume===undefined?{}:{resume}),
  });

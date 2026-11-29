@@ -46,6 +46,39 @@ test('durable replay probe rejects caller cursors and is unavailable without a f
  assert.deepEqual(await probe({...command,cursor:'63541125'}),denied);
  assert.deepEqual(await probe(command),{ok:true,result:status});
 });
+test('fixed qualification batch is bounded, checks remaining time and stops at the first financial event',async()=>{
+ const action={action:'replay-batch'},ctx={getRemainingTimeInMillis:()=>90_000};
+ const denied={ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};let calls=0;
+ const worker={step:async()=>({state:'EMPTY_ADVANCED' as const,throughBlock:String(++calls)})};
+ assert.deepEqual(await createAutonomousImportHandler(worker)(action,ctx),denied);
+ const handler=createAutonomousImportHandler(worker,undefined,undefined,true);
+ assert.deepEqual(await handler({...action,maxSteps:400},ctx),denied);
+ assert.deepEqual(await handler(action,{getRemainingTimeInMillis:()=>64_999}),denied);
+ assert.equal(calls,0);
+ const full=await handler(action,ctx);
+ assert.equal(calls,4);
+ assert.deepEqual(full,{ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:[1,2,3,4].map(n=>({state:'EMPTY_ADVANCED',throughBlock:String(n)}))}});
+ const limited=await handler(action,{getRemainingTimeInMillis:()=>calls===4?90_000:64_999});
+ assert.deepEqual(limited,{ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:[{state:'EMPTY_ADVANCED',throughBlock:'5'}]}});
+ let events=0;
+ const financial=createAutonomousImportHandler({step:async()=>({state:'CLAIM_IMPORTED',throughBlock:String(++events)})},undefined,undefined,true);
+ assert.deepEqual(await financial(action,ctx),{ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:[{state:'CLAIM_IMPORTED',throughBlock:'1'}]}});
+ assert.equal(events,1);
+});
+test('batch returns known committed quiet steps on explicit pending finality, but not unknown outcomes',async()=>{
+ const action={action:'replay-batch'},ctx={getRemainingTimeInMillis:()=>90_000};
+ for(const pending of [true,false]){
+  let calls=0;
+  const handler=createAutonomousImportHandler({step:async()=>{
+   if(++calls===1)return {state:'EMPTY_ADVANCED',throughBlock:'2'};
+   throw pending?new ChainFinalityPending('pending'):Error('unknown');
+  }},undefined,undefined,true);
+  assert.deepEqual(await handler(action,ctx),pending?
+   {ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:[{state:'EMPTY_ADVANCED',throughBlock:'2'}]}}:
+   {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'});
+  assert.equal(calls,2);
+ }
+});
 function fixture(logs:unknown[]=[],mutate?:(source:string,method:string,params:unknown[],value:unknown)=>unknown){
  const calls:unknown[][]=[];
  const target:AutonomousImportTarget={cursor:async()=>({blockNumber:'1',logIndex:'-1'}),

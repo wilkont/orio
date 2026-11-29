@@ -1,5 +1,5 @@
 import {chainObject} from './chain-evidence.ts';
-import {qualificationFacts,qualificationSettlement} from './autonomous-replay-fixture.ts';
+import {maximumQuietReplayBatchSteps,qualificationFacts,qualificationSettlement} from './autonomous-replay-fixture.ts';
 
 const deploymentBlock=BigInt(qualificationSettlement.deployment.deploymentBlock);
 const expected=qualificationFacts.map(f=>({...f,block:BigInt(f.blockNumber)}));
@@ -32,9 +32,9 @@ export async function observeQualificationReplay(dependencies:{
 }){
  const initial=dependencies.resume===undefined?{cursor:deploymentBlock-1n,position:0,durableSteps:0}:
   readQualificationResume(dependencies.resume);
- let {cursor,position}=initial,waiting=0;
+ let {cursor,position}=initial,waiting=0,observedSteps=0;
  const report=(invocations:number)=>({status:'OBSERVED_EXPECTED_IMPORTS',invocations,resumedDurableSteps:initial.durableSteps,
-  throughBlock:String(cursor),databaseAuditRequired:true});
+  observedSteps,throughBlock:String(cursor),databaseAuditRequired:true});
  if(position===expected.length){dependencies.checkWindow();return report(0);}
  for(let calls=1;calls<=2200-initial.durableSteps;calls++){
   dependencies.checkWindow();
@@ -44,7 +44,16 @@ export async function observeQualificationReplay(dependencies:{
     throw Error('Private importer rejected qualification replay');
   }else{
    if(reply.ok!==true)throw Error('Invalid importer response');
-   const result=chainObject(reply.result);
+   const envelope=chainObject(reply.result);
+   let steps=[envelope];
+   if(envelope.state==='BOUNDED_REPLAY_BATCH'){
+    if(!Array.isArray(envelope.steps)||!envelope.steps.length||envelope.steps.length>maximumQuietReplayBatchSteps)
+     throw Error('Invalid qualification batch size');
+    steps=envelope.steps.map(chainObject);
+    if(steps.slice(0,-1).some(step=>step.state!=='EMPTY_ADVANCED'))
+     throw Error('Qualification batch crossed a settlement event or waiting boundary');
+   }
+   for(const result of steps){
    if(typeof result.throughBlock!=='string'||!/^[1-9][0-9]{0,9}$/.test(result.throughBlock))
     throw Error('Invalid importer height');
    const height=BigInt(result.throughBlock),next=expected[position]!;
@@ -56,10 +65,13 @@ export async function observeQualificationReplay(dependencies:{
      if(result.state!==next.state||height!==next.block)throw Error('Unexpected qualification event');
      dependencies.onImported?.({state:next.state,block:String(height)});
      position++;
-     if(position===expected.length){cursor=height;return report(calls);}
     }
-    cursor=height;waiting=0;continue;
+    if(++observedSteps+initial.durableSteps>2200)throw Error('Qualification durable step limit exceeded');
+    cursor=height;waiting=0;
+    if(position===expected.length)return report(calls);
    }
+   }
+   if(steps.at(-1)!.state!=='WAITING')continue;
   }
   if(++waiting>8)throw Error('Qualification replay stopped after repeated finality delays');
   await dependencies.wait();

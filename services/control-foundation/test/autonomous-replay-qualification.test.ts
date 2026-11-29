@@ -63,3 +63,32 @@ test('explicit durable resume does not repeat committed financial facts or treat
   await assert.rejects(observeQualificationReplay({...checks,resume:bad,invoke:async()=>assert.fail('bad resume')}),
    /Invalid durable replay/);
 });
+test('batches group quiet writes without relaxing per-step progress and boundary checks',async()=>{
+ const batch=(...steps:ReturnType<typeof ok>[])=>({ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:steps.map(x=>x.result)}});
+ const start=resume('63541125','12',2,1852);
+ const report=await observeQualificationReplay({...checks,resume:start,
+  invoke:async()=>batch(ok('EMPTY_ADVANCED',63541130),ok('CLAIM_IMPORTED',63541137))});
+ assert.equal(report.invocations,1);
+ assert.equal(report.observedSteps,2);
+ for(const reply of [batch(ok('CLAIM_IMPORTED',63541137),ok('EMPTY_ADVANCED',63541138)),
+  batch(ok('EMPTY_ADVANCED',63541137)),batch(),batch(...Array.from({length:5},()=>ok('WAITING',63541125)))])
+  await assert.rejects(observeQualificationReplay({...checks,resume:start,invoke:async()=>reply}));
+});
+
+test('a healthy full replay batches historical quiet scans without changing their count',async()=>{
+ let cursor=63172720,position=0;
+ const activities=[[63540790,'EXECUTION_IMPORTED'],[63541125,'EXECUTION_IMPORTED'],[63541137,'CLAIM_IMPORTED']] as const;
+ const report=await observeQualificationReplay({...checks,invoke:async()=>{
+  const steps=[];
+  while(steps.length<4){
+   const [height,state]=activities[position]!;
+   if(cursor+199>=height){cursor=height;position++;steps.push(ok(state,height).result);break;}
+   cursor+=199;
+   steps.push(ok('EMPTY_ADVANCED',cursor).result);
+  }
+  return {ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps}};
+ }});
+ assert.ok(report.observedSteps>=1850&&report.observedSteps<2200);
+ assert.ok(report.invocations>=460&&report.invocations<500);
+ assert.equal(report.throughBlock,'63541137');
+});

@@ -22,6 +22,8 @@ export const qualificationFacts = [
   proofDigest:'d4121600d3881bdfb9548bdcabaf081d4590b5232cdc15d04cac526e4759bb7a'},
 ] as const;
 
+export const maximumQuietReplayBatchSteps=4;
+
 export function isQualificationSettlementDeployment(deployment:AutonomousDeployment):boolean{
  return Object.entries(qualificationSettlement.deployment).every(([key,value])=>deployment[key as keyof AutonomousDeployment]===value);
 }

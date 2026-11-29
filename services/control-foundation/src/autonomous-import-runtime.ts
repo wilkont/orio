@@ -8,7 +8,7 @@ import {chainHash,chainObject,chainQuantity,ChainFinalityPending} from './chain-
 import {autonomousConfiguration} from './finalized-autonomous.ts';
 import type {AutonomousDeployment} from './finalized-autonomous.ts';
 import {metadataCaSha256,metadataHost} from './metadata-iam.ts';
-import {isQualificationSettlementDeployment,qualificationSettlement} from './autonomous-replay-fixture.ts';
+import {isQualificationSettlementDeployment,maximumQuietReplayBatchSteps,qualificationSettlement} from './autonomous-replay-fixture.ts';
 import {readAutonomousReplayPrefix} from './autonomous-replay-prefix.ts';
 
 export const autonomousWorkerLogin='orio_autonomous_worker';
@@ -17,8 +17,8 @@ const region='us-east-1';
 
 /** Private, fixed commands only; callers cannot supply any execution parameters. */
 export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker,'step'>,verifyCommittedPayout?:()=>Promise<unknown>,
- readProgress?:()=>Promise<unknown>){
- return async (event:unknown)=>{
+ readProgress?:()=>Promise<unknown>,allowReplayBatch=false){
+ return async (event:unknown,context?:{getRemainingTimeInMillis:()=>number})=>{
   try {
    if(event===null||typeof event!=='object'||Object.getPrototypeOf(event)!==Object.prototype||
       Object.keys(event).length!==1||!Object.hasOwn(event,'action'))
@@ -27,6 +27,24 @@ export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker
    if(action==='step')return {ok:true,result:await worker.step()};
    if(action==='verify-committed-payout'&&verifyCommittedPayout)return {ok:true,result:await verifyCommittedPayout()};
    if(action==='read-replay-progress'&&readProgress)return {ok:true,result:await readProgress()};
+   if(action==='replay-batch'&&allowReplayBatch){
+    const steps:Awaited<ReturnType<AutonomousImportWorker['step']>>[]=[];
+    for(let i=0;i<maximumQuietReplayBatchSteps;i++){
+     const time=context?.getRemainingTimeInMillis();
+     if(typeof time!=='number'||!Number.isFinite(time)||time<65_000)break;
+     try{
+      const step=await worker.step();
+      steps.push(step);
+      // Never pass the next monetary activity or continue on unavailable finality.
+      if(step.state!=='EMPTY_ADVANCED')break;
+     }catch(error){
+      if(steps.length&&error instanceof ChainFinalityPending)break;
+      throw error;
+     }
+    }
+    if(!steps.length)throw Error('Insufficient time for an isolated replay step');
+    return {ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps}};
+   }
    throw Error('Invalid importer invocation');
   } catch (error) {
    if(error instanceof ChainFinalityPending)
@@ -94,5 +112,5 @@ export function createQualificationAutonomousImporter(env:Readonly<Record<string
    }));
   }
   return progress;
- });
+ },true);
 }

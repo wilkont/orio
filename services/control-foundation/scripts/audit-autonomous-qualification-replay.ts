@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { Pool } from 'pg';
 import { auditAutonomousQualificationReplay } from '../src/autonomous-replay-audit.ts';
 import { metadataCaSha256 } from '../src/metadata-iam.ts';
-import { qualificationSettlement } from '../src/autonomous-replay-fixture.ts';
+import { maximumQuietReplayBatchSteps,qualificationSettlement } from '../src/autonomous-replay-fixture.ts';
 
 const [mode, resourceId, replayPath, replaySha, caPath, report, expiry] = process.argv.slice(2);
 const account='720232346199',region='us-east-1',instance='orio-autonomous-qualification-q2';
@@ -67,9 +67,12 @@ try {
  try{audit=await auditAutonomousQualificationReplay(client);}
  finally{client.release();}
  const resumedDurableSteps=replay.resumedDurableSteps??0;
+ const observedSteps=replay.observedSteps??replay.invocations;
  if(!Number.isInteger(replay.invocations)||replay.invocations<0||!Number.isInteger(resumedDurableSteps)||resumedDurableSteps<0||
+  replay.invocations>2200||!Number.isInteger(observedSteps)||observedSteps<0||
+  observedSteps>replay.invocations*maximumQuietReplayBatchSteps||
   resumedDurableSteps>audit.financialFacts+audit.quietRanges||
-  replay.invocations+resumedDurableSteps<audit.financialFacts+audit.quietRanges||replay.invocations+resumedDurableSteps>2200)
+  observedSteps+resumedDurableSteps<audit.financialFacts+audit.quietRanges||observedSteps+resumedDurableSteps>2200)
   throw Error('Replay invocation count does not cover persisted scan history');
  checkPaused(); checkWindow();
  await writeFile(report,JSON.stringify({...audit,replaySha256:replaySha,codeSha256:replay.codeSha256,
