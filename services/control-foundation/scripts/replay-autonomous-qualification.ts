@@ -5,10 +5,11 @@ import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {observeQualificationReplay} from '../src/autonomous-replay-qualification.ts';
 import {isQualificationSettlementDeployment,qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
+import {openQualificationInvocationBudget} from '../src/autonomous-invocation-budget.ts';
 import {autonomousConfiguration} from '../src/finalized-autonomous.ts';
 
 const account='720232346199',region='us-east-1';
-const [mode,fn,code,expires,out]=process.argv.slice(2);
+const [mode,fn,code,expires,ledger,out]=process.argv.slice(2);
 const deadline=Date.parse(expires??'');
 const aws=(...args:string[])=>{
  try{
@@ -20,9 +21,9 @@ const aws=(...args:string[])=>{
  }catch{throw Error('AWS request failed or its outcome is unknown. Inspect the isolated replay before retrying.');}
 };
 
-if(!['--approved-private-replay','--approved-private-replay-resume'].includes(mode??'')||process.argv.length!==7||fn!=='orio-autonomous-import-q2'||
- !code||!/^[A-Za-z0-9+/]{43}=$/.test(code)||!out?.endsWith('.json')||!Number.isFinite(deadline)||deadline-Date.now()>86_400_000){
- throw Error('Supply approved function, code hash, deadline and new evidence path');
+if(!['--approved-private-replay','--approved-private-replay-resume'].includes(mode??'')||process.argv.length!==8||fn!=='orio-autonomous-import-q2'||
+ !code||!/^[A-Za-z0-9+/]{43}=$/.test(code)||!ledger||!out?.endsWith('.json')||!Number.isFinite(deadline)||deadline-Date.now()>86_400_000){
+ throw Error('Supply approved function, code hash, deadline, invocation ledger directory and new evidence path');
 }
 const checkWindow=()=>{
  if(Date.now()+120_000>=deadline)throw Error('Qualification window does not leave time for an invocation');
@@ -47,12 +48,18 @@ if(!isQualificationSettlementDeployment(deployment)||
  throw Error('Unexpected Base Sepolia replay identity');
 }
 
+const budget=await openQualificationInvocationBudget(ledger,{functionArn:config.FunctionArn,codeSha256:code,deadline},
+ mode==='--approved-private-replay-resume');
+
 // An exclusive report prevents reusing the same evidence path after an unknown outcome.
 await writeFile(out,JSON.stringify({status:'STARTED',functionName:fn,codeSha256:code,startedAt:new Date().toISOString()})+'\n',{flag:'wx',mode:0o600});
 const dir=await mkdtemp(join(tmpdir(),'orio-replay-response-'));
 const receipt=join(dir,'reply.json');
 try{
  const invoke=async(action:'replay-batch'|'verify-committed-payout'|'read-replay-progress')=>{
+  const ticket=await budget.reserve(action);
+  console.log(JSON.stringify({attempt:ticket,action}));
+  checkWindow();
   const meta=aws('lambda','invoke','--function-name',fn,'--cli-read-timeout','100','--cli-binary-format','raw-in-base64-out',
    '--payload',JSON.stringify({action}),receipt);
   if(meta.StatusCode!==200||meta.FunctionError)throw Error('Private Lambda invocation failed');
