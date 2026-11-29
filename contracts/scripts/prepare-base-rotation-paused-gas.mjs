@@ -2,12 +2,13 @@ import {createHash} from 'node:crypto';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {Interface,keccak256,TypedDataEncoder,verifyTypedData} from 'ethers';
+import {AbiCoder,Interface,keccak256,TypedDataEncoder,verifyTypedData} from 'ethers';
 import {boundedFile} from './prepare-base-wallet-factory.mjs';
 import {baseDeploymentProviderConfig} from './verify-base-deployment-preflight.mjs';
 import {verifyRuntimeContractEvidence} from '../../services/control-foundation/src/runtime-contract-evidence.ts';
 import {HttpsBaseReserveCustodyReader} from '../../services/control-foundation/src/chain-rpc.ts';
 import {chainHash,chainObject,chainQuantity} from '../../services/control-foundation/src/chain-evidence.ts';
+import {readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance} from '../../services/control-foundation/src/base-launch-governance.ts';
 
 const entry='0x4337084d9e255ff0702461cf8895ce9e3b5ff108',zero='0x'+'0'.repeat(64);
 const sha=x=>createHash('sha256').update(x).digest('hex');
@@ -21,6 +22,8 @@ const abi=new Interface(['function configure(address,bool,uint64)','function lau
  'function executionEnabled() view returns(bool)','function revision() view returns(uint64)','function reservationSigner() view returns(address)',
  'function entryPoint() view returns(address)','function entryPointCodeHash() view returns(bytes32)','function paymaster() view returns(address)',
  'function paymasterCodeHash() view returns(bytes32)','function getDeposit() view returns(uint256)','function balanceOf(address) view returns(uint256)']);
+const timelock=new Interface(['function getTimestamp(bytes32) view returns(uint256)','function getOperationState(bytes32) view returns(uint8)',
+ 'function schedule(address,uint256,bytes,bytes32,bytes32,uint256)']);
 
 function pinned(bytes,expected){
  if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>65_536||!pin(expected)||sha(bytes)!==expected)
@@ -36,7 +39,8 @@ export function rotationGasSignerChallenge(policySha256,paymaster,signer,{challe
 }
 
 /** Possession evidence and a direct-call payload for separate governance review. Never enables sponsorship. */
-export async function preparePausedBaseRotationGas({policyBytes,policySha256,openingBytes,fundingBytes,runtimeManifest,proof,first,second,clock=Date.now}){
+export async function preparePausedBaseRotationGas({policyBytes,policySha256,openingBytes,fundingBytes,runtimeManifest,proof,first,second,
+ governance,clock=Date.now}){
  const p=pinned(policyBytes,policySha256),now=clock();
  if(!exact(p,['schemaVersion','chainId','releaseDigest','contractSetDigest','openingSha256','fundingSha256','signer','challengeId',
    'minimumDepositWei','entryPointCodeHash','paymasterCodeHash'])||p.schemaVersion!==1||p.chainId!=='8453'||
@@ -98,6 +102,37 @@ export async function preparePausedBaseRotationGas({policyBytes,policySha256,ope
  };
  const checks=await Promise.allSettled([evaluate(first),evaluate(second)]);
  for(const result of checks)if(result.status==='rejected')throw result.reason;
+ const callData=abi.encodeFunctionData('configure',[p.signer,false,0]);
+ let schedulePreview;
+ if(governance){
+  const reviewed=pinned(governance.bytes,governance.sha256);
+  if(!exact(reviewed,['schemaVersion','contractSetDigest','baseGovernance'])||reviewed.contractSetDigest!==p.contractSetDigest)
+   throw Error('Rotation governance policy does not bind the exact contract set');
+  const policy=readBaseLaunchGovernancePolicy(governance.bytes);
+  const call=async (to,data)=>{
+   const [a,b]=await Promise.all([first,second].map(reader=>reader.request('eth_call',[{to,data},anchored])));
+   if(typeof a!=='string'||a!==b||!/^0x[0-9a-f]{64}(?![\s\S])/.test(a))throw Error('Paused gas timelock readback disagrees');
+   return a.slice(2);
+  };
+  await verifyBaseLaunchGovernance(authority,policy,call);
+  // Independent of refreshed possession evidence; repeated previews for the
+  // same immutable operation have the same salt and ID.
+  const salt='0x'+sha(Buffer.from(JSON.stringify(['ORIO-BASE-ROTATION-PAUSED-GAS/v1',p.contractSetDigest,authority,paymaster,callData])));
+  const operationId=keccak256(AbiCoder.defaultAbiCoder().encode(['address','uint256','bytes','bytes32','bytes32'],
+   [paymaster,0,callData,zero,salt]));
+  const [stamp,state]=await Promise.all(['getTimestamp','getOperationState'].map(name=>call(authority,timelock.encodeFunctionData(name,[operationId]))));
+  if(BigInt('0x'+stamp)!==0n||BigInt('0x'+state)!==0n)throw Error('Exact paused gas operation is already known to the timelock');
+  const height='0x'+BigInt(runtime.blockNumber).toString(16);
+  await Promise.all([first,second].map(async reader=>{
+   const b=chainObject(await reader.request('eth_getBlockByNumber',[height,false]));
+   if(chainHash(b.hash)!==runtime.blockHash||chainQuantity(b.number)!==BigInt(runtime.blockNumber)||
+       chainQuantity(b.timestamp)!==BigInt(runtime.blockTimestamp))throw Error('Paused gas timelock anchor changed');
+  }));
+  schedulePreview={status:'UNSIGNED_ROTATION_PAUSED_GAS_SCHEDULE_PREVIEW',to:authority,valueWei:'0',operationId,salt,predecessor:zero,
+   governancePolicySha256:governance.sha256,minimumDelaySeconds:policy.delaySeconds,
+   data:timelock.encodeFunctionData('schedule',[paymaster,0,callData,zero,salt,policy.delaySeconds]),
+   executionDrafted:false,onchainChallengeExpiryEnforced:false};
+ }
  const finish=clock();
  if(!Number.isSafeInteger(finish)||finish<now||finish>=expiresAtMs||BigInt(Math.floor(finish/1000))-BigInt(runtime.blockTimestamp)>3600n)
   throw Error('Rotation paused gas evidence expired before completion');
@@ -105,22 +140,25 @@ export async function preparePausedBaseRotationGas({policyBytes,policySha256,ope
   contractSetDigest:p.contractSetDigest,policySha256,openingSha256:p.openingSha256,fundingSha256:p.fundingSha256,
   controller,authority,paymaster,factory,signer:p.signer,challengeDigest:TypedDataEncoder.hash(domain,types,value),expiresAtMs,
   depositWei:checked.depositWei,checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash},
-  proposedCall:{to:paymaster,valueWei:'0',data:abi.encodeFunctionData('configure',[p.signer,false,0]),
+  proposedCall:{to:paymaster,valueWei:'0',data:callData,
    expectedCurrentRevision:'0',expectedResultRevision:'1',sponsorshipEnabled:false},
+  ...(schedulePreview?{schedulePreview}:{}),
   governanceApproved:false,hostedSignerQualified:false,hostedLedgerReconciled:false,submitted:false,financialExecutionEnabled:false};
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  try{
-  const [bundle,policySha256,output]=process.argv.slice(2);
-  if(process.argv.length!==5||!output?.endsWith('.json'))throw Error('Invalid argument count');
+  const [bundle,policySha256,output,mode,governanceSha256]=process.argv.slice(2);
+  if(!(process.argv.length===5||process.argv.length===7&&mode==='--schedule-preview'&&pin(governanceSha256))||!output?.endsWith('.json'))
+   throw Error('Invalid argument count');
   const [policyBytes,openingBytes,fundingBytes,runtimeManifest,proofBytes]=await Promise.all([
    'rotation-gas-policy.json','rotation-opening.json','rotation-gas-funding.json','runtime-contracts.json','rotation-gas-signer-proof.json',
   ].map(file=>boundedFile(join(bundle,file),65_536)));
   const proof=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(proofBytes));
+  const governance=mode==='--schedule-preview'?{bytes:await boundedFile(join(bundle,'rotation-gas-governance.json'),65_536),sha256:governanceSha256}:undefined;
   const reader=slot=>new HttpsBaseReserveCustodyReader(baseDeploymentProviderConfig(slot));
   const draft=await preparePausedBaseRotationGas({policyBytes,policySha256,openingBytes,fundingBytes,runtimeManifest,proof,
-   first:reader('FIRST'),second:reader('SECOND')});
+   first:reader('FIRST'),second:reader('SECOND'),governance});
   await writeFile(output,JSON.stringify(draft,null,2)+'\n',{flag:'wx',mode:0o600});
   console.log('Wrote one unsigned paused gas configuration draft; nothing scheduled or submitted.');
  }catch{
