@@ -162,7 +162,8 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(draft.quote.action,'OTHER');
  assert.equal(draft.quote.maximumPaymentUnits,'1000050');
  assert.equal(draft.intent.value,'0');
- assert.equal(draft.intent.data,account.api.encodeFunctionData('finalizeRecovery'));
+ const argsForRelay=[digest,0n,1n,f.time()+60n,f.sender];
+ assert.equal(draft.intent.data,account.api.encodeFunctionData('finalizeRecoveryFor',argsForRelay));
  const {domain,types,value}=draft.consent;
  const sign=w=>w.signTypedData(domain,types,value);
  const signed={...relayInput(),quote:draft.quote,signature:await sign(replacement)};
@@ -176,12 +177,28 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(authorization.ledgerReserved,false);
  assert.equal(authorization.submitted,false);
  assert.deepEqual(await verifyBaseRecoveryRelayConsent(signed),authorization);
- ok(await f.call(account,'finalizeRecovery',[],f.outsiderKey));
+ rejected(await f.call(account,'finalizeRecoveryFor',argsForRelay,f.outsiderKey));
+ for(const [index,value] of [[0,id('replaced proposal')],[1,1n],[2,2n]]){
+  const changed=[...argsForRelay];changed[index]=value;
+  rejected(await f.call(account,'finalizeRecoveryFor',changed));
+ }
+ assert.equal((await get()).state,'READY_AT_CHECKPOINT');
+ f.advance(60);
+ rejected(await f.call(account,'finalizeRecoveryFor',argsForRelay));
+ assert.equal((await get()).state,'READY_AT_CHECKPOINT');
+ const renewed=await quoteBaseRecoveryRelay(relayInput());
+ const renewedInput={...relayInput(),quote:renewed.quote,
+  signature:await replacement.signTypedData(renewed.consent.domain,renewed.consent.types,renewed.consent.value)};
+ assert.equal((await verifyBaseRecoveryRelayConsent(renewedInput)).intent.data,renewed.intent.data);
+ const finalized=await f.transact(renewed.intent.data,account.address);
+ ok(finalized);
+ assert.equal(f.logs(finalized,account).filter(log=>log.name==='OwnerRecovered').length,1);
+ rejected(await f.transact(renewed.intent.data,account.address));
  const recovered=await get();
  assert.equal(recovered.owner,replacement.address.toLowerCase());
  assert.equal(recovered.ownerRevision,'1');
  assert.equal(recovered.recoveryNonce,'1');
  assert.equal(recovered.oldOwnerExecutionFrozen,false);
  assert.equal(recovered.submitted,false);
- await assert.rejects(verifyBaseRecoveryRelayConsent(signed),/ready pending proposal/);
+ await assert.rejects(verifyBaseRecoveryRelayConsent(renewedInput),/ready pending proposal/);
 });

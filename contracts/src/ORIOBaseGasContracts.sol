@@ -36,12 +36,27 @@ contract ORIOBaseTreasuryPaymaster is ORIOTreasuryPaymasterCore {
 }
 
 contract ORIOBaseRecoverableGasAccount is ORIORecoverableGasAccountCore {
+    uint256 public constant RECOVERY_RELAY_GUARD_VERSION = 1;
+    error StaleRecoveryRelay();
+
     constructor(bytes32 entryCodeHash, address approvedPaymaster, bytes32 paymasterCodeHash,
         address initialOwner, address[] memory recoveryGuardians, uint256 requiredApprovals, uint48 delay)
         ORIORecoverableGasAccountCore(ORIOBaseGasNetwork.validateEntryPoint(entryCodeHash), approvedPaymaster,
             initialOwner, recoveryGuardians, requiredApprovals, delay)
     {
         ORIOBaseGasNetwork.validatePaymaster(approvedPaymaster, entryCodeHash, paymasterCodeHash);
+    }
+
+    /// @notice Gas-quoted relay path; the inherited permissionless path remains available.
+    /// @dev Bind the snapshot and deadline on-chain. Gas consent is verified off-chain.
+    function finalizeRecoveryFor(bytes32 proposal, uint256 revision, uint256 nonce, uint48 validUntil, address relayer)
+        external
+    {
+        if (msg.sender != relayer || block.timestamp >= validUntil || proposal == bytes32(0)
+            || pendingRecovery.authorization != proposal || ownerRevision != revision || recoveryNonce != nonce)
+            revert StaleRecoveryRelay();
+        // The permissionless base function owns the readyAt and non-reentrancy checks.
+        this.finalizeRecovery();
     }
 }
 

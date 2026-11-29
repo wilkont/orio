@@ -77,6 +77,8 @@ export async function observeBaseWalletRecovery(input){
   const owner=unpackAddress((await read(e.account,'owner()'))[0]);
   const ownerRevision=BigInt((await read(e.account,'ownerRevision()'))[0]);
   const recoveryNonce=BigInt((await read(e.account,'recoveryNonce()'))[0]);
+  const relayGuardVersion=BigInt((await read(e.account,'RECOVERY_RELAY_GUARD_VERSION()'))[0]);
+  if(relayGuardVersion!==1n)throw Error('Wallet does not support the guarded recovery relay');
   const [next,time,authorization]=await read(e.account,'pendingRecovery()',3);
   const nextOwner=unpackAddress(next),readyAt=BigInt(time);
   const frozen=nextOwner!==zeroAddress;
@@ -94,7 +96,7 @@ export async function observeBaseWalletRecovery(input){
     throw Error('Malformed replacement owner runtime response');
    replacementHasCode=code!=='0x';
   }
-  return {owner,ownerRevision:String(ownerRevision),recoveryNonce:String(recoveryNonce),
+  return {owner,ownerRevision:String(ownerRevision),recoveryNonce:String(recoveryNonce),relayGuardVersion:'1',
    state:!frozen?'NO_PENDING_RECOVERY':readyAt<=epoch?'READY_AT_CHECKPOINT':'WAITING_DELAY',
    oldOwnerExecutionFrozen:frozen,pending:frozen?{nextOwner,readyAt:String(readyAt),authorization,replacementHasCode}:null};
  }));
