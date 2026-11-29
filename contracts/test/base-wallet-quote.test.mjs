@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Interface, id, sha256 } from 'ethers';
 import { baseAutonomousWallet } from '../sdk/autonomous-wallet.mjs';
 import { prepareBaseWalletAction,quoteBaseWalletAction,prepareReservedBaseWalletPermit } from '../sdk/base-wallet-quote.mjs';
+import { bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -11,13 +12,17 @@ const roles={controller:address(1),currency:address(2),'reserve-vault':address(3
  master:native,'withdrawal-claims':address(5),'entry-point':entryPoint,paymaster:address(7),'wallet-factory':address(8)};
 const verified={configuration:{chainId:'8453',controller:roles.controller,currency:roles.currency,vault:roles['reserve-vault'],
  master:roles.master,claims:roles['withdrawal-claims']},runtime:{status:'VERIFIED_LISTED_RUNTIME_ONLY',chainId:'8453',
- contractSetDigest:'a'.repeat(64),blockTimestamp:String(Date.parse('2026-11-28T21:40:00Z')/1000),
+ contractSetDigest:'a'.repeat(64),blockHash:id('synthetic finalized block'),blockTimestamp:String(Date.parse('2026-11-28T21:40:00Z')/1000),
  contracts:Object.entries(roles).map(([role,address])=>({role,address}))},approvalSetDigest:id('synthetic activation')};
 const batchAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const tokenAbi=new Interface(['function approve(address,uint256)','function transfer(address,uint256)']);
 const controllerAbi=new Interface(['function purchase(bytes32,uint256,uint256,uint256)']);
 const owner=address(10),input={requestId:id('purchase-1'),version:'0',grossMasterUnits:'1000000',minimumAtoms:'989000000000000000'};
 const now='2026-11-28T22:00:05.000Z';
+const usd=10n**36n;
+const purchaseState={chainId:'8453',contractSetDigest:verified.runtime.contractSetDigest,blockHash:verified.runtime.blockHash,
+ stateVersion:'0',phase:'0',activeEpoch:'0',supplyAtoms:'0',referencePriceUsd36:String(usd),masterUsd36:String(usd),
+ roundingUsd54:'0',reserveMasterUnits:'0'};
 function fixture(phase='PURCHASE',params=input){
  const action=prepareBaseWalletAction(verified,owner,phase,params);
  const estimate={...action,operationId:'bundled-operation:1',estimatedAt:'2026-11-28T22:00:00.000Z',
@@ -27,7 +32,7 @@ function fixture(phase='PURCHASE',params=input){
    operatorFeeWei:'0',unsignedBundleBytes:'2048',outerGasLimit:'1500000',sources:['one','two']},
   feePolicy:{bundleOperationCount:1,executionGasLimit:'1200000',preVerificationGas:'50000',maxFeePerGasWei:'1000000',
    maxPriorityFeePerGasWei:'100000',bufferBps:10000,policyDigest:'1'.repeat(64),coverageDigest:'2'.repeat(64),attribution:{mode:'SEPARATE'}}};
- return {verified,account:owner,phase,input:params,estimate,charge:{transactionId:'wallet-flow:1',paymentAsset:`erc20:8453:${native}`,
+ return {verified,account:owner,phase,input:params,estimate,purchaseState,charge:{transactionId:'wallet-flow:1',paymentAsset:`erc20:8453:${native}`,
   paymentKind:'STABLECOIN',paymentMethod:'PREPAID',rate:{unitsNumerator:'3',weiDenominator:'1000000000',evidenceDigest:'b'.repeat(64)}},now};
 }
 
@@ -36,6 +41,10 @@ test('Base purchase plans one bounded quote for the exact approval and purchase 
  assert.equal(result.status,'UNSIGNED_BASE_WALLET_QUOTE');
  assert.equal(result.submitted,false);
  assert.equal(result.ledgerReserved,false);
+ assert.equal(result.purchase.expectedMintAtoms,'990000000000000000');
+ assert.equal(result.purchase.minimumGrossMasterUnits,'2');
+ assert.equal(result.quote.actionDigest,bindBaseWalletFeeBasis(result.walletActionDigest,result.feeBasisDigest));
+ assert.notEqual(result.walletActionDigest,result.action.actionDigest);
  const [calls]=batchAbi.decodeFunctionData('executeBatch',result.action.callData);
  assert.equal(calls.length,2);
  assert.equal(calls[0].target.toLowerCase(),native);
@@ -63,6 +72,36 @@ test('Base purchase plans one bounded quote for the exact approval and purchase 
  assert.equal(included.quote.operations[0].l1DataFeeCapWei,'0');
  assert.equal(included.quote.maximumNetworkWei,'1200000000000');
  assert.notEqual(included.quote.actionDigest,result.quote.actionDigest);
+});
+
+test('wallet rejects unfunded, stale, pending and too-small reopening purchases before gas consent',()=>{
+ const state={...purchaseState,phase:'3',referencePriceUsd36:String(usd+7_920_000n*10n**48n),
+  roundingUsd54:String(10n**48n),reserveMasterUnits:'1'};
+ const low=fixture('PURCHASE',{...input,grossMasterUnits:'8000001',minimumAtoms:'1'});
+ assert.throws(()=>quoteBaseWalletAction({...low,purchaseState:state}),/minimum gross units: 8000002/);
+ const exact=fixture('PURCHASE',{...low.input,grossMasterUnits:'8000002'});
+ const accepted=quoteBaseWalletAction({...exact,purchaseState:state});
+ assert.equal(accepted.purchase.expectedMintAtoms,'1');
+ assert.equal(accepted.purchase.minimumGrossMasterUnits,'8000002');
+ for(const patch of [{stateVersion:'1'},{blockHash:id('other checkpoint')},{activeEpoch:'3'},{phase:'2'}])
+  assert.throws(()=>quoteBaseWalletAction({...exact,purchaseState:{...state,...patch}}),/matching open monetary state/);
+ assert.throws(()=>quoteBaseWalletAction({...exact,purchaseState:{...state,reserveMasterUnits:'0'}}),/impaired/);
+ assert.throws(()=>quoteBaseWalletAction({...exact,purchaseState:undefined}),/matching open monetary state/);
+ const changed=quoteBaseWalletAction({...exact,purchaseState:{...state,referencePriceUsd36:String(2n*usd+7_920_000n*10n**48n)}});
+ assert.notEqual(changed.quote.digest,accepted.quote.digest);
+});
+
+test('ordinary quote prices holder appreciation before new minting and keeps gas separate',()=>{
+ const f=fixture(),supply=990n*10n**18n;
+ const current={...purchaseState,phase:'1',supplyAtoms:String(supply),reserveMasterUnits:'990000000'};
+ const {purchase,quote}=quoteBaseWalletAction({...f,purchaseState:current});
+ const appreciated=usd+8000n*10n**48n/supply;
+ assert.equal(purchase.postFeeReferencePriceUsd36,String(appreciated));
+ assert.equal(purchase.expectedMintAtoms,String(990000n*10n**48n/appreciated));
+ assert.equal(purchase.minimumGrossMasterUnits,null);
+ assert.equal(purchase.conversionFeeUnits,'10000');
+ assert.equal(purchase.companyFeeUnits,'2000');
+ assert.equal(quote.maximumPaymentUnits,'3660');
 });
 
 test('changed wallet, release, calls, estimate, or prepaid method cannot be quoted',()=>{

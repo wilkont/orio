@@ -15,11 +15,12 @@ import { baseDeploymentPermitBytes,prepareAuthorizedBaseDeployment } from '../sc
 import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees.mjs';
 import { verifyBaseReserveOracle } from '../scripts/verify-base-reserve-oracle.mjs';
 import { verifyBaseGovernanceTransaction } from '../scripts/verify-base-governance-transaction.mjs';
+import { observeBasePurchaseState,previewBasePurchase } from '../sdk/base-wallet-purchase-state.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { syntheticLegalBundle } from '../../services/control-foundation/test/fixtures/base-launch-legal.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
-import { verifyObservedBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
+import { verifyActivatedBaseDeployment,verifyObservedBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
 import { rehearseBaseAccounting } from '../../services/control-foundation/src/base-shadow-accounting.ts';
 
 const factoryFile='src/ORIOBaseLaunchController.sol',factoryName='ORIOBaseLaunchController';
@@ -517,6 +518,20 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
   assert.equal(observation.receipt.transactionHash,receipt.transactionHash);assert.equal(observation.ledgerPosted,false);
   facts.push(fact);
  }
+ const observedLaunch=await verifyActivatedBaseDeployment(scope);
+ const purchaseState=await observeBasePurchaseState(observedLaunch,scope);
+ assert.equal(purchaseState.stateVersion,'2');
+ assert.equal(purchaseState.phase,'2');
+ assert.equal(purchaseState.activeEpoch,'0');
+ assert.equal(purchaseState.supplyAtoms,'0');
+ assert.throws(()=>previewBasePurchase(observedLaunch,purchaseState,
+  {version:'2',grossMasterUnits:'1000000',minimumAtoms:'1'}),/matching open monetary state/);
+ const second={...scope.second,async request(method,params){
+  if(method==='eth_call'&&params[0].to===controller.address.toLowerCase()&&params[0].data===id('phase()').slice(0,10))
+   return '0x'+'3'.padStart(64,'0');
+  return scope.second.request(method,params);
+ }};
+ await assert.rejects(observeBasePurchaseState(observedLaunch,{...scope,second}),/providers disagree/);
  const now=new Date(Number(f.time())*1000).toISOString();
  const projection=rehearseBaseAccounting(scope.deployment,facts,now);
  assert.deepEqual(projection.balances,{reserve:'0',company:'19900',claims:'0'});

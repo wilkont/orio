@@ -3,6 +3,7 @@ import { quoteGas } from '../../services/control-foundation/src/gas-policy.ts';
 import { baseAutonomousWallet } from './autonomous-wallet.mjs';
 import { prepareGasPermit } from './gas-permit.mjs';
 import { applyBaseFeeTerms,bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
+import { previewBasePurchase } from './base-wallet-purchase-state.mjs';
 
 const accountAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
@@ -47,8 +48,9 @@ export function prepareBaseWalletAction(verified,account,phase,input){
 
 /** Rebuild the action with admitted inputs. Reject a gas estimate from a
  * different release, wallet, phase, sponsor, or ERC-4337 batch. */
-export function quoteBaseWalletAction({verified,account,phase,input,estimate,charge,now}){
+export function quoteBaseWalletAction({verified,account,phase,input,estimate,charge,now,purchaseState}){
  const action=prepareBaseWalletAction(verified,account,phase,input);
+ const purchase=phase==='PURCHASE'?previewBasePurchase(verified,purchaseState,input):null;
  for(const name of ['chainId','sender','entryPoint','paymaster','factory','actionDigest','callDigest'])
   if(estimate[name]!==action[name])throw Error('Gas estimate does not cover the exact wallet operation');
  const checkpoint=verified.runtime.blockTimestamp,current=Date.parse(now);
@@ -62,13 +64,16 @@ export function quoteBaseWalletAction({verified,account,phase,input,estimate,cha
  if(BigInt(estimate.feeObservation.unsignedBundleBytes)<=BigInt((action.callData.length-2)/2)||
   Date.parse(estimate.expiresAt)>(Number(estimate.feeObservation.blockTimestamp)+60)*1000)
   throw Error('Bundle size or quote expiry is outside the admitted fee basis');
- const quotedActionDigest=bindBaseWalletFeeBasis(action.actionDigest,fees.basisDigest);
+ const pricedAction=purchase?keccak256(AbiCoder.defaultAbiCoder().encode(
+  ['string','bytes32','bytes32'],['ORIO-BASE-PRICED-PURCHASE/v1','0x'+action.actionDigest,'0x'+purchase.digest])).slice(2):action.actionDigest;
+ const quotedActionDigest=bindBaseWalletFeeBasis(pricedAction,fees.basisDigest);
  const quote=quoteGas({transactionId:charge.transactionId,ownerRef:action.sender,chainId:action.chainId,
   action:action.action,actionDigest:quotedActionDigest,paymentAsset:charge.paymentAsset,paymentKind:charge.paymentKind,
   paymentMethod:charge.paymentMethod,rate:charge.rate,estimatedAt:estimate.estimatedAt,expiresAt:estimate.expiresAt,
   operations:[{operationId:estimate.operationId,callDigest:action.callDigest,executionGasLimit:fees.executionGasLimit,
    maxFeePerGasWei:fees.maxFeePerGasWei,l1DataFeeCapWei:fees.l1DataFeeCapWei,otherNetworkFeeCapWei:fees.otherNetworkFeeCapWei}]},now);
- return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,feeBasisDigest:fees.basisDigest,ledgerReserved:false,submitted:false};
+ return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,walletActionDigest:pricedAction,feeBasisDigest:fees.basisDigest,
+  ...(purchase?{purchase}:{}),ledgerReserved:false,submitted:false};
 }
 
 /** The reservation must come from GasControls.signingReservation. */
