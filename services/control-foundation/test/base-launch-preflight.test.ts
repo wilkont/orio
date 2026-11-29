@@ -22,16 +22,20 @@ const issuer={id:'test-owner',principalId:'test-owner',roles:[...gates],publicKe
 
 const gasPolicy={minimumDepositWei:'100',reservationSigner:address(30),revision:'3',
  entryPointCodeHash:'0x'+'e'.repeat(64),paymasterCodeHash:'0x'+'f'.repeat(64)};
+const governancePolicy={delaySeconds:'60',minimumDelayFloorSeconds:'60',
+ proposers:[address(31)],executors:[address(32)],cancellers:[address(33)]};
+const operations=(baseGovernance:unknown=governancePolicy)=>({schemaVersion:1,baseGas:gasPolicy,baseGovernance});
 function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string; change?:string; split?:string;
  operations?:unknown; wrongEntryPoint?:boolean; paused?:boolean; deposit?:bigint; mismatchedDeposit?:boolean;
- wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims'}={}){
+ wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims';
+ governanceDrift?:'count'|'member'|'admin'|'open'|'delay'|'membership'}={}){
  const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts}));
  const deployment:Deployment={mode:opts.mode??'public-live',chainId:'8453',projectId:'orio-spc-3-prod',
   contractSetDigest:sha(runtimeManifest),releaseDigest:'a'.repeat(64)};
  const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('disconnected fixture '+g)]));
- gateEvidence.operations=Buffer.from(JSON.stringify(opts.operations??{schemaVersion:1,baseGas:gasPolicy}));
+ gateEvidence.operations=Buffer.from(JSON.stringify(opts.operations??operations()));
  const approvals=gates.map((gate,i)=>{
   const data={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]!),signerId:issuer.id,issuedAt:now-1,
    expiresAt:now+(opts.window??80000)+i*1000};
@@ -65,7 +69,17 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
   if(data.startsWith('0xfe575a87'))
    return '0x'+word(opts.blocked&&data==='0xfe575a87'+word(BigInt(expected.get(opts.blocked)!))?1n:0n);
   if(data==='0x57de26a4')return '0x'+word(10n**36n)+word(1n);
-  if(data==='0xf27a0c92')return '0x'+word(60n);
+  if(data==='0xf27a0c92')return '0x'+word(opts.governanceDrift==='delay'?59n:60n);
+  if(data==='0x69258297')return '0x'+word(60n);
+  if(to===expected.get('launch-authority')){
+   const id=data.slice(10,74),arg=data.slice(74);
+   const holders:Record<string,string>={b09aa5ae:address(31),d8aa0f31:address(32),fd643c72:address(33),'00000000':to};
+   if(data.startsWith('0xca15c873'))return '0x'+word(opts.governanceDrift==='count'?2n:1n);
+   if(data.startsWith('0x248a9ca3'))return '0x'+word(opts.governanceDrift==='admin'?1n:0n);
+   if(data.startsWith('0x9010d07c'))return '0x'+word(BigInt(opts.governanceDrift==='member'?address(34):holders[id.slice(0,8)]!));
+   if(data.startsWith('0x91d14854'))return '0x'+word(BigInt('0x'+arg)===0n?
+    opts.governanceDrift==='open'?1n:0n:opts.governanceDrift==='membership'?0n:1n);
+  }
   if(data==='0x70a08231'+word(BigInt(expected.get('paymaster')!))){
    assert.equal(to,entryPoint);return '0x'+word(opts.deposit??110n);
   }
@@ -97,6 +111,14 @@ test('launch drafts require the pinned native USDC implementation and unrestrict
  await assert.rejects(prepareBaseActivation(fixture({issuerPaused:true})),/ISSUER_RESTRICTED/);
  for(const blocked of ['reserve-vault','withdrawal-claims'] as const)
   await assert.rejects(prepareBaseActivation(fixture({blocked})),/ISSUER_RESTRICTED/);
+});
+
+test('launch rejects missing, open, malformed or changed finalized timelock roles and delay',async()=>{
+ await assert.rejects(prepareBaseActivation(fixture({operations:operations(null)})),/exact Base launch governance/);
+ for(const executors of [[address(0)],[address(32),address(32)],[address(34),address(32)]])
+  await assert.rejects(prepareBaseActivation(fixture({operations:operations({...governancePolicy,executors})})),/exact Base launch governance/);
+ for(const governanceDrift of ['count','member','admin','open','delay','membership'] as const)
+  await assert.rejects(prepareBaseActivation(fixture({governanceDrift})),/Base launch (governance|timelock)/);
 });
 
 test('draft pins the approval set, controller, chain and earliest expiry without enabling finance',async()=>{

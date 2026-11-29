@@ -40,7 +40,9 @@ export async function createFixture(artifacts, chainId = 31337, withGovernance =
     return (result.execResult.logs ?? []).filter(([address]) => bytesToHex(address).toLowerCase() === contract.address.toLowerCase())
       .map(([, topics, data]) => contract.api.parseLog({ topics: topics.map(bytesToHex), data: bytesToHex(data) }));
   }
-  const authority = withGovernance ? await deploy('src/ORIOGovernanceTimelock.sol', 'ORIOGovernanceTimelock', [5, [sender.toString()], [ZeroAddress]]) : undefined;
+  const governanceName = withGovernance === 'base-launch' ? 'ORIOBaseLaunchTimelock' : 'ORIOGovernanceTimelock';
+  const authority = withGovernance ? await deploy('src/'+governanceName+'.sol', governanceName,
+    [5, [sender.toString()], [withGovernance === 'base-launch' ? sender.toString() : ZeroAddress]]) : undefined;
   async function govern(contract, name, args) {
     if (!authority) throw Error('No governance authority in this fixture');
     const data = contract.api.encodeFunctionData(name, args), salt = keccak256(toUtf8Bytes('operation-' + operation++));

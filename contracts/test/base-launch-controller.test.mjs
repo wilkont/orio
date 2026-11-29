@@ -54,7 +54,8 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false}]));
  const gateEvidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from('synthetic '+gate)]));
  gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
-  minimumDepositWei:String(minimumDepositWei),entryPointCodeHash,paymasterCodeHash}}));
+  minimumDepositWei:String(minimumDepositWei),entryPointCodeHash,paymasterCodeHash},
+  baseGovernance:{delaySeconds:'5',minimumDelayFloorSeconds:'5',proposers:[f.sender],executors:[f.sender],cancellers:[f.sender]}}));
  const approvals=gates.map(gate=>{
   const entry={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]),signerId,issuedAt:now,expiresAt};
   return {...entry,signature:sign(null,approvalBytes(entry),keys.privateKey).toString('base64')};
@@ -94,7 +95,9 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
 }
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async t=>{
- const f=await createFixture(artifacts,8453),owner=new Wallet(bytesToHex(f.key)),outsider=new Wallet(bytesToHex(f.outsiderKey));
+ const f=await createFixture(artifacts,8453,'base-launch'),owner=new Wallet(bytesToHex(f.key)),outsider=new Wallet(bytesToHex(f.outsiderKey));
+ assert.equal((await f.read(f.authority,'getRoleMemberCount',[id('PROPOSER_ROLE')]))[0],1n);
+ await assert.rejects(f.deploy('src/ORIOBaseLaunchTimelock.sol','ORIOBaseLaunchTimelock',[5,[f.sender],['0x'+'0'.repeat(40)]]),/deployment/);
  const [a,b]=[await fakeFeed(f),await fakeFeed(f)];
  const args=launchArgs(a,b,owner.address,f.authority.address);
  await assert.rejects(f.deploy(factoryFile,factoryName,args),/deployment/); // no native asset in disconnected state
@@ -130,6 +133,11 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  ok(await f.call(a,'set',[100_000_000,f.time()]));
  ok(await f.call(b,'set',[100_000_000,f.time()]));
  const {draft,runtimeManifest,reader,preflight}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
+ ok(await f.govern(f.authority,'grantRole',[id('CANCELLER_ROLE'),outsider.address]));
+ await assert.rejects(preflight({stage:'schedule'}),/governance role count/);
+ ok(await f.govern(f.authority,'revokeRole',[id('CANCELLER_ROLE'),outsider.address]));
+ const refreshed=await preflight({stage:'schedule'});
+ assert.equal(refreshed.calldata,draft.calldata);
  const generated=[...controller.api.decodeFunctionData('activateIssuance',draft.calldata)];
  assert.deepEqual(generated,[draft.approvalSetDigest,BigInt(draft.authorizationExpiresAt)]);
  const proposal=draft.timelock;
@@ -147,6 +155,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  const ready=(await preflight(execute)).timelock;
  assert.equal(ready.status,'UNSIGNED_TIMELOCK_EXECUTION');
  assert.equal(ready.observedReadyAt,String(f.time()));
+ rejected(await f.transact(ready.data,ready.to,f.outsiderKey));
  const activated=await f.transact(ready.data,ready.to);ok(activated);
  await assert.rejects(preflight(execute),/fresh inactive/);
  const activationTime=f.time();

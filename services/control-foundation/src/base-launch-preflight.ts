@@ -3,6 +3,7 @@ import type { BaseCustodyReader } from './chain-rpc.ts';
 import type { Deployment } from './release.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
 import { verifyBaseRuntimeAndReserve } from './base-reserve-custody.ts';
+import { readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance } from './base-launch-governance.ts';
 import { chainObject } from './chain-evidence.ts';
 
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -53,7 +54,9 @@ export async function prepareBaseActivation(input:{
   const now=clock();
   const {approvalSetDigest,earliestExpiryMs:earliestExpiry}=verifyBaseActivationApprovalSet({deployment,approvals,
     gateEvidence,trustRegistryBytes,expectedTrustDigest,evaluatedAtMs:now});
-  const gasPolicy=readyGasPolicy((gateEvidence as {operations:Buffer}).operations);
+  const operations=(gateEvidence as {operations:Buffer}).operations;
+  const gasPolicy=readyGasPolicy(operations);
+  const governancePolicy=readBaseLaunchGovernancePolicy(operations);
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
   const {runtime,reserve}=await verifyBaseRuntimeAndReserve({contractSetDigest:deployment.contractSetDigest,
@@ -99,8 +102,8 @@ export async function prepareBaseActivation(input:{
   ]);
   if(entryPointDeposit!==paymasterDeposit||BigInt('0x'+entryPointDeposit)<BigInt(gasPolicy.minimumDepositWei))
     throw Error('Base Gas Treasury deposit is below the signed minimum or did not reconcile');
-  const [digest,delayWord]=await Promise.all([
-    call(controller,'0x3c2b3f54'),call(authority,'0xf27a0c92'),
+  const [digest,{delayWord}]=await Promise.all([
+    call(controller,'0x3c2b3f54'),verifyBaseLaunchGovernance(authority,governancePolicy,call),
   ]);
   if (digest!==zero||[reserve.version,reserve.supplyAtoms,reserve.roundingUsd54,
     ...Object.values(reserve.units)].some(value=>value!=='0'))
@@ -153,6 +156,7 @@ export async function prepareBaseActivation(input:{
       minimumDepositWei:gasPolicy.minimumDepositWei,revision:gasPolicy.revision},
     reserveCheck:{status:reserve.status,master:reserve.master,implementation:reserve.implementation,
       legalCustodyVerified:false},
+    governance:governancePolicy,
     blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
     ...(timelockDraft?{timelock:timelockDraft}:{})};
 }

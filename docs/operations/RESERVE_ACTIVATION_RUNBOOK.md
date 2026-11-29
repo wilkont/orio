@@ -32,7 +32,7 @@ The disposable ledger auditor requires the Control Ledger to have completed the 
 
 ### Signed Base Gas Treasury readiness evidence
 
-The `operations` approval covers the exact operations evidence bytes. For the unsigned Base activation draft, this evidence must be a JSON object with `schemaVersion: 1`, a `baseGas` object containing exactly the five fields below, and any other operational records the approver actually reviewed. Populate it from qualified production observations and approved company limits, not from the test fixture:
+The `operations` approval covers the exact operations evidence bytes. For the unsigned Base activation draft, this evidence must be a JSON object with `schemaVersion: 1`, a `baseGas` object containing exactly the five fields below, the signed [`baseGovernance` policy](AUTONOMOUS_REDEMPTION_QUALIFICATION.md#inactive-base-mainnet-controller-candidate), and any other operational records the approver actually reviewed. Populate it from qualified production observations and approved company limits, not from the test fixture:
 
 - `reservationSigner`: lowercase, nonzero address of the approved protected gas-reservation identity.
 - `revision`: the live paymaster revision as a positive decimal string.
