@@ -88,6 +88,8 @@ export function prepareInactiveBaseDeployment(bytes,expectedDigest,loadArtifacts
  return {status:'UNSIGNED_INACTIVE_BASE_DEPLOYMENT_HANDOFF',schemaVersion:1,chainId:'8453',compiler:solc.version(),
   releaseDigest:c.releaseDigest,configurationSha256:expectedDigest,master,entryPoint,entryPointCodeHash:c.entryPointCodeHash,
   externalDependencies:{sequencer:o.sequencer,'pyth-source':o.pyth.source,'streams-verifier':o.streams.verifier},
+  oracleParameters:{pythFeedId:o.pyth.feedId,pythPrecision:o.pyth.precision,pythConfidencePpm:o.pyth.confidencePpm,
+   streamsFeedId:o.streams.feedId,streamsPrecision:o.streams.precision,sequencerRecoverySeconds:o.recoverySeconds},
   governance:{authority,delaySeconds:g.delaySeconds,minimumDelayFloorSeconds:g.delaySeconds,proposers:g.proposers,
    executors:g.executors,cancellers:g.proposers},children,steps,
   deferredWalletFactory:{paymaster,requiresFinalizedPaymasterRuntimeHash:true,

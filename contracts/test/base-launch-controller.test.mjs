@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createBlock } from '@ethereumjs/block';
-import { Interface, Transaction, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
+import { AbiCoder, Interface, Transaction, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
@@ -11,6 +11,7 @@ import { prepareBaseWalletFactory } from '../scripts/prepare-base-wallet-factory
 import { verifyBaseDeploymentPreflight } from '../scripts/verify-base-deployment-preflight.mjs';
 import { baseDeploymentPermitBytes,prepareAuthorizedBaseDeployment } from '../scripts/prepare-base-deployment-authorization.mjs';
 import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees.mjs';
+import { verifyBaseReserveOracle } from '../scripts/verify-base-reserve-oracle.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -312,6 +313,32 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  const walletFactory=child(factory.transaction.predictedAddress,gasSource,'ORIOBaseRecoverableGasAccountFactory');
  assert.equal((await f.read(walletFactory,'paymaster'))[0].toLowerCase(),paymaster.address);
  assert.equal((await f.read(walletFactory,'paymasterCodeHash'))[0],factory.paymasterCodeHash);
+ f.advance(5000);
+ const now=f.time(),price=100_000_000n;
+ ok(await f.call(sequencer,'set',[0n,now-4000n]));
+ ok(await f.call(pyth,'setPrice',[price,10n,-8,now-10n]));
+ const streamsAdapter=deployed.get('streams-source-adapter');
+ const payload=AbiCoder.defaultAbiCoder().encode(['bytes32','uint32','uint32','uint192','uint192','uint32','int192','int192','int192'],
+  [plan.oracleParameters.streamsFeedId,now-12n,now-11n,0n,0n,now+200n,price,price-1n,price+1n]);
+ ok(await f.call(streams,'setReport',['0x1234',payload]));
+ ok(await f.call(streamsAdapter,'submit',['0x1234']));
+ const oracleRoles=[...manifestRoles,...Object.entries(plan.externalDependencies)];
+ const oracleManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
+  await Promise.all(oracleRoles.map(async ([role,address])=>({role,address,runtimeSha256:sha(await runtime(address))})))}));
+ const oracleInput={...walletInput,runtimeManifest:oracleManifest,contractSetDigest:sha(oracleManifest),nowSeconds:Number(now)};
+ const observation=await verifyBaseReserveOracle(oracleInput);
+ assert.equal(observation.masterUsd36,String(10n**36n));
+ assert.equal(observation.oracleAllowsIssuanceAtCheckpoint,true);
+ assert.deepEqual(observation.feeds.map(feed=>feed.ageSeconds),['10','11']);
+ assert.equal(observation.currentUpdateCadenceQualified,false);
+ const wrongPlanBytes=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,pythFeedId:id('wrong')}}));
+ await assert.rejects(verifyBaseReserveOracle({...oracleInput,planBytes:wrongPlanBytes,expectedPlanDigest:sha(wrongPlanBytes)}),/binding changed/);
+ ok(await f.call(pyth,'setPrice',[99_000_000n,10n,-8,now-10n]));
+ assert.equal((await verifyBaseReserveOracle(oracleInput)).oracleAllowsIssuanceAtCheckpoint,false);
+ ok(await f.call(pyth,'setPrice',[96_000_000n,10n,-8,now-10n]));
+ await assert.rejects(verifyBaseReserveOracle(oracleInput),/differ by more/);
+ ok(await f.call(sequencer,'set',[1n,now-4000n]));
+ await assert.rejects(verifyBaseReserveOracle(oracleInput),/Sequencer unavailable/);
 });
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async t=>{

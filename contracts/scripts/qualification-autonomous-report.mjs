@@ -21,6 +21,7 @@ const inputs = [
   'contracts/scripts/verify-base-deployment-preflight.mjs',
   'contracts/scripts/prepare-base-deployment-authorization.mjs',
   'contracts/scripts/verify-base-deployment-fees.mjs',
+  'contracts/scripts/verify-base-reserve-oracle.mjs',
   control + 'src', control + 'migrations', control + 'pending-migrations',
   control + 'package.json', control + 'package-lock.json', control + 'tsconfig.json',
   control + 'config/approved-monetary-policy.json', control + 'config/approved-reserve-risk-policy.json',
