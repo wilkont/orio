@@ -10,7 +10,7 @@ import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
-import {verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
+import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
 import {verifySignedBaseRecoverySubmission} from '../sdk/base-wallet-recovery-submission.mjs';
 
@@ -262,6 +262,12 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(submission.recorded,false);
  assert.equal(JSON.stringify(submission).includes(raw),false);
  const typed=createTxFromRLP(hexToBytes(raw),{common:f.vm.common});
+ const fork=await f.vm.shallowCopy();
+ const lateTx=createTxFromRLP(hexToBytes(raw),{common:fork.common});
+ const lateBlock=createBlock({header:{number:1n,timestamp:f.time()+60n,gasLimit:30_000_000n,baseFeePerGas:7n}},{common:fork.common});
+ const reverted=await runTx(fork,{tx:lateTx,block:lateBlock});
+ rejected(reverted);
+ assert.equal(reverted.execResult.logs?.length??0,0);
  const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const finalized=await runTx(f.vm,{tx:typed,block});
  ok(finalized);
@@ -277,20 +283,21 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const hash=keccak256(raw),hex=n=>'0x'+BigInt(n).toString(16),word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
  const chain=(sourceId,drift)=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time())};
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time()+(drift==='late-failure'?60n:0n))};
   if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
    assert.deepEqual(params,[hash]);
    const fields={blockHash,blockNumber:'0x1',transactionIndex:'0x0',type:'0x2',from:f.sender,to:account.address};
    if(method==='eth_getTransactionByHash')return {...fields,hash,chainId:'0x2105',value:'0x0',nonce:hex(nonce),gas:hex(100000n),
     input:drift==='calldata'?'0x':renewed.intent.data,maxFeePerGas:'0xa',maxPriorityFeePerGas:'0x2',accessList:[]};
-   const logs=finalized.execResult.logs.map(([address,topics,data],i)=>({address:bytesToHex(address),topics:topics.map(bytesToHex),
+   const logs=(drift==='late-failure'?[]:finalized.execResult.logs).map(([address,topics,data],i)=>({address:bytesToHex(address),topics:topics.map(bytesToHex),
     data:drift==='owner'?'0x'+'0'.repeat(64):bytesToHex(data),removed:false,logIndex:hex(i),blockHash,blockNumber:'0x1',transactionHash:hash}));
-   return {...fields,status:drift==='reverted'?'0x0':'0x1',transactionHash:hash,gasUsed:hex(finalized.totalGasSpent),effectiveGasPrice:'0x9',
-    l1Fee:hex(drift==='fees'?21n:drift==='disagree'?4n:3n),operatorFee:'0x2',logs};
+   return {...fields,status:['reverted','late-failure'].includes(drift)?'0x0':'0x1',transactionHash:hash,
+    gasUsed:hex(drift==='late-failure'?reverted.totalGasSpent:finalized.totalGasSpent),effectiveGasPrice:'0x9',
+    l1Fee:hex(['fees','late-failure'].includes(drift)?21n:drift==='disagree'?4n:3n),operatorFee:'0x2',logs};
   }
   if(method==='eth_getCode')return bytesToHex(await runtime(account.address));
   assert.equal(method,'eth_call');
-  assert.equal(params[0].data,'0x275aedd2'+word(finalized.totalGasSpent).slice(2));
+  assert.equal(params[0].data,'0x275aedd2'+word(drift==='late-failure'?reverted.totalGasSpent:finalized.totalGasSpent).slice(2));
   return word(2n);
  }});
  const receiptInput={...pack(enrollment),...archive(seal),first:chain('one'),second:chain('two')};
@@ -304,4 +311,11 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(fees.networkWei,String(finalized.totalGasSpent*9n+5n));
  assert.equal(fees.cost.outcome,'SUCCESS');
  assert.equal(fees.ledgerPosted,false);
+ const failed=await verifyFinalizedBaseRecoveryFailure({...receiptInput,first:chain('one','late-failure'),second:chain('two','late-failure')});
+ assert.equal(failed.cost.outcome,'REVERT');
+ assert.equal(failed.outsideQuoteDeadline,true);
+ assert.equal(failed.outsideQuotedFees,true);
+ assert.equal(failed.customerChargeAllowed,false);
+ assert.equal(failed.networkWei,String(reverted.totalGasSpent*9n+23n));
+ await assert.rejects(verifyFinalizedBaseRecoveryFailure(receiptInput),/failed or receipt mismatch/);
 });

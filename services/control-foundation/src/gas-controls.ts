@@ -462,6 +462,89 @@ export class GasControls {
     });
   }
 
+  /** A finalized reverted native relay never bills the customer. Rehearse
+   * returning the entire prepayment and absorbing verified ETH from company accounts. */
+  async rehearseFailedBaseRecoveryReceipt(bytes:Buffer,expectedReportDigest:string,expectedArchiveDigest:string,policyDigest:string){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Failed Base recovery rehearsal requires a disposable local PostgreSQL database');
+    const digest=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(v)&&BigInt('0x'+v)!==0n;
+    if(![expectedReportDigest,expectedArchiveDigest,policyDigest].every(digest)||!Buffer.isBuffer(bytes)||
+      !bytes.length||bytes.length>16_384||createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)
+      throw Error('Untrusted failed recovery report');
+    const r=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))),c=chainObject(r.cost);
+    const id=r.transactionId,payer=r.payer;
+    if(r.status!=='FINALIZED_GUARDED_BASE_RECOVERY_FAILURE_OBSERVED'||r.chainId!=='8453'||r.ledgerPosted!==false||
+      r.financialExecutionEnabled!==false||r.customerChargeAllowed!==false||
+      r.submissionArchiveSha256!==expectedArchiveDigest||typeof r.account!=='string'||
+      !/^0x[a-f0-9]{40}(?![\s\S])/.test(r.account)||typeof id!=='string'||
+      !/^base-recovery:0x[a-f0-9]{40}:[1-9][0-9]{0,77}(?![\s\S])/.test(id)||!id.startsWith('base-recovery:'+r.account+':')||
+      typeof payer!=='string'||!/^0x[a-f0-9]{40}(?![\s\S])/.test(payer)||BigInt(payer)===0n||payer===r.account||
+      typeof r.transactionHash!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(r.transactionHash)||
+      typeof r.blockHash!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(r.blockHash)||
+      typeof r.blockNumber!=='string'||!/^[1-9][0-9]{0,19}(?![\s\S])/.test(r.blockNumber)||
+      typeof r.timestamp!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(r.timestamp)||
+      !digest(r.quoteDigest)||!digest(r.authorizationDigest)||typeof r.outsideQuoteDeadline!=='boolean'||
+      typeof r.outsideQuotedFees!=='boolean'||c.operationId!=='finalize-recovery'||c.outcome!=='REVERT'||
+      c.executionRef!=='eip155:8453:tx:'+r.transactionHash||!digest(c.evidenceDigest)||
+      typeof c.executionWei!=='string'||typeof c.l1DataWei!=='string'||typeof c.otherNetworkWei!=='string'||
+      r.executionWei!==c.executionWei||r.l1DataWei!==c.l1DataWei||r.otherNetworkWei!==c.otherNetworkWei)
+      throw Error('Invalid nonbillable finalized recovery failure evidence');
+    const cost:GasCost={operationId:c.operationId,executionRef:c.executionRef,evidenceDigest:c.evidenceDigest,
+      outcome:c.outcome,executionWei:c.executionWei,l1DataWei:c.l1DataWei,otherNetworkWei:c.otherNetworkWei};
+    const included=BigInt(r.timestamp)*1000n;
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected failed recovery rehearsal database identity');
+      const reservation=await this.locked(client,id),q=reservation.quote,operation=q.operations[0];
+      validateGasQuote(q,q.estimatedAt);
+      if(q.chainId!=='8453'||q.action!=='OTHER'||q.paymentMethod!=='PREPAID'||q.paymentKind!=='STABLECOIN'||
+        q.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||q.ownerRef!==payer||
+        q.digest!==r.quoteDigest||reservation.authorization_digest!==r.authorizationDigest||q.operations.length!==1||
+        operation?.operationId!==cost.operationId||included<BigInt(Date.parse(q.estimatedAt))||
+        r.outsideQuoteDeadline!==(included>=BigInt(Math.floor(Date.parse(q.expiresAt)/1000))*1000n))
+        throw Error('Failed recovery evidence differs from the exact committed hold');
+      const submitted=(await client.query(`SELECT s.execution_ref,n.submission_archive_digest
+        FROM orio_gas.submissions s JOIN orio_gas.local_recovery_submissions n
+          ON n.transaction_id=s.transaction_id AND n.execution_ref=s.execution_ref
+        WHERE s.transaction_id=$1 AND s.operation_id=$2`,[id,cost.operationId])).rows[0];
+      if(submitted?.execution_ref!==cost.executionRef||submitted.submission_archive_digest!==expectedArchiveDigest)
+        throw Error('Failed recovery lacks the exact recorded native relay');
+      const held=gasUnits(q.maximumNetworkWei),actual=validateGasCost(q,cost);
+      if(actual===0n||r.networkWei!==String(actual)||
+        gasUnits(cost.executionWei)>gasUnits(operation.executionGasLimit)*gasUnits(operation.maxFeePerGasWei)||
+        r.outsideQuotedFees!==(actual>held||gasUnits(cost.l1DataWei)>gasUnits(operation.l1DataFeeCapWei)||
+          gasUnits(cost.otherNetworkWei)>gasUnits(operation.otherNetworkFeeCapWei)))
+        throw Error('Invalid company recovery expense evidence');
+      const result={status:'FAILED_RECOVERY_COMPANY_EXPENSE' as const,actualNetworkWei:String(actual),chargeUnits:'0',
+        refundUnits:q.maximumPaymentUnits,customerCharged:false};
+      const previous=await this.closure(client,id);
+      if(previous){
+        const fingerprint=(await client.query('SELECT * FROM orio_gas.local_recovery_receipts WHERE execution_ref=$1',[cost.executionRef])).rows[0];
+        if(previous.kind!=='SETTLED'||previous.policy_digest!==policyDigest||gasDigest(previous.result)!==gasDigest(result)||
+          fingerprint?.transaction_id!==id||fingerprint.report_digest!==expectedReportDigest||fingerprint.archive_digest!==expectedArchiveDigest)
+          throw Error('Conflicting native recovery failure closure');
+        return result;
+      }
+      const accounts=gasAccounts(q);
+      await this.account(client,accounts.expense,'native:8453:ETH','debit');
+      await client.query('INSERT INTO orio_gas.local_recovery_receipts VALUES($1,$2,$3,$4)',
+        [cost.executionRef,id,expectedReportDigest,expectedArchiveDigest]);
+      const receipt=await this.journal(client,'gas_failed_recovery:'+gasDigest(id),'Company-paid failed recovery and full gas prepayment release',[
+        {accountId:accounts.held,side:'debit',units:q.maximumPaymentUnits},
+        {accountId:accounts.prepaid,side:'credit',units:q.maximumPaymentUnits},
+        {accountId:accounts.ethHeld,side:'credit',units:String(held)},
+        {accountId:accounts.expense,side:'debit',units:String(actual)},
+        {accountId:accounts.ethAvailable,side:actual>held?'credit':'debit',units:String(actual>held?actual-held:held-actual)},
+      ]);
+      await client.query('INSERT INTO orio_gas.costs VALUES($1,$2,$3::jsonb,$4)',[id,cost.operationId,JSON.stringify(cost),receipt.sequence]);
+      await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,$4,$5)',
+        [id,'SETTLED',JSON.stringify(result),policyDigest,receipt.sequence]);
+      return result;
+    });
+  }
+
   /** Bind the exact privately verified signed attempt before any broadcast.
    * Only its hashes are retained. No protected signer or broadcaster is invoked. */
   async bindBaseRecoveryRelayRehearsal(bytes:Buffer,expectedReportDigest:string){

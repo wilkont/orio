@@ -27,10 +27,10 @@ export function requireChainSources(first: ChainReader, second: ChainReader): vo
   if (!first.sourceId.trim() || !second.sourceId.trim() || first.sourceId === second.sourceId)
     throw new Error('Distinct configured chain sources are required');
 }
-export async function finalizedReceipt(source: ChainReader, chainId: string, transactionHash: string) {
+export async function finalizedReceipt(source: ChainReader, chainId: string, transactionHash: string, expectedStatus: '0x1'|'0x0'='0x1') {
   if (chainQuantity(await source.request('eth_chainId', [])).toString() !== chainId) throw new Error('Chain identity mismatch');
   const receipt = chainObject(await source.request('eth_getTransactionReceipt', [transactionHash]));
-  if (receipt.status !== '0x1' || chainHash(receipt.transactionHash) !== transactionHash)
+  if (receipt.status !== expectedStatus || chainHash(receipt.transactionHash) !== transactionHash)
     throw new Error('Transaction failed or receipt mismatch');
   const height = chainQuantity(receipt.blockNumber), blockHash = chainHash(receipt.blockHash);
   const finalized = chainObject(await source.request('eth_getBlockByNumber', ['finalized', false]));
