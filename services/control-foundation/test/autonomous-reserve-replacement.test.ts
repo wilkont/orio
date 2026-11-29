@@ -6,6 +6,9 @@ import {readFile,readdir} from 'node:fs/promises';
 import {Pool} from 'pg';
 import {rehearseBaseRotationJournal,rehearsePostRotationPayout,rehearsePostRotationTransfer,
  rehearseAdvanceRotationHistory,rotationAccount} from '../src/base-rotation-accounting.ts';
+import {rehearseReplacementExecution} from '../src/base-rotation-accounting.ts';
+import {planPurchaseEpoch,planRedemptionEpoch} from '../src/monetary-engine.ts';
+import type {AutonomousAccountingSnapshot} from '../src/autonomous-accounting.ts';
 import {ControlLedger} from '../src/ledger.ts';
 import type {Posting,Side} from '../src/ledger.ts';
 import {gasDigest} from '../src/gas-policy.ts';
@@ -193,6 +196,65 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   assert.deepEqual((await pool.query('SELECT frontier FROM orio_rotation.history_cursors')).rows[0].frontier,through);
   assert.equal((await pool.query('SELECT count(*) FROM orio_rotation.history_windows')).rows[0].count,'1');
   await assert.rejects(advance(events.slice(0,2)),/Conflicting exact rotation window replay/);
+  const readSnapshot=async():Promise<AutonomousAccountingSnapshot>=>
+   (await pool!.query('SELECT snapshot FROM orio_rotation.economic_frontiers WHERE controller=$1',[key])).rows[0].snapshot;
+  const observedAt='2026-11-28T23:00:00.000Z',txHash=(s:string)=>'0x'+s.repeat(64),activeScope={chainId:'8453',
+   controller:key,rotationDigest:gasDigest(facts),generation:'1',activeAsset:replacement,activeBook:facts.newClaims,assetDecimals:18,observedAt};
+  const allocation=(state:AutonomousAccountingSnapshot,buy:boolean)=> {
+   const valuation={masterAssetId:state.state.masterAssetId,electionId:state.state.electionId,usd36PerToken:String(usd),
+    evidenceDigest:'8'.repeat(64),observedAt,expiresAt:'2026-11-28T23:00:01.000Z',issuanceAllowed:true};
+   const gross='2000000000000000000',atoms='1000000000000000000';
+   const plan=buy?planPurchaseEpoch(state.state,valuation,[{id:'0000',masterUnits:gross}],observedAt):
+    planRedemptionEpoch(state.state,valuation,[{id:'0000',tokenAtoms:atoms}],observedAt);
+   const allocation=plan.allocations[0]!,n=plan.next;
+   const payout='payoutMasterUnits' in allocation?allocation.payoutMasterUnits:'0';
+   const transactionHash=txHash(buy?'3':'4'),blockNumber=buy?'4':'5',blockHash=txHash(buy?'5':'6');
+   return {...activeScope,historyEvidence:[
+    {logIndex:'2',address:before.currency,kind:'Transfer',eventDigest:'5'.repeat(64)},
+    {logIndex:'5',address:key,kind:buy?'CHECKPOINT_0':'CHECKPOINT_1',eventDigest:'6'.repeat(64)}],
+    proof:{transactionHash,checkpointLogIndex:'5',blockHash,blockNumber,operationId:txHash('7'),
+     previousVersion:state.version,version:String(BigInt(state.version)+1n),kind:buy?'0':'1',supplyAtoms:n.supplyAtoms,
+     referencePriceUsd36:n.priceUsd36.numerator,reserveMasterUnits:n.reserveMasterUnits,
+     roundingUsd54:String(BigInt(n.roundingUsd36.numerator)*10n**18n/BigInt(n.roundingUsd36.denominator)),
+     companyUnits:String(BigInt(state.company_units)+BigInt(allocation.companyMasterUnits)),cycle:n.cycle,phase:'1',
+     masterUsd36:String(usd),pendingClaims:String(BigInt(state.pending_units)+BigInt(payout)),
+     allocations:[{id:txHash('7'),owner:recipient,recipient,amount:'mintedAtoms' in allocation?allocation.mintedAtoms:atoms,
+      payout,fee:allocation.feeMasterUnits,company:allocation.companyMasterUnits,gross:buy?gross:'0',logIndex:'3'}],
+     receiptIndexes:['1','2','3','4','5'],companyWithdrawal:null}};
+  };
+  const run=async(report:ReturnType<typeof allocation>)=>{
+   const bytes=Buffer.from(JSON.stringify({...report,digest:gasDigest(report),status:'FINALIZED_BASE_REPLACEMENT_EXECUTION_OBSERVED',
+    ledgerPosted:false,financialExecutionEnabled:false}));
+   return rehearseReplacementExecution(pool!,bytes,createHash('sha256').update(bytes).digest('hex'));
+  };
+  const purchase=allocation(await readSnapshot(),true);
+  await assert.rejects(run({...purchase,proof:{...purchase.proof,reserveMasterUnits:'7'}}),/engine disagree/);
+  const issued=await Promise.all([run(purchase),run(purchase)]);
+  assert.deepEqual(issued,[{version:'8',journalSequence:'5',financialExecutionEnabled:false},{version:'8',journalSequence:'5',financialExecutionEnabled:false}]);
+  const redemption=allocation(await readSnapshot(),false);
+  const redeemed=await run(redemption);
+  assert.equal(redeemed.version,'9');assert.equal(redeemed.journalSequence,'6');
+  await assert.rejects(run({...redemption,proof:{...redemption.proof,pendingClaims:'1'}}),/Conflicting replacement execution replay/);
+  assert.equal((await readSnapshot()).pending_units,redemption.proof.pendingClaims);
+  const activeDelivery={...oldDelivery,generation:'1',asset:replacement,payoutBook:facts.newClaims,
+   transactionHash:txHash('8'),blockNumber:'5',blockHash:redemption.proof.blockHash,logIndex:'8',transferLogIndex:'7',
+   units:redemption.proof.pendingClaims,payoutEventDigest:'9'.repeat(64)};
+  assert.equal((await pay(activeDelivery)).journalSequence,'7');
+  assert.equal((await readSnapshot()).pending_units,'0');
+  const economicsEvents=[purchase,redemption].flatMap(report=>report.historyEvidence.map(witness=>({...witness,generation:'1',
+   blockHash:report.proof.blockHash,blockNumber:report.proof.blockNumber,transactionHash:report.proof.transactionHash})));
+  const to={blockNumber:'5',blockHash:redemption.proof.blockHash,logIndex:through.logIndex,generation:'1',version:'9'};
+  const history={chainId:'8453',controller:key,cursor:through,through:to,rotationDigest:gasDigest(facts),events:[...economicsEvents,
+   {kind:'PayoutClaimed',generation:'1',address:facts.newClaims,logIndex:'8',eventDigest:activeDelivery.payoutEventDigest,
+    transactionHash:activeDelivery.transactionHash,blockNumber:'5',blockHash:redemption.proof.blockHash}]};
+  const advanceEconomics=async(report=history)=>{
+   const bytes=Buffer.from(JSON.stringify({...report,digest:gasDigest(report),status:'BOUNDED_BASE_ROTATION_HISTORY_OBSERVED',
+    cursorPersisted:false,ledgerPosted:false,financialExecutionEnabled:false}));
+   return rehearseAdvanceRotationHistory(pool!,bytes,createHash('sha256').update(bytes).digest('hex'));
+  };
+  await assert.rejects(advanceEconomics({...history,events:history.events.slice(1)}),/omits a committed mint or burn/);
+  await advanceEconomics();
+  assert.deepEqual((await pool.query('SELECT frontier FROM orio_rotation.history_cursors')).rows[0].frontier,to);
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool)await pool.end();

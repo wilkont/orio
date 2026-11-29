@@ -56,12 +56,17 @@ export async function observeBaseReplacementExecution({state,rotation,first,seco
      kind:idx===logIndex?'CHECKPOINT_'+proof.kind:'Transfer'});
   }
   if(checkpoints!==1||starts!==1)throw Error('Expected one exact replacement monetary operation');
-  return witnesses.sort((a,b)=>BigInt(a.logIndex)<BigInt(b.logIndex)?-1:1);
+  const block=chainObject(await reader.request('eth_getBlockByNumber',['0x'+height.toString(16),false]));
+  if(chainHash(block.hash)!==proof.blockHash||chainQuantity(block.number)!==height)throw Error('Replacement checkpoint changed');
+  const seconds=Number(chainQuantity(block.timestamp));
+  if(!Number.isSafeInteger(seconds)||seconds<0)throw Error('Invalid replacement checkpoint timestamp');
+  return {observedAt:new Date(seconds*1000).toISOString(),
+   witnesses:witnesses.sort((a,b)=>BigInt(a.logIndex)<BigInt(b.logIndex)?-1:1)};
  };
  const [a,b]=await Promise.all([read(one),read(two)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Independent replacement history witnesses disagree');
  const facts={chainId:'8453',controller:state.controller,rotationDigest,generation:'1',activeAsset:state.activeMaster,
-  activeBook:state.activeClaims,assetDecimals:state.decimals,proof,historyEvidence:a};
+  activeBook:state.activeClaims,assetDecimals:state.decimals,proof,historyEvidence:a.witnesses,observedAt:a.observedAt};
  return {...facts,digest:gasDigest(facts),status:'FINALIZED_BASE_REPLACEMENT_EXECUTION_OBSERVED',
   ledgerPosted:false,financialExecutionEnabled:false};
 }

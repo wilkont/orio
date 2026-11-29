@@ -59,6 +59,28 @@ CREATE TABLE orio_rotation.rehearsed_transfers (
     journal_sequence bigint UNIQUE REFERENCES orio_ledger.journals(sequence),
     CHECK(neutral = (journal_sequence IS NULL))
 );
+CREATE TABLE orio_rotation.economic_frontiers (
+    controller text PRIMARY KEY REFERENCES orio_rotation.rehearsed_rotations,
+    snapshot jsonb NOT NULL,
+    checkpoint jsonb NOT NULL
+);
+CREATE TABLE orio_rotation.rehearsed_executions (
+    controller text NOT NULL REFERENCES orio_rotation.rehearsed_rotations,
+    version text NOT NULL,
+    external_ref text NOT NULL UNIQUE REFERENCES orio_settlement.receipt_claims,
+    evidence_sha256 text NOT NULL CHECK(evidence_sha256 ~ '^[0-9a-f]{64}$'),
+    journal_sequence bigint UNIQUE REFERENCES orio_ledger.journals(sequence),
+    PRIMARY KEY(controller,version)
+);
+CREATE TABLE orio_rotation.execution_history (
+    external_ref text PRIMARY KEY REFERENCES orio_settlement.receipt_claims,
+    execution_ref text NOT NULL REFERENCES orio_rotation.rehearsed_executions(external_ref),
+    source_address text NOT NULL,
+    kind text NOT NULL,
+    event_digest text NOT NULL CHECK(event_digest ~ '^[0-9a-f]{64}$'),
+    event_block text NOT NULL,
+    event_block_hash text NOT NULL
+);
 CREATE TRIGGER prior_snapshot_append_only BEFORE UPDATE OR DELETE ON orio_rotation.prior_checkpoints
 FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER rotation_append_only BEFORE UPDATE OR DELETE ON orio_rotation.rehearsed_rotations
@@ -78,5 +100,13 @@ FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER transfer_append_only BEFORE UPDATE OR DELETE ON orio_rotation.rehearsed_transfers
 FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER transfer_no_truncate BEFORE TRUNCATE ON orio_rotation.rehearsed_transfers
+FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER execution_append_only BEFORE UPDATE OR DELETE ON orio_rotation.rehearsed_executions
+FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER execution_no_truncate BEFORE TRUNCATE ON orio_rotation.rehearsed_executions
+FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER execution_history_append_only BEFORE UPDATE OR DELETE ON orio_rotation.execution_history
+FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER execution_history_no_truncate BEFORE TRUNCATE ON orio_rotation.execution_history
 FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 COMMIT;

@@ -277,7 +277,7 @@ test('rotation controller conserves price, supply and funded old claims through 
   const idx=String(BigInt(logs.find(row=>row.topics[0]===ctl.api.getEvent('AutonomousCheckpoint').topicHash).logIndex));
   const source=sourceId=>({sourceId,async request(method){
    if(method==='eth_chainId')return '0x2105';
-   if(method==='eth_getBlockByNumber')return {number:height,hash};
+   if(method==='eth_getBlockByNumber')return {number:height,hash,timestamp:'0x'+f.time().toString(16)};
    if(method==='eth_getTransactionReceipt')return {status:'0x1',transactionHash:tx,blockNumber:height,blockHash:hash,
     logs:attack&&sourceId==='two'?[...logs,{...logs[0],address:native,logIndex:'0xff'}]:logs};
    throw Error(method);
