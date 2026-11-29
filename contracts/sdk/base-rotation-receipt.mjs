@@ -82,7 +82,8 @@ export async function observeFinalizedBaseRotation({state,first,second,transacti
   const anchor=chainObject(await reader.request('eth_getBlockByNumber',[hex(BigInt(blockNumber)),false]));
   if(chainHash(anchor.hash)!==blockHash||String(chainQuantity(anchor.number))!==blockNumber)
    throw Error('Rotation receipt anchor changed');
-  return {chainId:'8453',transactionHash:tx,blockNumber,blockHash,rotationLogIndex,checkpointLogIndex:String(tally[2].at),
+  return {chainId:'8453',controller,transactionHash:tx,blockNumber,blockHash,startLogIndex:String(tally[0].at),
+   rotationLogIndex,checkpointLogIndex:String(tally[2].at),
    previousVersion:String(previousVersion),version:String(checkpoint.version),outgoing:String(outgoing),received:String(received),
    priorValueUsd54:String(priorValue),replacementValueUsd54:String(replacementValue),supplyAtoms:String(supply),
    referencePriceUsd36:String(price),roundingUsd54:String(rounding),activeCompanyUnits:String(activeCompany),

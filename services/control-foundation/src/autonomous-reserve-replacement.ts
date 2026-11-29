@@ -8,7 +8,7 @@ interface ReserveLeg {
 interface FundedClaimBook {
  payoutContract:string; asset:string; payableUnits:string; custodyUnits:string; obligationsDigest:string;
 }
-interface Snapshot {
+export interface ReserveRotationSnapshot {
  chainId:'8453'; controller:string; currency:string; activeMaster:string; version:string;
  supplyAtoms:string; priceUsd36:string; roundingUsd54:string; cycle:string; phase:string;
  holderBalancesDigest:string; activeEpoch:string; reserves:ReserveLeg[]; claims:FundedClaimBook[];
@@ -32,7 +32,7 @@ const proofDigest=(v:string)=>{
  * Does not authenticate a route, price, trade, or claim set and cannot sign or
  * move assets. A separately verified and ordered receipt is a prerequisite. */
 export function assessAutonomousReserveReplacement(input:{
- before:Snapshot; after:Snapshot; receiptHash:string; conversionFeeUnits:string; holderAllocationUnits:string;
+ before:ReserveRotationSnapshot; after:ReserveRotationSnapshot; receiptHash:string; conversionFeeUnits:string; holderAllocationUnits:string;
  mintedAtoms:string; burnedAtoms:string;
 }){
  const {before:b,after:a,receiptHash,conversionFeeUnits,holderAllocationUnits,mintedAtoms,burnedAtoms}=structuredClone(input);
@@ -48,7 +48,7 @@ export function assessAutonomousReserveReplacement(input:{
  proofDigest(b.holderBalancesDigest);
  const liability=uint(b.supplyAtoms)*uint(b.priceUsd36,true)+uint(b.roundingUsd54);
  uint(b.cycle);
- const reserve=(state:Snapshot)=>{
+ const reserve=(state:ReserveRotationSnapshot)=>{
   if(state.reserves.length!==2)throw Error('Expected old and replacement reserve custody');
   const rows=new Map<string,ReserveLeg>();
   for(const row of state.reserves){
@@ -67,7 +67,7 @@ export function assessAutonomousReserveReplacement(input:{
   if(row.companyUnits!==next.companyUnits||row.decimals!==next.decimals||row.valuationDigest!==next.valuationDigest||
     row.lowerUsd36!==next.lowerUsd36)throw Error('Company cash, denomination or admitted valuation changed during replacement');
  }
- const orderedClaims=(state:Snapshot)=>{
+ const orderedClaims=(state:ReserveRotationSnapshot)=>{
   const rows=new Map<string,FundedClaimBook>();
   for(const book of state.claims){
    strictAddress(book.asset);const id=strictAddress(book.payoutContract);
