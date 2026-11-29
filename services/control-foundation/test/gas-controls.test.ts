@@ -139,6 +139,55 @@ test('Base rehearsal rejects a nonlocal connection string before contacting RPC 
  }finally{await pool.end();}
 });
 
+test('dedicated native recovery receipt books and refunds atomically without reusing a UserOperation or charging twice',async()=>fixture(async(pool,ledger,controls)=>{
+ const migration=await readFile(new URL('../pending-migrations/028_base_recovery_relay_local_receipts.sql',import.meta.url),'utf8');
+ await pool.query(migration);
+ const account='0x'+'1'.repeat(40),payer='0x'+'2'.repeat(40),oldOwner='0x'+'3'.repeat(40),now=new Date().toISOString();
+ const q=quoteGas({...quote(),transactionId:`base-recovery:${account}:1`,ownerRef:payer,chainId:'8453',action:'OTHER',
+  paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',operations:[{
+   operationId:'finalize-recovery',callDigest:evidence,executionGasLimit:'100',maxFeePerGasWei:'2',
+   l1DataFeeCapWei:'30',otherNetworkFeeCapWei:'10'}]},now);
+ const gas=gasAccounts(q),a=authorization(q),archive='a'.repeat(64),policy='b'.repeat(64),tx='0x'+'c'.repeat(64);
+ const executionRef='eip155:8453:tx:'+tx;
+ const recovered={status:'FINALIZED_GUARDED_BASE_RECOVERY_RELAY_OBSERVED',chainId:'8453',account,transactionId:q.transactionId,
+  transactionHash:tx,authorizationDigest:a.authorizationDigest,quoteDigest:q.digest,submissionArchiveSha256:archive,
+  blockNumber:'100',blockHash:'0x'+'d'.repeat(64),timestamp:String(Math.ceil(Date.parse(now)/1000)),logIndex:'1',
+  previousOwner:oldOwner,currentOwner:payer,newRevision:'1',executionWei:'100',l1DataWei:'20',otherNetworkWei:'5',networkWei:'125',
+  cost:{...cost(executionRef),operationId:'finalize-recovery'},ledgerPosted:false,financialExecutionEnabled:false};
+ const close=(r:unknown=recovered,override?:string)=>{
+  const bytes=Buffer.from(JSON.stringify(r));
+  return controls.rehearseBaseRecoveryReceipt(bytes,override??createHash('sha256').update(bytes).digest('hex'),archive,policy);
+ };
+ await fund(ledger,q);
+ await controls.reserve(q,a);
+ await assert.rejects(close(recovered,'f'.repeat(64)),/Untrusted verified recovery/);
+ await assert.rejects(close(),/exact separate relay/);
+ await controls.prepare(q.transactionId,'finalize-recovery',executionRef,evidence);
+ await assert.rejects(close({...recovered,currentOwner:'0x'+'e'.repeat(40)}),/committed reservation/);
+ await assert.rejects(close({...recovered,l1DataWei:'31',networkWei:'136',cost:{...recovered.cost,l1DataWei:'31'}}),/not collectible/);
+ const held=await ledger.verify();
+ await pool.query(`CREATE FUNCTION public.reject_local_recovery_close() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'tested recovery closure failure'; END $$;
+  CREATE TRIGGER reject_local_recovery_close BEFORE INSERT ON orio_gas.closures FOR EACH ROW EXECUTE FUNCTION public.reject_local_recovery_close()`);
+ await assert.rejects(close(),/tested recovery closure failure/);
+ for(const relation of ['local_recovery_receipts','costs','closures'])
+  assert.equal((await pool.query('SELECT count(*)::text AS count FROM orio_gas.'+relation)).rows[0].count,'0');
+ assert.deepEqual((await ledger.verify()).head,held.head);
+ await pool.query('DROP TRIGGER reject_local_recovery_close ON orio_gas.closures');
+ const [one,two]=await Promise.all([close(),close()]);
+ assert.deepEqual(one,two);
+ assert.equal(one.closure.chargeUnits,'53');
+ assert.equal(one.closure.refundUnits,'50');
+ assert.equal(await balance(ledger,gas.prepaid),'947');
+ assert.equal(await balance(ledger,gas.ethAvailable),'875');
+ assert.equal(await balance(ledger,gas.expense),'125');
+ assert.equal(await balance(ledger,gas.held),'0');
+ assert.equal(await balance(ledger,gas.ethHeld),'0');
+ assert.equal((await pool.query('SELECT count(*)::text AS count FROM orio_gas.local_recovery_receipts')).rows[0].count,'1');
+ assert.equal((await ledger.verify()).head.sequence,'4');
+ await assert.rejects(close({...recovered,logIndex:'2'}),/Conflicting retained/);
+}));
+
 test('disposable Base gas closer gives a bound worker exactly one idempotent closure with no table privileges',async()=>fixture(async(pool,ledger,controls)=>{
  const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
  await pool.query(source);

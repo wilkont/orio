@@ -3,6 +3,8 @@ import type { Posting, Receipt } from './ledger.ts';
 import { gasDigest, gasReference, gasUnits, reconcileGas, validateGasCost, validateGasQuote } from './gas-policy.ts';
 import type { GasCost, GasQuote } from './gas-policy.ts';
 import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
+import { createHash } from 'node:crypto';
+import { chainObject } from './chain-evidence.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -310,6 +312,73 @@ export class GasControls {
       await this.recordCostLocked(client,id,quote,observed.cost);
       const closure=await this.settleLocked(client,id,quote,policyDigest);
       return {scope:'DISPOSABLE_LOCAL_BASE_GAS_REHEARSAL' as const,closure,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Local-only native relay close from independently retained verifier output.
+   * The trusted stager authenticates the receipt before pinning the bytes; never
+   * expose this method or accept a report/digest pair from a customer. */
+  async rehearseBaseRecoveryReceipt(bytes:Buffer,expectedReportDigest:string,expectedArchiveDigest:string,policyDigest:string){
+    const digest=/^[a-f0-9]{64}(?![\s\S])/;
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Base recovery rehearsal requires a disposable local PostgreSQL database');
+    if(![expectedReportDigest,expectedArchiveDigest,policyDigest].every(x=>typeof x==='string'&&digest.test(x))||
+      !Buffer.isBuffer(bytes)||!bytes.length||bytes.length>16_384||createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)
+      throw Error('Untrusted verified recovery report');
+    const r=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const c=chainObject(r.cost);
+    const address=(x:unknown):x is string=>typeof x==='string'&&/^0x[0-9a-f]{40}(?![\s\S])/.test(x)&&BigInt(x)!==0n;
+    const hash=(x:unknown):x is string=>typeof x==='string'&&/^0x[0-9a-f]{64}(?![\s\S])/.test(x)&&BigInt(x)!==0n;
+    const units=(x:unknown):x is string=>typeof x==='string'&&/^(0|[1-9][0-9]{0,77})(?![\s\S])/.test(x);
+    const id=r.transactionId;
+    const prefix='base-recovery:'+r.account+':';
+    if(r.status!=='FINALIZED_GUARDED_BASE_RECOVERY_RELAY_OBSERVED'||r.chainId!=='8453'||r.ledgerPosted!==false||
+      r.financialExecutionEnabled!==false||r.submissionArchiveSha256!==expectedArchiveDigest||!address(r.account)||
+      !address(r.currentOwner)||!address(r.previousOwner)||new Set([r.account,r.currentOwner,r.previousOwner]).size!==3||
+      typeof id!=='string'||!id.startsWith(prefix)||
+      !units(id.slice(prefix.length))||BigInt(id.slice(prefix.length))===0n||!hash(r.transactionHash)||!hash(r.blockHash)||
+      !units(r.blockNumber)||!units(r.logIndex)||!units(r.timestamp)||!units(r.newRevision)||BigInt(r.newRevision)===0n||
+      typeof r.quoteDigest!=='string'||!digest.test(r.quoteDigest)||typeof r.authorizationDigest!=='string'||!digest.test(r.authorizationDigest)||
+      c.operationId!=='finalize-recovery'||c.outcome!=='SUCCESS'||c.executionRef!=='eip155:8453:tx:'+r.transactionHash||
+      typeof c.evidenceDigest!=='string'||!digest.test(c.evidenceDigest)||
+      !units(c.executionWei)||!units(c.l1DataWei)||!units(c.otherNetworkWei)||
+      r.executionWei!==c.executionWei||r.l1DataWei!==c.l1DataWei||r.otherNetworkWei!==c.otherNetworkWei||
+      r.networkWei!==String(BigInt(c.executionWei)+BigInt(c.l1DataWei)+BigInt(c.otherNetworkWei)))
+      throw Error('Invalid exact finalized native recovery evidence');
+    const cost:GasCost={operationId:c.operationId,executionRef:c.executionRef,evidenceDigest:c.evidenceDigest,
+      outcome:c.outcome,executionWei:c.executionWei,l1DataWei:c.l1DataWei,otherNetworkWei:c.otherNetworkWei};
+    const included=BigInt(r.timestamp)*1000n;
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected Base recovery rehearsal database identity');
+      const reservation=await this.locked(client,id),q=reservation.quote;
+      if(q.chainId!=='8453'||q.action!=='OTHER'||q.paymentMethod!=='PREPAID'||q.paymentKind!=='STABLECOIN'||
+        q.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||q.ownerRef!==r.currentOwner||
+        q.transactionId!==id||q.operations.length!==1||q.operations[0]!.operationId!==cost.operationId||
+        q.digest!==r.quoteDigest||reservation.authorization_digest!==r.authorizationDigest||
+        included<BigInt(Date.parse(q.estimatedAt))||included>=BigInt(Date.parse(q.expiresAt)))
+        throw Error('Native recovery evidence differs from the committed reservation');
+      const submitted=(await client.query(`
+        SELECT s.execution_ref,p.prepared_ref,b.signed_payload_digest FROM orio_gas.submissions s
+        LEFT JOIN orio_gas.signing_preparations p USING(transaction_id,operation_id)
+        LEFT JOIN orio_gas.execution_bindings b USING(transaction_id,operation_id)
+        WHERE s.transaction_id=$1 AND s.operation_id=$2`,[id,cost.operationId])).rows[0];
+      if(submitted?.execution_ref!==cost.executionRef||submitted.prepared_ref!==null||submitted.signed_payload_digest!==null)
+        throw Error('Native recovery transaction was not recorded as the exact separate relay');
+      if(reconcileGas(q,[cost]).status!=='SETTLED'||validateGasCost(q,cost)===0n)
+        throw Error('Native recovery expense is not collectible under the committed policy');
+      await client.query(`INSERT INTO orio_gas.local_recovery_receipts VALUES($1,$2,$3,$4)
+        ON CONFLICT DO NOTHING`,[cost.executionRef,id,expectedReportDigest,expectedArchiveDigest]);
+      const proof=(await client.query(`SELECT transaction_id,report_digest,archive_digest FROM orio_gas.local_recovery_receipts
+        WHERE execution_ref=$1`,[cost.executionRef])).rows[0];
+      if(proof?.transaction_id!==id||proof.report_digest!==expectedReportDigest||proof.archive_digest!==expectedArchiveDigest)
+        throw Error('Conflicting retained native recovery receipt');
+      if(await this.recordCostLocked(client,id,q,cost)!=='RECORDED')throw Error('Native recovery expense could not be posted');
+      const closure=await this.settleLocked(client,id,q,policyDigest);
+      if(closure.status!=='SETTLED')throw Error('Native recovery expense could not be closed');
+      return {scope:'DISPOSABLE_LOCAL_BASE_RECOVERY_REHEARSAL' as const,closure,financialExecutionEnabled:false};
     });
   }
 

@@ -85,7 +85,8 @@ export async function verifyFinalizedBaseRecoveryRelay(input){
  const evidenceDigest=gasDigest(['ORIO-BASE-GUARDED-RECOVERY-RECEIPT/v1',expectedArchiveDigest,
   authorization.authorizationDigest,hash,a]);
  return {status:'FINALIZED_GUARDED_BASE_RECOVERY_RELAY_OBSERVED',chainId:'8453',account:intent.account,
-  transactionId:intent.transactionId,transactionHash:hash,authorizationDigest,quoteDigest:quote.digest,...a,
+  transactionId:intent.transactionId,transactionHash:hash,authorizationDigest,quoteDigest:quote.digest,
+  submissionArchiveSha256:expectedArchiveDigest,...a,
   cost:{operationId:intent.operationId,executionRef:`eip155:8453/tx:${hash}`,evidenceDigest,outcome:'SUCCESS',
    executionWei:a.executionWei,l1DataWei:a.l1DataWei,otherNetworkWei:a.otherNetworkWei},
   ledgerPosted:false,financialExecutionEnabled:false};
