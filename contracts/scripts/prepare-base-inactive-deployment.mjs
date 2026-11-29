@@ -32,7 +32,7 @@ function readConfiguration(bytes,expectedDigest){
  if(!exact(c,['schemaVersion','chainId','releaseDigest','sender','startingNonce','companyFeeRecipient','governance','oracle',
   'admissionSeconds','entryPointCodeHash'])||c.schemaVersion!==1||c.chainId!=='8453'||!digest(c.releaseDigest)||
   !address(c.sender)||!address(c.companyFeeRecipient)||c.sender===c.companyFeeRecipient||
-  !natural(c.startingNonce,(1n<<64n)-1n-deployCount)||!natural(c.admissionSeconds,300n,1n)||!hash(c.entryPointCodeHash))throw failure();
+  !natural(c.startingNonce,(1n<<64n)-2n-deployCount)||!natural(c.admissionSeconds,300n,1n)||!hash(c.entryPointCodeHash))throw failure();
  const {governance:g,oracle:o}=c;
  if(!exact(g,['delaySeconds','proposers','executors'])||!natural(g.delaySeconds,max48,1n)||!roles(g.proposers)||!roles(g.executors))
   throw failure();
@@ -83,11 +83,15 @@ export function prepareInactiveBaseDeployment(bytes,expectedDigest,loadArtifacts
  const children=Object.fromEntries(['reserve-oracle','currency','settlement-locks','reserve-vault','withdrawal-claims']
   .map((role,index)=>[role,track(create(controller,BigInt(index+1)))]));
  const paymaster=deploy('paymaster','ORIOBaseTreasuryPaymaster',[c.entryPointCodeHash,authority],'ORIOBaseGasContracts');
+ const factory=compiled['src/ORIOBaseGasContracts.sol']?.ORIOBaseRecoverableGasAccountFactory?.evm;
+ if(!factory?.bytecode.object||!factory?.deployedBytecode.object)throw Error('Missing pinned factory compiler output');
  return {status:'UNSIGNED_INACTIVE_BASE_DEPLOYMENT_HANDOFF',schemaVersion:1,chainId:'8453',compiler:solc.version(),
   releaseDigest:c.releaseDigest,configurationSha256:expectedDigest,master,entryPoint,entryPointCodeHash:c.entryPointCodeHash,
   governance:{authority,delaySeconds:g.delaySeconds,minimumDelayFloorSeconds:g.delaySeconds,proposers:g.proposers,
    executors:g.executors,cancellers:g.proposers},children,steps,
-  deferredWalletFactory:{paymaster,requiresFinalizedPaymasterRuntimeHash:true},
+  deferredWalletFactory:{paymaster,requiresFinalizedPaymasterRuntimeHash:true,
+   creationSha256:sha(Buffer.from(factory.bytecode.object,'hex')),
+   runtimeTemplateSha256:sha(Buffer.from(factory.deployedBytecode.object,'hex'))},
   nonceAndExternalDependenciesVerified:false,authorizationVerified:false,financialExecutionEnabled:false,submitted:false};
 }
 

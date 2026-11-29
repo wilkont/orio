@@ -7,6 +7,7 @@ import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/uti
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
 import { prepareInactiveBaseDeployment } from '../scripts/prepare-base-inactive-deployment.mjs';
+import { prepareBaseWalletFactory } from '../scripts/prepare-base-wallet-factory.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -95,7 +96,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  return {draft,runtimeManifest,reader,preflight};
 }
 
-test('offline inactive deployment handoff executes only the seven pinned creations in the disconnected Base VM',async()=>{
+test('inactive deployment and finalized-code-bound factory handoffs deploy at predicted addresses in a disconnected Base VM',async()=>{
  const f=await createFixture(artifacts,8453,false);
  const fixtureFile='test/ProductionFeedFixture.sol',feedId=id('disconnected Pyth feed');
  const pyth=await f.deploy(fixtureFile,'PythCoreFixture',[feedId]);
@@ -148,7 +149,68 @@ test('offline inactive deployment handoff executes only the seven pinned creatio
  assert.equal((await f.read(paymaster,'revision'))[0],0n);
  assert.equal((await f.read(paymaster,'getDeposit'))[0],0n);
  assert.equal((await f.read(paymaster,'owner'))[0].toLowerCase(),authority.address);
- assert.deepEqual(plan.deferredWalletFactory,{paymaster:paymaster.address,requiresFinalizedPaymasterRuntimeHash:true});
+ assert.equal(plan.deferredWalletFactory.paymaster,paymaster.address);
+ assert.equal(plan.deferredWalletFactory.requiresFinalizedPaymasterRuntimeHash,true);
+ const planBytes=Buffer.from(JSON.stringify(plan));
+ const transactionHashes=plan.steps.map(step=>id('local fixture receipt '+step.role));
+ const blockHash=id('same finalized fixture block'),pin={blockHash,requireCanonical:true};
+ const manifestRoles=[...plan.steps.map(step=>[step.role,step.predictedAddress]),...Object.entries(plan.children),['entry-point',entryPoint]];
+ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
+  await Promise.all(manifestRoles.map(async ([role,address])=>({role,address,runtimeSha256:sha(await runtime(address))})))}));
+ const hex=n=>'0x'+BigInt(n).toString(16);
+ let callQueue=Promise.resolve();
+ const reader=(sourceId,drift)=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time())};
+  if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
+   const index=transactionHashes.indexOf(params[0]),step=plan.steps[index];
+   assert.ok(step);
+   const common={blockHash,blockNumber:'0x1',transactionIndex:hex(index),from:f.sender,to:null};
+   return method==='eth_getTransactionReceipt'?{...common,status:'0x1',transactionHash:params[0],contractAddress:step.predictedAddress}:
+    {...common,hash:params[0],nonce:hex(step.nonce),value:'0x0',input:drift==='creation'&&index===6?'0x00':step.data};
+  }
+  if(method==='eth_getCode'){
+   assert.deepEqual(params[1],pin);
+   return bytesToHex(await runtime(params[0]));
+  }
+  if(method==='eth_getTransactionCount'){
+   assert.ok(params[1]==='pending'||JSON.stringify(params[1])===JSON.stringify(pin));
+   if(drift==='nonce'&&params[1]==='pending'||drift==='collision'&&params[0]!==f.sender)return '0x1';
+   return hex((await f.vm.stateManager.getAccount(createAddressFromString(params[0])))?.nonce??0n);
+  }
+  assert.equal(method,'eth_call');
+  assert.deepEqual(params[1],pin);
+  if(drift==='active'&&params[0].data==='0xc7dee18f')return '0x'+'1'.padStart(64,'0');
+  const reading=callQueue.then(async()=>{
+   const result=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
+    data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block:createBlock({header:{
+     number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common})});
+   assert.equal(result.execResult.exceptionError,undefined);
+   return bytesToHex(result.execResult.returnValue);
+  });
+  callQueue=reading.then(()=>{},()=>{});
+  return reading;
+ }});
+ const walletInput={planBytes,expectedPlanDigest:sha(planBytes),runtimeManifest,contractSetDigest:sha(runtimeManifest),
+  transactionHashes,first:reader('first'),second:reader('second'),nowSeconds:Number(f.time())};
+ await assert.rejects(prepareBaseWalletFactory({...walletInput,expectedPlanDigest:'0'.repeat(64)},load),/Untrusted inactive deployment/);
+ const tamperedPlanBytes=Buffer.from(JSON.stringify({...plan,deferredWalletFactory:{...plan.deferredWalletFactory,creationSha256:'0'.repeat(64)}}));
+ await assert.rejects(prepareBaseWalletFactory({...walletInput,planBytes:tamperedPlanBytes,
+  expectedPlanDigest:sha(tamperedPlanBytes)},load),/Factory compiler artifact differs/);
+ for(const [drift,error] of [['creation',/exact planned creation/],['nonce',/nonce has changed/],
+  ['active',/inactive opening state/],['collision',/creation address is occupied/]])
+  await assert.rejects(prepareBaseWalletFactory({...walletInput,second:reader('second',drift)},load),error);
+ const factory=await prepareBaseWalletFactory(walletInput,load);
+ assert.equal(factory.paymasterCodeHash,keccak256(await runtime(paymaster.address)));
+ assert.equal(factory.verifiedCreations.length,7);
+ assert.equal(factory.submitted,false);
+ assert.equal(factory.authorized,false);
+ const created=await f.transact(factory.transaction.data);
+ ok(created);
+ assert.equal(created.createdAddress.toString(),factory.transaction.predictedAddress);
+ const walletFactory=child(factory.transaction.predictedAddress,gasSource,'ORIOBaseRecoverableGasAccountFactory');
+ assert.equal((await f.read(walletFactory,'paymaster'))[0].toLowerCase(),paymaster.address);
+ assert.equal((await f.read(walletFactory,'paymasterCodeHash'))[0],factory.paymasterCodeHash);
 });
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async t=>{

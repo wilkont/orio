@@ -17,7 +17,7 @@ if (process.argv.length !== 3 || !output.endsWith('.json')) {
 const inputs = [
   'contracts/package.json', 'contracts/package-lock.json', 'contracts/scripts/compile-autonomous.mjs',
   'contracts/scripts/qualification-autonomous-report.mjs', 'contracts/src', 'contracts/sdk',
-  'contracts/scripts/prepare-base-inactive-deployment.mjs', 'contracts/scripts/compile.mjs',
+  'contracts/scripts/prepare-base-inactive-deployment.mjs', 'contracts/scripts/prepare-base-wallet-factory.mjs', 'contracts/scripts/compile.mjs',
   control + 'src', control + 'migrations', control + 'pending-migrations',
   control + 'package.json', control + 'package-lock.json', control + 'tsconfig.json',
   control + 'config/approved-monetary-policy.json', control + 'config/approved-reserve-risk-policy.json',
