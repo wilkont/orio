@@ -56,7 +56,7 @@ class ReadOnlyHttpsRpc {
 
   async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod | CustodyMethod | BalanceMethod, params: unknown[], feeObservation=false,
     pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string},baseCustody=false,
-    balanceAddress?:string, simulation?:{from:string;to:string;data:string;gas:string}): Promise<unknown> {
+    balanceAddress?:string, simulation?:{from:string;to:string;data:string;gas:string}, scopedSearch?:object): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -93,7 +93,8 @@ class ReadOnlyHttpsRpc {
       Array.isArray(filter.address)&&filter.address.length===3&&filter.address.every(target)&&new Set(filter.address).size===3&&
       Array.isArray(filter.topics)&&filter.topics.length===1&&Array.isArray(filter.topics[0])&&filter.topics[0].length===3&&
       filter.topics[0].every((t:unknown)=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t));
-    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation && !balance&&!simulated)
+    const scopedLogs=method==='eth_getLogs'&&params.length===1&&scopedSearch&&params[0]===scopedSearch;
+    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation && !balance&&!simulated&&!scopedLogs)
       throw new Error('Unsupported read-only chain RPC request');
     try {
       const response = await this.fetch(this.endpoint, {
@@ -129,6 +130,32 @@ class ReadOnlyHttpsRpc {
       // Provider errors can contain authenticated URLs, headers and response bodies.
       throw new Error('Chain RPC request failed');
     }
+  }
+}
+
+/** Immutable single-address groups and bounded complete-block history only. */
+export class HttpsBaseRotationHistoryReader {
+  readonly sourceId:string;
+  readonly #rpc:ReadOnlyHttpsRpc;
+  readonly #groups:ReadonlyArray<Readonly<{address:string;topics:readonly string[]}>>;
+  constructor(configuration:ChainRpcConfiguration,groups:ReadonlyArray<{address:string;topics:readonly string[]}>,
+    fetchImplementation:typeof fetch=fetch){
+    if(groups.length!==4||new Set(groups.map(group=>group.address)).size!==4||
+      groups.some(group=>!/^0x[0-9a-f]{40}(?![\s\S])/.test(group.address)||BigInt(group.address)===0n||
+        group.topics.length<1||group.topics.length>2||new Set(group.topics).size!==group.topics.length||
+        group.topics.some(topic=>!/^0x[0-9a-f]{64}(?![\s\S])/.test(topic))))
+      throw Error('Invalid exact rotation log groups');
+    this.#groups=groups.map(group=>Object.freeze({address:group.address,topics:Object.freeze([...group.topics])}));
+    this.#rpc=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.#rpc.sourceId;
+  }
+  chain(){return this.#rpc.request('eth_chainId',[]);}
+  block(height:string){return this.#rpc.request('eth_getBlockByNumber',[height,false]);}
+  logs(from:bigint,to:bigint){
+    if(from<=0n||to<from||to-from>=200n)throw Error('Out-of-scope rotation history range');
+    return Promise.all(this.#groups.map(group=>{
+      const query={fromBlock:'0x'+from.toString(16),toBlock:'0x'+to.toString(16),address:group.address,topics:[group.topics]};
+      return this.#rpc.request('eth_getLogs',[query],false,undefined,false,undefined,false,undefined,undefined,query);
+    }));
   }
 }
 
