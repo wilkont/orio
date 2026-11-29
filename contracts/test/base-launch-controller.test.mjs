@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createBlock } from '@ethereumjs/block';
+import { createTxFromRLP } from '@ethereumjs/tx';
+import { runTx } from '@ethereumjs/vm';
 import { AbiCoder, Interface, Transaction, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
@@ -12,6 +14,7 @@ import { verifyBaseDeploymentPreflight } from '../scripts/verify-base-deployment
 import { baseDeploymentPermitBytes,prepareAuthorizedBaseDeployment } from '../scripts/prepare-base-deployment-authorization.mjs';
 import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees.mjs';
 import { verifyBaseReserveOracle } from '../scripts/verify-base-reserve-oracle.mjs';
+import { verifyBaseGovernanceTransaction } from '../scripts/verify-base-governance-transaction.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { syntheticLegalBundle } from '../../services/control-foundation/test/fixtures/base-launch-legal.ts';
@@ -397,16 +400,43 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  const decoded=[...f.authority.api.decodeFunctionData('schedule',proposal.data)];
  assert.deepEqual(decoded,[getAddress(controller.address),0n,draft.calldata,ZeroHash,proposal.salt,5n]);
  assert.equal((await f.read(f.authority,'hashOperation',decoded.slice(0,5)))[0],proposal.operationId);
- ok(await f.transact(proposal.data,proposal.to));
+ const reviewSignature=async(current,stage)=>{
+  const t=current.timelock, draftBytes=Buffer.from(JSON.stringify(current)), expectedDraftDigest=sha(draftBytes);
+  const account=await f.vm.stateManager.getAccount(createAddressFromString(owner.address));
+  const fields={type:2,chainId:8453,to:t.to,value:0,data:t.data,nonce:Number(account.nonce),gasLimit:1000000,maxFeePerGas:1000,maxPriorityFeePerGas:1};
+  const envelope={schemaVersion:1,draftDigest:expectedDraftDigest,operationId:t.operationId,stage,
+   signer:owner.address.toLowerCase(),unsignedType2:Transaction.from(fields).unsignedSerialized,
+   expiresAtMs:Number(current.authorizationExpiresAt)*1000-1000,maximumL1FeeWei:'1000000',maximumOperatorFeeWei:'0'};
+  const envelopeBytes=Buffer.from(JSON.stringify(envelope)),expectedEnvelopeDigest=sha(envelopeBytes);
+  const signedBytes=Buffer.from(await owner.signTransaction(fields));
+  const evidence={draftBytes,expectedDraftDigest,envelopeBytes,expectedEnvelopeDigest,signedBytes,nowMs:Number(f.time())*1000};
+  const checked=verifyBaseGovernanceTransaction(evidence);
+  assert.equal(checked.transactionHash,keccak256(signedBytes.toString()));
+  assert.equal(checked.operationId,t.operationId);
+  assert.equal(checked.submitted,false);
+  assert.equal(checked.freshChainStateVerified,false);
+  assert.equal(checked.feePlanningCeilingWei,'1001000000');
+  assert.throws(()=>verifyBaseGovernanceTransaction({...evidence,nowMs:envelope.expiresAtMs}),/expiry/);
+  assert.throws(()=>verifyBaseGovernanceTransaction({...evidence,envelopeBytes:Buffer.concat([envelopeBytes,Buffer.from(' ')])}),/trusted pins/);
+  for(const different of [{nonce:fields.nonce+1},{data:'0x01'},{maxFeePerGas:1001},{chainId:84532}]){
+   const changed=Buffer.from(await owner.signTransaction({...fields,...different}));
+   assert.throws(()=>verifyBaseGovernanceTransaction({...evidence,signedBytes:changed}),/approved transaction or signer/);
+  }
+  const wrongSigner=Buffer.from(await outsider.signTransaction(fields));
+  assert.throws(()=>verifyBaseGovernanceTransaction({...evidence,signedBytes:wrongSigner}),/approved transaction or signer/);
+  const common=f.vm.common,tx=createTxFromRLP(hexToBytes(signedBytes.toString()),{common});
+  return runTx(f.vm,{tx,block:createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common})});
+ };
+ ok(await reviewSignature(draft,'schedule'));
  await assert.rejects(preflight({stage:'schedule'}),/already known/);
  await assert.rejects(preflight(execute),/not finalized and ready/);
  f.advance(5);
  await assert.rejects(preflight({...execute,expectedOperationId:id('unexpected proposal')}),/unexpected exact timelock operation ID/i);
- const ready=(await preflight(execute)).timelock;
+ const executionDraft=await preflight(execute),ready=executionDraft.timelock;
  assert.equal(ready.status,'UNSIGNED_TIMELOCK_EXECUTION');
  assert.equal(ready.observedReadyAt,String(f.time()));
  rejected(await f.transact(ready.data,ready.to,f.outsiderKey));
- const activated=await f.transact(ready.data,ready.to);ok(activated);
+ const activated=await reviewSignature(executionDraft,'execute');ok(activated);
  await assert.rejects(preflight(execute),/fresh inactive/);
  const activationTime=f.time();
  assert.deepEqual([...f.logs(activated,controller).find(log=>log.name==='IssuanceActivated').args],generated);
