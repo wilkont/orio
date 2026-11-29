@@ -8,6 +8,9 @@ export interface AutonomousReader extends ChainReader {
  request(method:'eth_chainId'|'eth_getTransactionReceipt'|'eth_getBlockByNumber'|'eth_getLogs',params:unknown[]):Promise<unknown>;
 }
 export function autonomousConfiguration(input:AutonomousDeployment):AutonomousDeployment {
+ return validateAutonomousConfiguration(input,false);
+}
+function validateAutonomousConfiguration(input:AutonomousDeployment,replacementScope:boolean):AutonomousDeployment {
  const c=structuredClone(input);
  if(!/^[a-z][a-z0-9_-]{0,63}$/.test(c.id)||!['8453','84532','31337'].includes(c.chainId)||!Number.isInteger(c.masterDecimals)||c.masterDecimals<0||c.masterDecimals>18)
   throw Error('Invalid autonomous qualification deployment');
@@ -15,7 +18,8 @@ export function autonomousConfiguration(input:AutonomousDeployment):AutonomousDe
  const keys=['controller','currency','vault','master','claims'] as const;
  for(const key of keys)c[key]=chainAddress(c[key]);
  c.companyRecipient=chainAddress(c.companyRecipient);
- if(c.chainId==='8453'&&(c.master!=='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||c.masterDecimals!==6||c.deploymentBlock==='0'))
+ if(c.chainId==='8453'&&(c.deploymentBlock==='0'||!replacementScope&&
+  (c.master!=='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||c.masterDecimals!==6)))
   throw Error('Base mainnet observation requires native USDC and a deployment block');
  if(new Set(keys.map(key=>c[key])).size!==5||keys.some(key=>c[key]===zero)||c.companyRecipient===zero||keys.some(key=>c[key]===c.companyRecipient))throw Error('Invalid autonomous identities');
  return c;
@@ -112,6 +116,20 @@ export async function verifyAutonomousExecution(first:ChainReader,second:ChainRe
  if(typeof checkpointLogIndex!=='string'||!/^(0|[1-9][0-9]*)$/.test(checkpointLogIndex))throw Error('Invalid checkpoint index');
  const [a,b]=await Promise.all([execution(first,c,tx,checkpointLogIndex),execution(second,c,tx,checkpointLogIndex)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Autonomous chain sources disagree');return a;
+}
+
+/** Narrow primitive for a separately authenticated replacement release. Current
+ * hosted/import paths continue to call verifyAutonomousExecution above. */
+export async function verifyReplacementAutonomousExecution(first:ChainReader,second:ChainReader,
+ input:AutonomousDeployment,transactionHash:string,checkpointLogIndex:string){
+ requireChainSources(first,second);
+ const c=validateAutonomousConfiguration(input,true),tx=chainHash(transactionHash);
+ if(c.chainId!=='8453'||c.master==='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
+    typeof checkpointLogIndex!=='string'||!/^(0|[1-9][0-9]{0,77})(?![\s\S])/.test(checkpointLogIndex))
+  throw Error('Invalid specialized Base replacement evidence scope');
+ const [a,b]=await Promise.all([execution(first,c,tx,checkpointLogIndex),execution(second,c,tx,checkpointLogIndex)]);
+ if(gasDigest(a)!==gasDigest(b))throw Error('Replacement settlement sources disagree');
+ return a;
 }
 export async function verifyAutonomousClaim(first:ChainReader,second:ChainReader,input:AutonomousDeployment,transactionHash:string,logIndex:string){
  requireChainSources(first,second);const c=autonomousConfiguration(input),tx=chainHash(transactionHash);

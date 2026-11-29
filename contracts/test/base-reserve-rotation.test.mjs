@@ -10,6 +10,8 @@ import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
 import {observeBaseRotationTransfer} from '../sdk/base-rotation-transfer.mjs';
+import {observeBaseReplacementExecution} from '../sdk/base-rotation-execution.mjs';
+import {autonomousConfiguration} from '../../services/control-foundation/src/finalized-autonomous.ts';
 
 const artifacts=compileAutonomousContracts(true,true);
 const ok=result=>assert.equal(result.execResult.exceptionError,undefined,bytesToHex(result.execResult.returnValue));
@@ -266,7 +268,29 @@ test('rotation controller conserves price, supply and funded old claims through 
  const admission=newWallet.admission(version2,target.sig).calls[0];
  ok(await f.transact(admission.data,admission.target,f.outsiderKey));
  f.setTime(target.close);
- ok(await f.call(ctl,'settleEpoch',[],f.outsiderKey));
+ const replacementSettlement=await f.call(ctl,'settleEpoch',[],f.outsiderKey);ok(replacementSettlement);
+ const observeExecution=async(result,height,attack=false)=>{
+  const state=await observe(expectedBookHash,{},height),hash=state.runtime.blockHash;
+  const tx=id('replacement operation '+height),logs=result.execResult.logs.map(([address,topics,data],index)=>({
+   address:bytesToHex(address),data:bytesToHex(data),topics:topics.map(bytesToHex),removed:false,
+   logIndex:'0x'+index.toString(16),blockNumber:height,blockHash:hash,transactionHash:tx}));
+  const idx=String(BigInt(logs.find(row=>row.topics[0]===ctl.api.getEvent('AutonomousCheckpoint').topicHash).logIndex));
+  const source=sourceId=>({sourceId,async request(method){
+   if(method==='eth_chainId')return '0x2105';
+   if(method==='eth_getBlockByNumber')return {number:height,hash};
+   if(method==='eth_getTransactionReceipt')return {status:'0x1',transactionHash:tx,blockNumber:height,blockHash:hash,
+    logs:attack&&sourceId==='two'?[...logs,{...logs[0],address:native,logIndex:'0xff'}]:logs};
+   throw Error(method);
+  }});
+  return observeBaseReplacementExecution({state,rotation:observedReceipt,transactionHash:tx,logIndex:idx,
+   companyRecipient:holder.address.toLowerCase(),first:source('one'),second:source('two')});
+ };
+ const redemptionReceipt=await observeExecution(replacementSettlement,'0x2');
+ assert.equal(redemptionReceipt.activeAsset,next.address);
+ assert.equal(redemptionReceipt.proof.kind,'1');
+ assert.equal(redemptionReceipt.proof.pendingClaims,String(await read(active,'totalOwed')));
+ assert.deepEqual(redemptionReceipt.historyEvidence.map(row=>row.kind),['Transfer','CHECKPOINT_1']);
+ await assert.rejects(observeExecution(replacementSettlement,'0x2',true),/mixes legacy assets/);
  const owed=await read(active,'totalOwed');
  assert.ok(owed>0n);
  const newClaimCall=newWallet.claim({generation:'1',asset:next.address,recipient}).calls[0];
@@ -295,4 +319,15 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.deepEqual([moved.sender,moved.recipient,moved.generation,moved.units],[holder.address.toLowerCase(),recipient,'1','17']);
  await assert.rejects(observeBaseRotationTransfer({state:readback,rotation:observedReceipt,transactionHash:transferTx,
   first:rpc('one'),second:rpc('two',[{...log,address:native,logIndex:'0x2'}]),logIndex:'1'}),/Mixed or ambiguous/);
+ ok(await f.call(next,'mintFixture',[holder.address,10_000_000n]));
+ ok(await f.call(next,'approve',[vault.address,10_000_000n]));
+ const purchase=await f.call(ctl,'purchase',[id('replacement-funded issuance'),await version(),10_000_000n,1]);ok(purchase);
+ const purchaseReceipt=await observeExecution(purchase,'0x4');
+ assert.equal(purchaseReceipt.proof.kind,'0');
+ assert.equal(purchaseReceipt.proof.allocations[0].gross,'10000000');
+ assert.equal(purchaseReceipt.proof.allocations[0].fee,'100000');
+ assert.deepEqual(purchaseReceipt.historyEvidence.map(row=>row.kind),['Transfer','CHECKPOINT_0']);
+ assert.throws(()=>autonomousConfiguration({id:'test-rotation',chainId:'8453',deploymentBlock:'1',controller:ctl.address,
+  currency:currency.address,vault:vault.address,master:next.address,claims:active.address,companyRecipient:holder.address,masterDecimals:6}),
+ /requires native USDC/);
 });

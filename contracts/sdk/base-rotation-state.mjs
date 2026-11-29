@@ -13,6 +13,7 @@ const view=new Interface([
  'function asset() view returns(address)','function controller() view returns(address)','function masterAsset() view returns(address)',
  'function stateVersion() view returns(uint256)','function origin() view returns(uint48)','function admissionSeconds() view returns(uint48)',
  'function decimals() view returns(uint8)','function unitScale() view returns(uint256)',
+ 'function companyRecipient() view returns(address)',
  'function claimable(address) view returns(uint256)',
 ]);
 const digest=/^0x[0-9a-f]{64}(?![\s\S])/;
@@ -41,8 +42,8 @@ export async function observeBaseRotationState({manifest,contractSetDigest,expec
    if(view.encodeFunctionResult(name,fields)!==raw)throw Error('Noncanonical rotation readback');
    return typeof fields[0]==='bigint'?String(fields[0]):fields[0].toLowerCase();
   };
-  const [approval,gen,activeMaster,active,oracle,stateVersion,origin,period,unitScale]=await Promise.all(
-   ['launchApprovalDigest','masterGeneration','master','payouts','oracle','stateVersion','origin','admissionSeconds','unitScale']
+  const [approval,gen,activeMaster,active,oracle,stateVersion,origin,period,unitScale,companyRecipient]=await Promise.all(
+   ['launchApprovalDigest','masterGeneration','master','payouts','oracle','stateVersion','origin','admissionSeconds','unitScale','companyRecipient']
     .map(name=>call(controller,name)));
   if(approval!==expectedActivationDigest||!['0','1'].includes(gen))throw Error('Unverified rotation activation or generation');
   const expected=gen==='0'?[baseUsdc,original,initialOracle]:[replacement,newClaims.address,replacementOracle];
@@ -69,7 +70,7 @@ export async function observeBaseRotationState({manifest,contractSetDigest,expec
   const again=chainObject(await reader.request('eth_getBlockByNumber',['0x'+BigInt(runtime.blockNumber).toString(16),false]));
   if(chainHash(again.hash)!==runtime.blockHash||String(chainQuantity(again.number))!==runtime.blockNumber||
      String(chainQuantity(again.timestamp))!==runtime.blockTimestamp)throw Error('Rotation observation anchor changed');
-  return {generation:gen,stateVersion,origin,period,activeMaster,activeClaims:active,decimals,books,
+  return {generation:gen,stateVersion,origin,period,activeMaster,activeClaims:active,decimals,books,companyRecipient,
    ...(amounts?{recipientClaims:{recipient,books:amounts}}:{})};
  };
  const [one,two]=await Promise.all([read(first),read(second)]);
