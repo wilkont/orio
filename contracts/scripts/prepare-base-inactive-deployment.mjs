@@ -87,6 +87,7 @@ export function prepareInactiveBaseDeployment(bytes,expectedDigest,loadArtifacts
  if(!factory?.bytecode.object||!factory?.deployedBytecode.object)throw Error('Missing pinned factory compiler output');
  return {status:'UNSIGNED_INACTIVE_BASE_DEPLOYMENT_HANDOFF',schemaVersion:1,chainId:'8453',compiler:solc.version(),
   releaseDigest:c.releaseDigest,configurationSha256:expectedDigest,master,entryPoint,entryPointCodeHash:c.entryPointCodeHash,
+  externalDependencies:{sequencer:o.sequencer,'pyth-source':o.pyth.source,'streams-verifier':o.streams.verifier},
   governance:{authority,delaySeconds:g.delaySeconds,minimumDelayFloorSeconds:g.delaySeconds,proposers:g.proposers,
    executors:g.executors,cancellers:g.proposers},children,steps,
   deferredWalletFactory:{paymaster,requiresFinalizedPaymasterRuntimeHash:true,

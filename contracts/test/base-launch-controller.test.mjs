@@ -8,6 +8,7 @@ import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
 import { prepareInactiveBaseDeployment } from '../scripts/prepare-base-inactive-deployment.mjs';
 import { prepareBaseWalletFactory } from '../scripts/prepare-base-wallet-factory.mjs';
+import { verifyBaseDeploymentPreflight } from '../scripts/verify-base-deployment-preflight.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -125,6 +126,41 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.deepEqual(plan,prepareInactiveBaseDeployment(bytes,sha(bytes),load));
  assert.equal(plan.authorizationVerified,false);
  assert.equal(plan.nonceAndExternalDependenciesVerified,false);
+ const planBytes=Buffer.from(JSON.stringify(plan));
+ const externalRoles=[...Object.entries(plan.externalDependencies),['entry-point',entryPoint],
+  ['master',masterAddress],['master-implementation',token.address]];
+ const externalRuntimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
+  await Promise.all(externalRoles.map(async ([role,address])=>({role,address,runtimeSha256:sha(await runtime(address))})))}));
+ const preBlock=id('same finalized fixture before deployment'),quantity=n=>'0x'+BigInt(n).toString(16);
+ const preReader=(sourceId,drift)=>({sourceId,async request(method,params){
+  const target=typeof params[0]==='string'?params[0]:params[0]?.to;
+  const pin={blockHash:preBlock,requireCanonical:true};
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:preBlock,timestamp:quantity(f.time())};
+  if(method==='eth_getStorageAt'){
+   assert.deepEqual(params,[masterAddress,circleSlot,pin]);
+   return '0x'+(drift==='proxy'?'a'.repeat(40):token.address.slice(2)).padStart(64,'0');
+  }
+  if(params[1]!=='pending')assert.deepEqual(params[1],pin);
+  if(method==='eth_getCode')return bytesToHex(await runtime(target));
+  if(method==='eth_getTransactionCount'){
+   if(drift==='pending'&&params[1]==='pending'||drift==='occupied'&&target===plan.children.currency)return '0x1';
+   return quantity((await f.vm.stateManager.getAccount(createAddressFromString(target)))?.nonce??0n);
+  }
+  assert.equal(method,'eth_call');
+  assert.equal(target,masterAddress);
+  return '0x'+(params[0].data==='0x313ce567'?'6':drift==='paused'?'1':'0').padStart(64,'0');
+ }});
+ const preInput={planBytes,expectedPlanDigest:sha(planBytes),externalRuntimeManifest,
+  externalContractSetDigest:sha(externalRuntimeManifest),nowSeconds:Number(f.time()),first:preReader('first'),second:preReader('second')};
+ for(const [drift,error] of [['pending',/sender nonce differs/],['occupied',/creation address is occupied/],
+  ['proxy',/USDC implementation/],['paused',/USDC implementation/]])
+  await assert.rejects(verifyBaseDeploymentPreflight({...preInput,second:preReader('second',drift)}),error);
+ const preflight=await verifyBaseDeploymentPreflight(preInput);
+ assert.equal(preflight.startingNonce,String(starting));
+ assert.equal(Object.keys(preflight.predictedVacantAddresses).length,13);
+ assert.equal(preflight.authorizationVerified,false);
+ assert.equal(preflight.productionProvidersQualified,false);
  const deployed=new Map();
  for(const [index,step] of plan.steps.entries()){
   assert.equal(step.nonce,String(starting+BigInt(index)));
@@ -151,7 +187,6 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal((await f.read(paymaster,'owner'))[0].toLowerCase(),authority.address);
  assert.equal(plan.deferredWalletFactory.paymaster,paymaster.address);
  assert.equal(plan.deferredWalletFactory.requiresFinalizedPaymasterRuntimeHash,true);
- const planBytes=Buffer.from(JSON.stringify(plan));
  const transactionHashes=plan.steps.map(step=>id('local fixture receipt '+step.role));
  const blockHash=id('same finalized fixture block'),pin={blockHash,requireCanonical:true};
  const manifestRoles=[...plan.steps.map(step=>[step.role,step.predictedAddress]),...Object.entries(plan.children),['entry-point',entryPoint]];

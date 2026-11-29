@@ -14,23 +14,20 @@ const zero='0x'+'0'.repeat(64);
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const roles=['launch-authority','pyth-source-adapter','streams-source-adapter','price-feed-first','price-feed-second','controller','paymaster'];
 const children=['reserve-oracle','currency','settlement-locks','reserve-vault','withdrawal-claims'];
-const blockTag=n=>'0x'+BigInt(n).toString(16);
 const addressWord=address=>'0x'+address.slice(2).padStart(64,'0');
 const codeHash=code=>sha(Buffer.from(code.slice(2),'hex'));
 const decode=bytes=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
 const creation=(sender,nonce)=>getCreateAddress({from:sender,nonce}).toLowerCase();
 
-function deploymentScope(planBytes,expectedPlanDigest,transactionHashes){
+export function readBaseDeploymentScope(planBytes,expectedPlanDigest){
  if(!Buffer.isBuffer(planBytes)||!planBytes.length||planBytes.length>1_048_576||
   !isDigest(expectedPlanDigest)||sha(planBytes)!==expectedPlanDigest)throw Error('Untrusted inactive deployment handoff');
  const p=chainObject(decode(planBytes)),steps=p.steps;
  if(p.schemaVersion!==1||p.chainId!=='8453'||p.status!=='UNSIGNED_INACTIVE_BASE_DEPLOYMENT_HANDOFF'||
   p.submitted!==false||p.authorizationVerified!==false||p.financialExecutionEnabled!==false||
   p.entryPoint!==entryPoint||!isDigest(p.releaseDigest)||chainHash(p.entryPointCodeHash)!==p.entryPointCodeHash||
-  p.entryPointCodeHash===zero||!Array.isArray(steps)||steps.length!==roles.length||
-  !Array.isArray(transactionHashes)||transactionHashes.length!==roles.length||
-  transactionHashes.some(h=>chainHash(h)!==h||h===zero)||new Set(transactionHashes).size!==roles.length)
-  throw Error('Invalid inactive deployment or transaction scope');
+  p.entryPointCodeHash===zero||!Array.isArray(steps)||steps.length!==roles.length)
+  throw Error('Invalid inactive deployment scope');
  const sender=chainAddress(steps[0].sender),start=steps[0].nonce;
  if(sender==='0x'+'0'.repeat(40)||typeof start!=='string'||!/^(0|[1-9][0-9]{0,19})(?![\s\S])/.test(start)||
   BigInt(start)>=(1n<<64n)-BigInt(roles.length)-1n)throw Error('Invalid factory sender nonce');
@@ -53,7 +50,14 @@ function deploymentScope(planBytes,expectedPlanDigest,transactionHashes){
  if(deferred.paymaster!==expected.get('paymaster')||deferred.requiresFinalizedPaymasterRuntimeHash!==true||
   !isDigest(deferred.creationSha256)||!isDigest(deferred.runtimeTemplateSha256))
   throw Error('Original handoff did not pin the deferred factory artifact');
- return {p,steps,sender,expected,nonce:BigInt(start)+BigInt(roles.length)};
+ return {p,steps,sender,expected,startingNonce:BigInt(start),nonce:BigInt(start)+BigInt(roles.length)};
+}
+
+function deploymentScope(planBytes,expectedPlanDigest,transactionHashes){
+ if(!Array.isArray(transactionHashes)||transactionHashes.length!==roles.length||
+  transactionHashes.some(h=>chainHash(h)!==h||h===zero)||new Set(transactionHashes).size!==roles.length)
+  throw Error('Invalid exact creation transaction scope');
+ return readBaseDeploymentScope(planBytes,expectedPlanDigest);
 }
 
 /** Read-only verification and unsigned factory creation; no signing or fee authorization. */
@@ -136,7 +140,7 @@ export async function prepareBaseWalletFactory(input,loadArtifacts=()=>compileCo
   deployed:false,authorized:false,signed:false,submitted:false,financialExecutionEnabled:false};
 }
 
-async function boundedFile(path,limit){
+export async function boundedFile(path,limit){
  const fd=await open(path,constants.O_RDONLY|(constants.O_NONBLOCK??0));
  try{
   const stat=await fd.stat();
