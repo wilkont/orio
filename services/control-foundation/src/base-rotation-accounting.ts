@@ -8,19 +8,28 @@ import {gasDigest} from './gas-policy.ts';
 
 const sha=/^[a-f0-9]{64}(?![\s\S])/;
 const uint=/^(0|[1-9][0-9]{0,77})(?![\s\S])/;
+const hash=/^0x[0-9a-f]{64}(?![\s\S])/;
+const address=/^0x[0-9a-f]{40}(?![\s\S])/;
 export const rotationAccount=(controller:string,asset:string,label:string)=>
  'aut_'+gasDigest([controller,asset,label]);
 
-/** Requires independently pinned receipt and before/after custody evidence.
- * Generic financial deployments and original databases are not writable. */
-export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expectedDigest:string){
+function disposableDatabase(pool:Pool){
  const url=new URL(pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
  if(url.protocol!=='postgresql:'||!['localhost','127.0.0.1'].includes(url.hostname)||url.username!=='postgres'||
     url.search||url.hash||!/^orio_test_rotation_[a-f0-9]{32}(?![\s\S])/.test(db))
   throw Error('Reserve rotation requires a disposable local ledger');
+ return db;
+}
+function readEvidence(bytes:Buffer,expectedDigest:string){
  if(!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>96_000||!sha.test(expectedDigest)||
     createHash('sha256').update(bytes).digest('hex')!==expectedDigest)throw Error('Untrusted reserve rotation evidence');
- const p=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+ return chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+}
+
+/** Requires independently pinned receipt and before/after custody evidence.
+ * Generic financial deployments and original databases are not writable. */
+export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expectedDigest:string){
+ const db=disposableDatabase(pool),p=readEvidence(bytes,expectedDigest);
  const before=p.before as ReserveRotationSnapshot,after=p.after as ReserveRotationSnapshot;
  const {digest,status,ledgerPosted,financialExecutionEnabled,...proof}=chainObject(p.receipt);
  const old=before.reserves.find(row=>row.asset===before.activeMaster)!,next=after.reserves.find(row=>row.asset===after.activeMaster)!;
@@ -30,6 +39,8 @@ export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expecte
   proof.routeLogIndex,proof.rotationLogIndex,proof.checkpointLogIndex];
  if(Object.keys(p).length!==3||status!=='FINALIZED_BASE_ROTATION_RECEIPT_OBSERVED'||ledgerPosted!==false||
     financialExecutionEnabled!==false||digest!==gasDigest(proof)||proof.chainId!=='8453'||proof.controller!==before.controller||
+    typeof proof.blockNumber!=='string'||!uint.test(proof.blockNumber)||proof.blockNumber==='0'||
+    typeof proof.blockHash!=='string'||!hash.test(proof.blockHash)||
     proof.oldAsset!==before.activeMaster||proof.newAsset!==after.activeMaster||
     proof.previousVersion!==before.version||proof.version!==after.version||proof.supplyAtoms!==after.supplyAtoms||
     proof.referencePriceUsd36!==after.priceUsd36||proof.roundingUsd54!==after.roundingUsd54||proof.cycle!==after.cycle||
@@ -96,9 +107,58 @@ export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expecte
   const journal=(await client.query('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
    ['rotate:'+controller,ref(proof.checkpointLogIndex),'Reserve replacement with no conversion fee or appreciation',JSON.stringify(postings)])).rows[0];
   await check(after);
-  await client.query('INSERT INTO orio_rotation.rehearsed_rotations VALUES($1,$2,$3,$4)',
-   [controller,expectedDigest,journal.sequence,gasDigest(after)]);
+  await client.query('INSERT INTO orio_rotation.rehearsed_rotations VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
+   [controller,expectedDigest,journal.sequence,gasDigest(after),digest,proof.blockNumber,proof.blockHash,proof.checkpointLogIndex,
+    proof.oldAsset,proof.newAsset,proof.oldClaims,proof.newClaims]);
   await client.query('COMMIT');
   return {journalSequence:String(journal.sequence),financialExecutionEnabled:false};
+ }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+}
+
+/** Local-only close of a proved delivery from the correct old or new book.
+ * Does not discover missing claims, fund them, or attest continuous history. */
+export async function rehearsePostRotationPayout(pool:Pool,bytes:Buffer,expectedDigest:string){
+ const db=disposableDatabase(pool);
+ const {status,digest,ledgerPosted,financialExecutionEnabled,...p}=readEvidence(bytes,expectedDigest);
+ const w=(key:string,pattern:RegExp)=>typeof p[key]==='string'&&pattern.test(p[key]);
+ if(status!=='FINALIZED_BASE_POST_ROTATION_PAYOUT_OBSERVED'||digest!==gasDigest(p)||ledgerPosted!==false||
+    financialExecutionEnabled!==false||p.chainId!=='8453'||(p.generation!=='0'&&p.generation!=='1')||
+    !['controller','recipient','asset','payoutBook'].every(k=>w(k,address))||
+    !w('rotationDigest',sha)||!['transactionHash','blockHash'].every(k=>w(k,hash))||
+    !['blockNumber','logIndex','transferLogIndex','units'].every(k=>w(k,uint))||
+    p.units==='0'||BigInt(String(p.transferLogIndex))>=BigInt(String(p.logIndex)))
+  throw Error('Invalid exact rotation payout report');
+ const ref=(index:unknown)=>'eip155:8453/tx:'+p.transactionHash+'/log:'+index;
+ const payoutRef=ref(p.logIndex),denomination='erc20:8453:'+p.asset;
+ const client=await pool.connect();
+ try{
+  await client.query('BEGIN');
+  const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+  if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected rotation payout ledger identity');
+  const row=(await client.query('SELECT * FROM orio_rotation.rehearsed_rotations WHERE controller=$1 FOR UPDATE',[p.controller])).rows[0];
+  const generation=p.generation==='0'?'old':'new';
+  if(!row||row.receipt_digest!==p.rotationDigest||row[generation+'_asset']!==p.asset||row[generation+'_book']!==p.payoutBook)
+   throw Error('Payout denomination or claim book differs from the committed rotation');
+  if(BigInt(String(p.blockNumber))<BigInt(row.rotation_block)||p.blockNumber===row.rotation_block&&
+     (p.blockHash!==row.rotation_block_hash||BigInt(String(p.transferLogIndex))<=BigInt(row.rotation_log_index)))
+   throw Error('Payout is not after the committed rotation');
+  const already=(await client.query('SELECT * FROM orio_rotation.rehearsed_payouts WHERE external_ref=$1',[payoutRef])).rows[0];
+  if(already){
+   if(already.evidence_sha256!==expectedDigest)throw Error('Conflicting post-rotation payout replay');
+   await client.query('COMMIT');
+   return {journalSequence:String(already.journal_sequence),asset:p.asset,financialExecutionEnabled:false};
+  }
+  const postings=[
+   {accountId:rotationAccount(String(p.controller),denomination,'claim_cash'),side:'credit',units:p.units},
+   {accountId:rotationAccount(String(p.controller),denomination,'claim_due:'+p.recipient),side:'debit',units:p.units},
+  ];
+  for(const index of [p.transferLogIndex,p.logIndex])await client.query('INSERT INTO orio_settlement.receipt_claims VALUES($1,$2,$3)',
+   [ref(index),'monetary',payoutRef]);
+  const journal=(await client.query('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
+   ['rotation-payout:'+gasDigest(payoutRef),payoutRef,'Funded rotation claim delivered in its original denomination',JSON.stringify(postings)])).rows[0];
+  await client.query('INSERT INTO orio_rotation.rehearsed_payouts VALUES($1,$2,$3,$4)',
+   [payoutRef,p.controller,expectedDigest,journal.sequence]);
+  await client.query('COMMIT');
+  return {journalSequence:String(journal.sequence),asset:p.asset,financialExecutionEnabled:false};
  }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
 }

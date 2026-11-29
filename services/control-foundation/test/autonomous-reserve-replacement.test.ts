@@ -4,7 +4,7 @@ import {assessAutonomousReserveReplacement} from '../src/autonomous-reserve-repl
 import {createHash,randomUUID} from 'node:crypto';
 import {readFile,readdir} from 'node:fs/promises';
 import {Pool} from 'pg';
-import {rehearseBaseRotationJournal,rotationAccount} from '../src/base-rotation-accounting.ts';
+import {rehearseBaseRotationJournal,rehearsePostRotationPayout,rotationAccount} from '../src/base-rotation-accounting.ts';
 import {ControlLedger} from '../src/ledger.ts';
 import type {Posting,Side} from '../src/ledger.ts';
 import {gasDigest} from '../src/gas-policy.ts';
@@ -75,7 +75,7 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
    await pool.query((await readFile(new URL(sql,base),'utf8')).replaceAll('orio_ledger_runtime',user));
   await pool.query(await readFile(new URL('../pending-migrations/031_base_rotation_rehearsal.sql',import.meta.url),'utf8'));
   const ledger=new ControlLedger(pool),input=fixture();
-  const {before,after}=input,summary=assessAutonomousReserveReplacement(input),key=before.controller;
+  const {before,after}=input,summary=assessAutonomousReserveReplacement(input),key=before.controller,recipient=address(12);
   const entries:Posting[]=[];
   const account=async(denomination:string,label:string,normalSide:Side,units:string)=>{
    const asset='erc20:8453:'+denomination,id=rotationAccount(key,asset,label);
@@ -85,12 +85,13 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
    [master,'reserve_cash','debit','10000000'],[master,'backing','credit','10000000'],
    [master,'company_cash','debit','100'],[master,'company_revenue','credit','100'],
    [replacement,'company_cash','debit','410'],[replacement,'company_revenue','credit','410'],
-   [master,'claim_cash','debit','420'],[master,'claim_due:synthetic','credit','420'],
+   [master,'claim_cash','debit','420'],[master,'claim_due:'+recipient,'credit','420'],
    [before.currency,'issuance','debit',before.supplyAtoms],[before.currency,'wallet:synthetic','credit',before.supplyAtoms],
   ] as const)await account(denomination,label,normal,units);
   const head=await ledger.post({idempotencyKey:'seed',externalRef:'synthetic-prior',description:'Synthetic admitted prior state',postings:entries});
   await pool.query('INSERT INTO orio_rotation.prior_checkpoints VALUES($1,$2,$3)',[key,gasDigest(before),head.eventHash]);
-  const facts={chainId:'8453',controller:key,transactionHash:input.receiptHash,startLogIndex:'1',transferLogIndices:['2','3','4'],
+  const facts={chainId:'8453',controller:key,transactionHash:input.receiptHash,blockNumber:'3',blockHash:'0x'+'a'.repeat(64),
+   startLogIndex:'1',transferLogIndices:['2','3','4'],
    routeLogIndex:'5',rotationLogIndex:'6',checkpointLogIndex:'7',oldAsset:master,newAsset:replacement,
    previousVersion:before.version,version:after.version,supplyAtoms:after.supplyAtoms,referencePriceUsd36:after.priceUsd36,
    roundingUsd54:after.roundingUsd54,cycle:after.cycle,phase:after.phase,outgoing:before.reserves[0]!.reserveUnits,
@@ -122,6 +123,27 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   assert.equal((await pool.query('SELECT count(*) FROM orio_settlement.receipt_claims')).rows[0].count,'7');
   assert.equal((await ledger.verify()).ok,true);
   await assert.rejects(apply({...facts,checkpointLogIndex:'8'}),/Conflicting rotation receipt replay/);
+  const oldDelivery={chainId:'8453',controller:key,rotationDigest:gasDigest(facts),generation:'0',asset:master,
+   payoutBook:facts.oldClaims,transactionHash:'0x'+'9'.repeat(64),blockNumber:'3',blockHash:facts.blockHash,
+   logIndex:'9',transferLogIndex:'8',recipient,units:'420'};
+  const pay=async(p=oldDelivery)=>{
+   const bytes=Buffer.from(JSON.stringify({...p,digest:gasDigest(p),status:'FINALIZED_BASE_POST_ROTATION_PAYOUT_OBSERVED',
+    ledgerPosted:false,financialExecutionEnabled:false}));
+   return rehearsePostRotationPayout(pool!,bytes,createHash('sha256').update(bytes).digest('hex'));
+  };
+  await assert.rejects(pay({...oldDelivery,asset:replacement}),/committed rotation/);
+  await assert.rejects(pay({...oldDelivery,logIndex:'7',transferLogIndex:'6'}),/not after/);
+  await assert.rejects(pay({...oldDelivery,units:'421'}),/Insufficient/);
+  assert.equal((await pool.query('SELECT count(*) FROM orio_settlement.receipt_claims')).rows[0].count,'7');
+  const closes=await Promise.all([pay(),pay()]);
+  assert.deepEqual(closes,[{journalSequence:'3',asset:master,financialExecutionEnabled:false},
+   {journalSequence:'3',asset:master,financialExecutionEnabled:false}]);
+  await assert.rejects(pay({...oldDelivery,units:'419'}),/Conflicting/);
+  const final=new Map((await ledger.balances()).map(a=>[a.id,a.units]));
+  assert.equal(final.get(rotationAccount(key,'erc20:8453:'+master,'claim_cash')),'0');
+  assert.equal(final.get(rotationAccount(key,'erc20:8453:'+replacement,'reserve_cash')),after.reserves[1]!.reserveUnits);
+  assert.equal((await pool.query('SELECT count(*) FROM orio_settlement.receipt_claims')).rows[0].count,'9');
+  assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool)await pool.end();
   if(created){await root.query('DROP DATABASE '+name);await root.query('DROP ROLE IF EXISTS '+user);}

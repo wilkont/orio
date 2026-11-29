@@ -8,6 +8,7 @@ import {createFixture} from './helpers/vm.mjs';
 import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
+import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
 
 const artifacts=compileAutonomousContracts(true,true);
 const ok=result=>assert.equal(result.execResult.exceptionError,undefined,bytesToHex(result.execResult.returnValue));
@@ -106,11 +107,11 @@ test('rotation controller conserves price, supply and funded old claims through 
  const manifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(
   Object.entries(staticRoles).map(async ([role,address])=>({role,address:address.toLowerCase(),runtimeSha256:sha256(await code(address)).slice(2)})))}));
  let requests=Promise.resolve();
- const observe=async(runtimeSha256,extra={})=>{
+ const observe=async(runtimeSha256,extra={},height='0x1')=>{
   const hash=id('rotation fixture '+f.time()),pin={blockHash:hash,requireCanonical:true};
   const reader=sourceId=>({sourceId,async request(method,params){
    if(method==='eth_chainId')return '0x2105';
-   if(method==='eth_getBlockByNumber')return {number:'0x1',hash,timestamp:'0x'+f.time().toString(16)};
+   if(method==='eth_getBlockByNumber')return {number:height,hash,timestamp:'0x'+f.time().toString(16)};
    assert.deepEqual(params[1],pin);
    if(method==='eth_getCode')return code(params[0]);
    assert.equal(method,'eth_call');
@@ -189,7 +190,8 @@ test('rotation controller conserves price, supply and funded old claims through 
  rejected(await f.call(ctl,'enqueue',[oldConsent.r,oldConsent.sig],f.outsiderKey));
  rejected(await rotate());
  await assert.rejects(observe('1'.repeat(64)),/claim-book runtime differs/);
- const observed=await observe(sha256(await code(replacementClaimsAddress)).slice(2),{recipient});
+ const expectedBookHash=sha256(await code(replacementClaimsAddress)).slice(2);
+ const observed=await observe(expectedBookHash,{recipient});
  const newWallet=baseRotationWallet(observed);
  assert.equal(observed.generation,'1');
  assert.deepEqual(observed.recipientClaims.books.map(book=>[book.generation,book.asset,book.units]),
@@ -236,7 +238,24 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.throws(()=>newWallet.claim({generation:'0',asset:next.address,recipient}),/exact funded-claim generation/);
  const oldClaimCall=newWallet.claim({generation:'0',asset:native,recipient}).calls[0];
  assert.equal(oldClaimCall.target.toLowerCase(),oldClaims.address.toLowerCase());
- ok(await f.transact(oldClaimCall.data,oldClaimCall.target,f.outsiderKey));
+ const originalPayment=await f.transact(oldClaimCall.data,oldClaimCall.target,f.outsiderKey);ok(originalPayment);
+ const observePayout=(receipt,state,generation,asGeneration=generation)=>{
+  const tx=id('payout proof fixture '+generation),blockHash=state.runtime.blockHash,blockNumber='0x'+BigInt(state.runtime.blockNumber).toString(16);
+  const logs=receipt.execResult.logs.map(([address,topics,data],i)=>({address:bytesToHex(address),topics:topics.map(bytesToHex),
+   data:bytesToHex(data),logIndex:'0x'+(20+i).toString(16),transactionHash:tx,blockHash,blockNumber,removed:false}));
+  const logIndex=String(BigInt(logs.find(log=>log.topics[0]===oldClaims.api.getEvent('PayoutClaimed').topicHash).logIndex));
+  const source=sourceId=>({sourceId,async request(method){
+   if(method==='eth_chainId')return '0x2105';
+   if(method==='eth_getBlockByNumber')return {number:blockNumber,hash:blockHash,timestamp:'0x'+f.time().toString(16)};
+   if(method==='eth_getTransactionReceipt')return {status:'0x1',transactionHash:tx,blockHash,blockNumber,logs};
+   throw Error(method);
+  }});
+  return observePostRotationPayout({state,rotation:observedReceipt,first:source('one'),second:source('two'),
+   generation:asGeneration,transactionHash:tx,logIndex});
+ };
+ const oldPayout=await observePayout(originalPayment,observed,'0');
+ assert.deepEqual([oldPayout.asset,oldPayout.units],[native,'99000000']);
+ await assert.rejects(observePayout(originalPayment,observed,'0','1'),/Wrong payout book/);
  assert.equal(await read(old,'balanceOf',[recipient]),99_000_000n);
  const active=claims(await read(ctl,'payouts'));
  assert.equal(await read(active,'totalOwed'),0n);
@@ -251,7 +270,9 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.ok(owed>0n);
  const newClaimCall=newWallet.claim({generation:'1',asset:next.address,recipient}).calls[0];
  assert.equal(newClaimCall.target.toLowerCase(),active.address.toLowerCase());
- ok(await f.transact(newClaimCall.data,newClaimCall.target,f.outsiderKey));
+ const replacementPayment=await f.transact(newClaimCall.data,newClaimCall.target,f.outsiderKey);ok(replacementPayment);
+ const newPayout=await observePayout(replacementPayment,await observe(expectedBookHash,{recipient},'0x2'),'1');
+ assert.deepEqual([newPayout.asset,newPayout.units],[next.address,String(owed)]);
  assert.equal(await read(next,'balanceOf',[recipient]),owed);
  ok(await f.call(ctl,'deliverRetiredCompanyFees',[unchanged.fees],f.outsiderKey));
  assert.equal(await read(old,'balanceOf',[holder.address]),unchanged.fees);
