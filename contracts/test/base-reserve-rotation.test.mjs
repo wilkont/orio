@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Interface,Wallet,id} from 'ethers';
+import {Interface,Wallet,getCreateAddress,id,sha256} from 'ethers';
 import {bytesToHex,createAddressFromString,hexToBytes} from '@ethereumjs/util';
+import {createBlock} from '@ethereumjs/block';
 import {compileAutonomousContracts} from '../scripts/compile-autonomous.mjs';
 import {createFixture} from './helpers/vm.mjs';
+import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
+import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 
 const artifacts=compileAutonomousContracts(true,true);
 const ok=result=>assert.equal(result.execResult.exceptionError,undefined,bytesToHex(result.execResult.returnValue));
@@ -94,6 +97,34 @@ test('rotation controller conserves price, supply and funded old claims through 
  const claims=address=>reference(address,'src/ORIOWithdrawalClaims.sol','ORIOWithdrawalClaims');
  const oldClaims=claims(await read(ctl,'payouts'));
  const route=await read(ctl,'replacementRoute');
+ const replacementClaimsAddress=getCreateAddress({from:ctl.address,nonce:8}).toLowerCase();
+ const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
+ const staticRoles={'rotation-controller':ctl.address,currency:currency.address,'reserve-vault':vault.address,
+  'original-master':native,'original-claims':oldClaims.address,'original-oracle':await read(ctl,'oracle'),
+  'replacement-master':next.address,'replacement-oracle':await read(ctl,'replacementOracle'),'replacement-route':route};
+ const manifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(
+  Object.entries(staticRoles).map(async ([role,address])=>({role,address:address.toLowerCase(),runtimeSha256:sha256(await code(address)).slice(2)})))}));
+ let requests=Promise.resolve();
+ const observe=async(runtimeSha256,extra={})=>{
+  const hash=id('rotation fixture '+f.time()),pin={blockHash:hash,requireCanonical:true};
+  const reader=sourceId=>({sourceId,async request(method,params){
+   if(method==='eth_chainId')return '0x2105';
+   if(method==='eth_getBlockByNumber')return {number:'0x1',hash,timestamp:'0x'+f.time().toString(16)};
+   assert.deepEqual(params[1],pin);
+   if(method==='eth_getCode')return code(params[0]);
+   assert.equal(method,'eth_call');
+   const result=requests.then(async()=>{
+    const common=f.vm.common,block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common});
+    const value=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
+     data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
+    ok(value);return bytesToHex(value.execResult.returnValue);
+   });
+   requests=result.then(()=>{},()=>{});return result;
+  }});
+  return observeBaseRotationState({manifest,contractSetDigest:sha256(manifest).slice(2),expectedActivationDigest:id('fixture launch'),
+   newClaims:{address:replacementClaimsAddress,runtimeSha256},first:reader('fixture-one'),second:reader('fixture-two'),
+   nowSeconds:Number(f.time()),...extra});
+ };
  const recipient='0x'+'44'.repeat(20);
  const version=()=>read(ctl,'stateVersion');
  const rotate=async()=>f.call(ctl,'replaceImpairedMaster',[await version()],f.outsiderKey);
@@ -101,6 +132,10 @@ test('rotation controller conserves price, supply and funded old claims through 
  ok(await f.call(old,'mintFixture',[holder.address,1000_000_000n]));
  ok(await f.call(old,'approve',[vault.address,1000_000_000n]));
  ok(await f.call(ctl,'purchase',[id('first rotation fixture purchase'),0,1000_000_000n,1]));
+ const firstObserved=await observe('1'.repeat(64));
+ assert.equal(firstObserved.generation,'0');
+ assert.equal(firstObserved.activeMaster,native);
+ assert.equal(firstObserved.books[0].address,oldClaims.address.toLowerCase());
  const sync=async(feeds,price)=>{for(const item of feeds)ok(await f.call(item,'set',[price,f.time()]));};
  const withdrawal=async(asset,suffix)=>{
   const epochId=await read(ctl,'currentEpochId'),close=await read(ctl,'origin')+epochId*60n;
@@ -121,6 +156,11 @@ test('rotation controller conserves price, supply and funded old claims through 
   holder:await read(currency,'balanceOf',[holder.address]),rounding:await read(ctl,'roundingUsd54'),
   fees:await read(vault,'companyFees',[native]),reserve:await read(vault,'reserveUnits')};
  const oldConsent=await withdrawal(native,'unused old-asset authorization');
+ const wallet=baseRotationWallet(await observe('1'.repeat(64)));
+ const toTyped=(wallet,obs,r)=>wallet.withdrawal({...r,epochId:String(r.epochId),atoms:String(r.atoms),nonce:String(r.nonce),
+  minimumPayout:String(r.minimumPayout),deadline:String(r.deadline)},{origin:obs.origin,period:obs.period,now:String(f.time())});
+ const oldTyped=toTyped(wallet,firstObserved,oldConsent.r);
+ assert.equal(oldTyped.digest,await read(ctl,'withdrawalHash',[oldConsent.r]));
  await sync([a,b],98_000_000n);
  await sync([c,d],98_000_000n);
  rejected(await rotate()); // replacement distressed
@@ -147,17 +187,32 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.equal(await read(vault,'companyFees',[next.address]),0n);
  rejected(await f.call(ctl,'enqueue',[oldConsent.r,oldConsent.sig],f.outsiderKey));
  rejected(await rotate());
- ok(await f.call(oldClaims,'claimFor',[recipient],f.outsiderKey));
+ await assert.rejects(observe('1'.repeat(64)),/claim-book runtime differs/);
+ const observed=await observe(sha256(await code(replacementClaimsAddress)).slice(2),{recipient});
+ const newWallet=baseRotationWallet(observed);
+ assert.equal(observed.generation,'1');
+ assert.deepEqual(observed.recipientClaims.books.map(book=>[book.generation,book.asset,book.units]),
+  [['0',native,'99000000'],['1',next.address,'0']]);
+ assert.throws(()=>newWallet.admission(oldTyped,oldConsent.sig),/current payout asset/);
+ assert.throws(()=>newWallet.claim({generation:'0',asset:next.address,recipient}),/exact funded-claim generation/);
+ const oldClaimCall=newWallet.claim({generation:'0',asset:native,recipient}).calls[0];
+ assert.equal(oldClaimCall.target.toLowerCase(),oldClaims.address.toLowerCase());
+ ok(await f.transact(oldClaimCall.data,oldClaimCall.target,f.outsiderKey));
  assert.equal(await read(old,'balanceOf',[recipient]),99_000_000n);
  const active=claims(await read(ctl,'payouts'));
  assert.equal(await read(active,'totalOwed'),0n);
  const target=await withdrawal(next.address,'new-generation authorization');
- ok(await f.call(ctl,'enqueue',[target.r,target.sig],f.outsiderKey));
+ const version2=toTyped(newWallet,observed,target.r);
+ assert.equal(version2.digest,await read(ctl,'withdrawalHash',[target.r]));
+ const admission=newWallet.admission(version2,target.sig).calls[0];
+ ok(await f.transact(admission.data,admission.target,f.outsiderKey));
  f.setTime(target.close);
  ok(await f.call(ctl,'settleEpoch',[],f.outsiderKey));
  const owed=await read(active,'totalOwed');
  assert.ok(owed>0n);
- ok(await f.call(active,'claimFor',[recipient],f.outsiderKey));
+ const newClaimCall=newWallet.claim({generation:'1',asset:next.address,recipient}).calls[0];
+ assert.equal(newClaimCall.target.toLowerCase(),active.address.toLowerCase());
+ ok(await f.transact(newClaimCall.data,newClaimCall.target,f.outsiderKey));
  assert.equal(await read(next,'balanceOf',[recipient]),owed);
  ok(await f.call(ctl,'deliverRetiredCompanyFees',[unchanged.fees],f.outsiderKey));
  assert.equal(await read(old,'balanceOf',[holder.address]),unchanged.fees);
