@@ -6,6 +6,7 @@ import { bytesToHex, createAddressFromString } from '@ethereumjs/util';
 import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
+import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 
 const artifacts=compileContracts(true,undefined,true), file='src/ORIOBaseGasContracts.sol';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol';
@@ -133,7 +134,14 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  }});
  const get=extra=>observeBaseWalletRecovery({...pack(enrollment),runtimeManifest,first:reader('one'),second:reader('two'),
   nowSeconds:Number(f.time()),...extra});
+ const recovery={...pack(enrollment),runtimeManifest,first:reader('relay-one'),second:reader('relay-two')};
+ const nowString=(difference=0)=>new Date((Number(f.time())+difference)*1000).toISOString();
+ const relayInput=()=>({recovery,relayer:f.sender,now:nowString(),
+  fee:{estimatedAt:nowString(-1),expiresAt:nowString(60),executionGasLimit:'100000',maxFeePerGasWei:'10',
+   l1DataFeeCapWei:'20',otherNetworkFeeCapWei:'30'},
+  rate:{unitsNumerator:'1',weiDenominator:'1',evidenceDigest:'f'.repeat(64)}});
  assert.equal((await get()).state,'NO_PENDING_RECOVERY');
+ await assert.rejects(quoteBaseRecoveryRelay(relayInput()),/ready pending proposal/);
  await assert.rejects(get({second:reader('two',true)}),/providers disagree/);
  await assert.rejects(get(pack({...enrollment,salt:id('different factory salt')})),/not bound/);
  await assert.rejects(get(pack({...enrollment,walletRuntimeSha256:'a'.repeat(64)})),/runtime code changed/);
@@ -146,8 +154,28 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(pending.pending.readyAt,String(f.time()+172800n));
  assert.equal(pending.pending.authorization,digest);
  assert.equal(pending.gasRelayerQualified,false);
+ await assert.rejects(quoteBaseRecoveryRelay(relayInput()),/ready pending proposal/);
  f.advance(172800);
  assert.equal((await get()).state,'READY_AT_CHECKPOINT');
+ const draft=await quoteBaseRecoveryRelay(relayInput());
+ assert.equal(draft.quote.ownerRef,replacement.address.toLowerCase());
+ assert.equal(draft.quote.action,'OTHER');
+ assert.equal(draft.quote.maximumPaymentUnits,'1000050');
+ assert.equal(draft.intent.value,'0');
+ assert.equal(draft.intent.data,account.api.encodeFunctionData('finalizeRecovery'));
+ const {domain,types,value}=draft.consent;
+ const sign=w=>w.signTypedData(domain,types,value);
+ const signed={...relayInput(),quote:draft.quote,signature:await sign(replacement)};
+ await assert.rejects(verifyBaseRecoveryRelayConsent({...signed,signature:await sign(owner)}),/replacement owner/);
+ await assert.rejects(verifyBaseRecoveryRelayConsent({...signed,now:nowString(60)}),/expire/);
+ await assert.rejects(verifyBaseRecoveryRelayConsent({...signed,relayer:'0x'+'8'.repeat(40)}),/exact pending proposal/);
+ await assert.rejects(verifyBaseRecoveryRelayConsent({...signed,quote:{...draft.quote,maximumNetworkWei:'1'}}),/quote has changed/);
+ const authorization=await verifyBaseRecoveryRelayConsent(signed);
+ assert.equal(authorization.authorization.ownerRef,replacement.address.toLowerCase());
+ assert.equal(authorization.authorization.quoteDigest,draft.quote.digest);
+ assert.equal(authorization.ledgerReserved,false);
+ assert.equal(authorization.submitted,false);
+ assert.deepEqual(await verifyBaseRecoveryRelayConsent(signed),authorization);
  ok(await f.call(account,'finalizeRecovery',[],f.outsiderKey));
  const recovered=await get();
  assert.equal(recovered.owner,replacement.address.toLowerCase());
@@ -155,4 +183,5 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(recovered.recoveryNonce,'1');
  assert.equal(recovered.oldOwnerExecutionFrozen,false);
  assert.equal(recovered.submitted,false);
+ await assert.rejects(verifyBaseRecoveryRelayConsent(signed),/ready pending proposal/);
 });

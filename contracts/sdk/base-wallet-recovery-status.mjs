@@ -87,9 +87,16 @@ export async function observeBaseWalletRecovery(input){
   for(const candidate of frozen?[owner,nextOwner]:[owner])
    if(BigInt((await read(e.account,'guardians(address)',1,word(candidate)))[0])!==0n)
     throw Error('Owner or replacement is not distinct from the wallet guardians');
+  let replacementHasCode=null;
+  if(frozen){
+   const code=await source.request('eth_getCode',[nextOwner,pin]);
+   if(typeof code!=='string'||code.length>49154||!/^0x(?:[0-9a-f]{2})*(?![\s\S])/.test(code))
+    throw Error('Malformed replacement owner runtime response');
+   replacementHasCode=code!=='0x';
+  }
   return {owner,ownerRevision:String(ownerRevision),recoveryNonce:String(recoveryNonce),
    state:!frozen?'NO_PENDING_RECOVERY':readyAt<=epoch?'READY_AT_CHECKPOINT':'WAITING_DELAY',
-   oldOwnerExecutionFrozen:frozen,pending:frozen?{nextOwner,readyAt:String(readyAt),authorization}:null};
+   oldOwnerExecutionFrozen:frozen,pending:frozen?{nextOwner,readyAt:String(readyAt),authorization,replacementHasCode}:null};
  }));
  const [a,b]=results.map(result=>{
   if(result.status==='rejected')throw result.reason;
