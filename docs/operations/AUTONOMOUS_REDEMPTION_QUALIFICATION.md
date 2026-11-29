@@ -42,6 +42,8 @@ Before deployment or production qualification, complete: admitted real feed adap
 
 This candidate intentionally has a fixed master and no callable reserve migration. Autonomous master replacement required by the broader platform is not implemented here; a replacement design must preserve withdrawal rights without reintroducing unilateral discretionary control. The existing vault's controller-only migration function has no reachable forwarding method in this controller. Do not point existing wallets or accounting services at this ABI without the verified adapter and migration plan. No production key is used, no contract is deployed and no financial activation follows from local tests. External review remains advisory.
 
+See the proposed [rotation acceptance design](AUTONOMOUS_MASTER_REPLACEMENT.md) and local arithmetic comparator. These preserve already-funded old-asset claims and explicitly report valuation change and deficiency. They do not qualify the fixed-master candidate as rotation-capable.
+
 ### Hosted payout replay acceptance
 
 The private q2 replay driver follows the pinned Base Sepolia deployment from its deployment block and stops after the recorded purchase, redemption and payout. It then invokes the fixed `verify-committed-payout` command. The command accepts no caller transaction, log, provider, database or range. It is wired only for the exact saved test deployment. It revalidates the known finalized payout receipt through both configured providers, checks the exact terminal cursor under the settlement lock, and returns the existing third journal only if the identical committed fact is present. A missing fact fails before any write; this command cannot import an uncommitted payout.
