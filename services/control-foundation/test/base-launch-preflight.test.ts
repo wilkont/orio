@@ -2,7 +2,8 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareBaseActivation } from '../src/base-launch-preflight.ts';
-import type { ReserveReader } from '../src/chain-rpc.ts';
+import { circleImplementationSlot } from '../src/chain-rpc.ts';
+import type { BaseCustodyReader } from '../src/chain-rpc.ts';
 import { approvalBytes,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 
@@ -13,7 +14,7 @@ const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0');
 const master='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const roles=['controller','launch-authority','master','currency','reserve-vault','reserve-oracle','withdrawal-claims',
- 'settlement-locks','price-feed-first','price-feed-second','entry-point','paymaster','wallet-factory'];
+ 'settlement-locks','price-feed-first','price-feed-second','entry-point','paymaster','wallet-factory','master-implementation'];
 const expected=new Map(roles.map((role,i)=>[role,role==='master'?master:role==='entry-point'?entryPoint:address(i+1)]));
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
 const key=generateKeyPairSync('ed25519');
@@ -23,7 +24,7 @@ const gasPolicy={minimumDepositWei:'100',reservationSigner:address(30),revision:
  entryPointCodeHash:'0x'+'e'.repeat(64),paymasterCodeHash:'0x'+'f'.repeat(64)};
 function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string; change?:string; split?:string;
  operations?:unknown; wrongEntryPoint?:boolean; paused?:boolean; deposit?:bigint; mismatchedDeposit?:boolean;
- wrongFactory?:boolean; wrongSigner?:boolean}={}){
+ wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims'}={}){
  const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts}));
@@ -42,15 +43,27 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
   ['0xfbfa77cf','reserve-vault'],['0x7dc0d1d0','reserve-oracle'],['0xa247bc32','withdrawal-claims'],
   ['0xf557ab03','settlement-locks'],['0x3df4ddf4','price-feed-first'],['0x5a8ac02d','price-feed-second'],
  ]);
- const reader=(sourceId:string):ReserveReader=>({sourceId,async request(method,params){
+ const reader=(sourceId:string):BaseCustodyReader=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getBlockByNumber')return {number:'0x2',hash:blockHash,timestamp:'0x'+(time-60n).toString(16)};
-  assert.deepEqual(params[1],{blockHash,requireCanonical:true});
+  const pin={blockHash,requireCanonical:true};
+  if(method==='eth_getStorageAt'){
+   assert.deepEqual(params,[master,circleImplementationSlot,pin]);
+   return '0x'+word(BigInt(opts.upgraded?address(99):expected.get('master-implementation')!));
+  }
+  assert.deepEqual(params[1],pin);
   if(method==='eth_getCode')return '0x60';
   const {data,to}=params[0] as {data:string;to:string};
   const role=selectors.get(data);
   if((opts.change===data)||(opts.split===data&&sourceId==='second'))return '0x'+word(9n);
   if(role)return '0x'+word(BigInt(expected.get(role)!));
+  if(data==='0xf77c4791')return '0x'+word(BigInt(expected.get('controller')!));
+  if(data==='0xd2541e44'||data==='0x38d52e0f')return '0x'+word(BigInt(master));
+  if(data==='0xd479ad24')return '0x'+word(10n**36n);
+  if(data==='0x313ce567')return '0x'+word(6n);
+  if(data==='0x5c975abb')return '0x'+word(opts.issuerPaused?1n:0n);
+  if(data.startsWith('0xfe575a87'))
+   return '0x'+word(opts.blocked&&data==='0xfe575a87'+word(BigInt(expected.get(opts.blocked)!))?1n:0n);
   if(data==='0x57de26a4')return '0x'+word(10n**36n)+word(1n);
   if(data==='0xf27a0c92')return '0x'+word(60n);
   if(data==='0x70a08231'+word(BigInt(expected.get('paymaster')!))){
@@ -70,12 +83,21 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
    };
    assert.ok(gasCalls[data]);return gasCalls[data];
   }
-  assert.ok(['0x3c2b3f54','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d'].includes(data)||data.startsWith('0x70a08231'));
+  assert.ok(['0x3c2b3f54','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d','0x78f2605c'].includes(data)||
+   data.startsWith('0x70a08231')||data==='0x26210df7'+word(BigInt(master)));
   return '0x'+word(0n);
  }});
  return {deployment,approvals,gateEvidence,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   first:reader('first'),second:reader('second'),clock:()=>now};
 }
+
+test('launch drafts require the pinned native USDC implementation and unrestricted vault and claims',async()=>{
+ await assert.rejects(prepareBaseActivation(fixture({missing:'master-implementation'})),/master-implementation/);
+ await assert.rejects(prepareBaseActivation(fixture({upgraded:true})),/implementation differs/);
+ await assert.rejects(prepareBaseActivation(fixture({issuerPaused:true})),/ISSUER_RESTRICTED/);
+ for(const blocked of ['reserve-vault','withdrawal-claims'] as const)
+  await assert.rejects(prepareBaseActivation(fixture({blocked})),/ISSUER_RESTRICTED/);
+});
 
 test('draft pins the approval set, controller, chain and earliest expiry without enabling finance',async()=>{
  const f=fixture(),result=await prepareBaseActivation(f);
@@ -109,7 +131,7 @@ test('preflight denies weaker approval scope, tampering, incomplete bindings and
  await assert.rejects(prepareBaseActivation(fixture({missing:'paymaster'})),/required runtime role/);
  await assert.rejects(prepareBaseActivation(fixture({change:'0x4b178bd3'})),/binding/);
  await assert.rejects(prepareBaseActivation(fixture({change:'0x3c2b3f54'})),/fresh inactive/);
- await assert.rejects(prepareBaseActivation(fixture({split:'0x18160ddd'})),/inconsistent/);
+ await assert.rejects(prepareBaseActivation(fixture({split:'0x18160ddd'})),/reserve providers disagree/);
  await assert.rejects(prepareBaseActivation(fixture({window:60000})),/timelock window/);
  let reads=0;
  await assert.rejects(prepareBaseActivation({...f,clock:()=>reads++===0?now:now+30000}),/timelock window/);

@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { HttpsBaseLaunchReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+import { baseNativeUsdc, circleImplementationSlot, HttpsBaseLaunchReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+
+test('launch storage RPC reads only the canonical native USDC implementation slot',async()=>{
+ const pin={blockHash:'0x'+'c'.repeat(64),requireCanonical:true};
+ let requests=0;
+ const launch=new HttpsBaseLaunchReader({sourceId:'read-only',endpoint:'https://rpc.example.invalid'},async (_url,init)=>{
+  requests++;
+  assert.deepEqual(JSON.parse(String(init?.body)).params,[baseNativeUsdc,circleImplementationSlot,pin]);
+  return Response.json({jsonrpc:'2.0',id:1,result:'0x'+'d'.repeat(64)});
+ });
+ await launch.request('eth_getStorageAt',[baseNativeUsdc,circleImplementationSlot,pin]);
+ await assert.rejects(launch.request('eth_getStorageAt',[baseNativeUsdc,circleImplementationSlot,'latest']),/Unsupported/);
+ await assert.rejects(launch.request('eth_getStorageAt',[baseNativeUsdc,'0x'+'0'.repeat(64),pin]),/Unsupported/);
+ await assert.rejects(launch.request('eth_getStorageAt',['0x'+'a'.repeat(40),circleImplementationSlot,pin]),/Unsupported/);
+ assert.equal(requests,1);
+});
 
 test('launch transport adds only the canonical hash read for the exact activation envelope',async()=>{
  const word=(n:bigint)=>n.toString(16).padStart(64,'0');

@@ -1,14 +1,13 @@
 import { createHash } from 'node:crypto';
-import type { ReserveReader } from './chain-rpc.ts';
+import type { BaseCustodyReader } from './chain-rpc.ts';
 import type { Deployment } from './release.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
-import { verifyRuntimeContractEvidence } from './runtime-contract-evidence.ts';
+import { verifyBaseRuntimeAndReserve } from './base-reserve-custody.ts';
 import { chainObject } from './chain-evidence.ts';
 
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
 const zero=word(0n);
-const nativeUsdc='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const baseEntryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const bindings=[
  ['launch-authority','0x4b178bd3'], ['master','0xee97f7f3'], ['currency','0xe5a6b10f'],
@@ -41,7 +40,7 @@ function readyGasPolicy(operations:Buffer) {
  * result is an expiring draft, not a signature or a scheduling authorization. */
 export async function prepareBaseActivation(input:{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
-  expectedTrustDigest:string; runtimeManifest:Buffer; first:ReserveReader; second:ReserveReader; clock?:()=>number;
+  expectedTrustDigest:string; runtimeManifest:Buffer; first:BaseCustodyReader; second:BaseCustodyReader; clock?:()=>number;
   timelock?:BaseTimelockDraftRequest;
 }) {
   const {deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest,runtimeManifest,first,second}=input;
@@ -57,7 +56,8 @@ export async function prepareBaseActivation(input:{
   const gasPolicy=readyGasPolicy((gateEvidence as {operations:Buffer}).operations);
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
-  const runtime=await verifyRuntimeContractEvidence(deployment,runtimeManifest,first,second,Math.floor(now/1000));
+  const {runtime,reserve}=await verifyBaseRuntimeAndReserve({contractSetDigest:deployment.contractSetDigest,
+    runtimeManifest,first,second,nowSeconds:Math.floor(now/1000)});
   const contracts=new Map(runtime.contracts.map(contract=>[contract.role,contract.address]));
   const address=(role:string)=>{
     const value=contracts.get(role);
@@ -66,7 +66,6 @@ export async function prepareBaseActivation(input:{
   };
   const controller=address('controller'),authority=address('launch-authority'),oracle=address('reserve-oracle');
   for (const role of operationalRoles) address(role);
-  if (address('master')!==nativeUsdc) throw Error('Manifest must pin native Base USDC');
   if (address('entry-point')!==baseEntryPoint) throw Error('Manifest must pin Base EntryPoint v0.8');
   const pin={blockHash:runtime.blockHash,requireCanonical:true};
   const call=async (to:string,data:string,words=1)=>{
@@ -100,16 +99,16 @@ export async function prepareBaseActivation(input:{
   ]);
   if(entryPointDeposit!==paymasterDeposit||BigInt('0x'+entryPointDeposit)<BigInt(gasPolicy.minimumDepositWei))
     throw Error('Base Gas Treasury deposit is below the signed minimum or did not reconcile');
-  const [digest,version,supply,units,owed,balance,claimBalance,approval,delayWord]=await Promise.all([
-    call(controller,'0x3c2b3f54'), call(controller,'0x1219a4e4'), call(address('currency'),'0x18160ddd'),
-    call(address('reserve-vault'),'0x87313898'), call(address('withdrawal-claims'),'0xe7fa9f7d'),
-    call(nativeUsdc,'0x70a08231'+slot(address('reserve-vault'))),
-    call(nativeUsdc,'0x70a08231'+slot(address('withdrawal-claims'))), call(oracle,'0x57de26a4',2), call(authority,'0xf27a0c92'),
+  const [digest,delayWord]=await Promise.all([
+    call(controller,'0x3c2b3f54'),call(authority,'0xf27a0c92'),
   ]);
-  if ([digest,version,supply,units,owed,balance,claimBalance].some(value=>value!==zero))
+  if (digest!==zero||[reserve.version,reserve.supplyAtoms,reserve.roundingUsd54,
+    ...Object.values(reserve.units)].some(value=>value!=='0'))
     throw Error('Controller is not a fresh inactive zero-balance deployment');
-  const price=BigInt('0x'+approval.slice(0,64));
-  if (approval.slice(64)!==word(1n)||price<995n*10n**33n||price>1005n*10n**33n) throw Error('Oracle did not allow issuance at the checkpoint');
+  const price=BigInt(reserve.valuation.masterUsd36);
+  if (!reserve.valuation.oracleAllowsIssuance||price<995n*10n**33n||price>1005n*10n**33n)
+    throw Error('Oracle did not allow issuance at the checkpoint');
+  if (reserve.findings.length) throw Error('Finalized Base reserve findings: '+reserve.findings.join(', '));
   const delay=BigInt('0x'+delayWord);
   const calldata='0xf5a8fbfb'+approvalSetDigest.slice(2)+word(expiry);
   const observedTime=BigInt(runtime.blockTimestamp);
@@ -152,6 +151,8 @@ export async function prepareBaseActivation(input:{
     releaseDigest:deployment.releaseDigest,contractSetDigest:deployment.contractSetDigest,
     gasTreasury:{paymaster,walletFactory,depositWei:BigInt('0x'+entryPointDeposit).toString(),
       minimumDepositWei:gasPolicy.minimumDepositWei,revision:gasPolicy.revision},
+    reserveCheck:{status:reserve.status,master:reserve.master,implementation:reserve.implementation,
+      legalCustodyVerified:false},
     blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
     ...(timelockDraft?{timelock:timelockDraft}:{})};
 }

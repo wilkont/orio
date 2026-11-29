@@ -19,6 +19,11 @@ const boolean=(n:bigint)=>{
 export async function observeBaseReserveCustody(input:{
  contractSetDigest:string;runtimeManifest:Buffer;first:BaseCustodyReader;second:BaseCustodyReader;nowSeconds?:number;
 }){
+ return (await verifyBaseRuntimeAndReserve(input)).reserve;
+}
+
+/** Verify runtime and custody together so callers can reuse the same checkpoint. */
+export async function verifyBaseRuntimeAndReserve(input:Parameters<typeof observeBaseReserveCustody>[0]){
  const {first,second}=input;
  const runtime=await verifyRuntimeContractEvidence({chainId:'8453',contractSetDigest:input.contractSetDigest},
   input.runtimeManifest,first,second,input.nowSeconds);
@@ -79,10 +84,11 @@ export async function observeBaseReserveCustody(input:{
  };
  const [one,two]=await Promise.all([read(first),read(second)]);
  if(!one||!two||gasDigest(one)!==gasDigest(two))throw Error('Finalized Base reserve providers disagree');
- return {status:one.findings.length?'RESERVE_REVIEW_REQUIRED' as const:'ONCHAIN_RESERVE_ARITHMETIC_MATCHED' as const,
+ const reserve={status:one.findings.length?'RESERVE_REVIEW_REQUIRED' as const:'ONCHAIN_RESERVE_ARITHMETIC_MATCHED' as const,
   chainId:'8453',contractSetDigest:runtime.contractSetDigest,master:usdc,implementation,controller,vault,claims,currency,
   checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash,timestamp:runtime.blockTimestamp},
   ...one,controlLedgerReconciled:false,legalCustodyVerified:false,financialExecutionEnabled:false};
+ return {runtime,reserve};
 }
 
 /** Compare the exact end-of-block on-chain observation to an isolated ledger.

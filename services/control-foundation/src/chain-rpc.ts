@@ -200,16 +200,16 @@ export class HttpsReserveReader implements ReserveReader {
  }
 }
 
-/** Adds only the fixed activation-operation hash read to canonical reserve observations. */
-export class HttpsBaseLaunchReader implements ReserveReader {
+/** Fixed activation-operation hash and native USDC implementation reads. */
+export class HttpsBaseLaunchReader implements BaseCustodyReader {
   readonly sourceId:string;
   private readonly transport:ReadOnlyHttpsRpc;
   constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
     this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.transport.sourceId;
   }
-  async request(method:ReserveMethod,params:unknown[]):Promise<unknown>{
-    if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call'].includes(method))throw Error('Unsupported read-only launch request');
-    return this.transport.request(method,params,false,undefined,true);
+  async request(method:CustodyMethod,params:unknown[]):Promise<unknown>{
+    if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call','eth_getStorageAt'].includes(method))throw Error('Unsupported read-only launch request');
+    return this.transport.request(method,params,false,undefined,true,undefined,true);
   }
 }
 

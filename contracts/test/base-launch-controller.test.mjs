@@ -64,9 +64,16 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  const reader=sourceId=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:'0x'+f.time().toString(16)};
-  assert.deepEqual(params[1],{blockHash,requireCanonical:true});
+  const pin={blockHash,requireCanonical:true};
+  if(method==='eth_getStorageAt'){
+   assert.deepEqual(params,[masterAddress,circleSlot,pin]);
+   return '0x'+mockCircleImplementation.slice(2).padStart(64,'0');
+  }
+  assert.deepEqual(params[1],pin);
   if(method==='eth_getCode')return bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(params[0])));
   assert.equal(method,'eth_call');
+  if(params[0].to===masterAddress&&(params[0].data==='0x5c975abb'||params[0].data.startsWith('0xfe575a87')))
+   return '0x'+'0'.repeat(64);
   const call=queue.then(async()=>{
    const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
    const result=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
