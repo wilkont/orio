@@ -26,7 +26,8 @@ CREATE TABLE orio_rotation.rehearsed_rotations (
     checkpoint_event_digest text NOT NULL CHECK(checkpoint_event_digest ~ '^[0-9a-f]{64}$'),
     prior_version text NOT NULL,
     next_version text NOT NULL,
-    currency text NOT NULL
+    currency text NOT NULL,
+    company_recipient text NOT NULL
 );
 CREATE TABLE orio_rotation.rehearsed_payouts (
     external_ref text PRIMARY KEY REFERENCES orio_settlement.receipt_claims,

@@ -50,6 +50,7 @@ export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expecte
     financialExecutionEnabled!==false||digest!==gasDigest(proof)||proof.chainId!=='8453'||proof.controller!==before.controller||
     typeof proof.blockNumber!=='string'||!uint.test(proof.blockNumber)||proof.blockNumber==='0'||
     typeof proof.blockHash!=='string'||!hash.test(proof.blockHash)||
+    !pinned(proof.companyRecipient,address)||BigInt(proof.companyRecipient)===0n||
     ![proof.rotationEventDigest,proof.checkpointEventDigest].every(v=>typeof v==='string'&&sha.test(v))||
     proof.oldAsset!==before.activeMaster||proof.newAsset!==after.activeMaster||
     proof.previousVersion!==before.version||proof.version!==after.version||proof.supplyAtoms!==after.supplyAtoms||
@@ -117,10 +118,10 @@ export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expecte
   const journal=(await client.query('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
    ['rotate:'+controller,ref(proof.checkpointLogIndex),'Reserve replacement with no conversion fee or appreciation',JSON.stringify(postings)])).rows[0];
   await check(after);
-  await client.query('INSERT INTO orio_rotation.rehearsed_rotations VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)',
+  await client.query('INSERT INTO orio_rotation.rehearsed_rotations VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)',
    [controller,expectedDigest,journal.sequence,gasDigest(after),digest,proof.blockNumber,proof.blockHash,proof.checkpointLogIndex,
     proof.oldAsset,proof.newAsset,proof.oldClaims,proof.newClaims,proof.transactionHash,proof.rotationLogIndex,
-    proof.rotationEventDigest,proof.checkpointEventDigest,proof.previousVersion,proof.version,before.currency]);
+    proof.rotationEventDigest,proof.checkpointEventDigest,proof.previousVersion,proof.version,before.currency,proof.companyRecipient]);
   const snapshot:AutonomousAccountingSnapshot={version:after.version,company_units:next.companyUnits,pending_units:'0',
    state:{...initialMonetaryState(asset(next.asset),'autonomous:replacement-generation-1',next.decimals),
     supplyAtoms:after.supplyAtoms,priceUsd36:{numerator:after.priceUsd36,denominator:'1'},reserveMasterUnits:next.reserveUnits,
@@ -198,6 +199,7 @@ export async function rehearseReplacementExecution(pool:Pool,bytes:Buffer,expect
  const db=disposableDatabase(pool),{status,digest,ledgerPosted,financialExecutionEnabled,...body}=readEvidence(bytes,expectedDigest,512_000);
  const {chainId,controller,rotationDigest,generation,activeAsset,activeBook,assetDecimals,historyEvidence,observedAt}=body;
  const p=chainObject(body.proof) as unknown as AutonomousProof;
+ const retired=p.kind==='6'?chainObject(body.retiredFee):null;
  if(status!=='FINALIZED_BASE_REPLACEMENT_EXECUTION_OBSERVED'||digest!==gasDigest(body)||ledgerPosted!==false||
     financialExecutionEnabled!==false||chainId!=='8453'||generation!=='1'||!pinned(controller,address)||
     !pinned(activeAsset,address)||!pinned(activeBook,address)||!pinned(rotationDigest,sha)||
@@ -205,10 +207,13 @@ export async function rehearseReplacementExecution(pool:Pool,bytes:Buffer,expect
     !Number.isInteger(assetDecimals)||Number(assetDecimals)<0||Number(assetDecimals)>18||
     !pinned(p.transactionHash,hash)||!pinned(p.blockHash,hash)||!numbered(p.blockNumber)||p.blockNumber==='0'||
     !numbered(p.checkpointLogIndex)||!numbered(p.previousVersion)||!numbered(p.version)||BigInt(p.previousVersion)+1n!==BigInt(p.version)||
-    !['0','1','2','3','4'].includes(p.kind)||!Array.isArray(p.receiptIndexes)||p.receiptIndexes.length>512||
+    !['0','1','2','3','4','6'].includes(p.kind)||!Array.isArray(p.receiptIndexes)||p.receiptIndexes.length>512||
     !Array.isArray(p.allocations)||p.allocations.length>64||!Array.isArray(historyEvidence)||historyEvidence.length>65||
     !p.receiptIndexes.includes(p.checkpointLogIndex)||new Set(p.receiptIndexes).size!==p.receiptIndexes.length||
-    p.receiptIndexes.some(index=>!numbered(index)||BigInt(index)>BigInt(p.checkpointLogIndex)))
+    p.receiptIndexes.some(index=>!numbered(index)||BigInt(index)>BigInt(p.checkpointLogIndex))||
+    (retired?Object.keys(retired).length!==3||!pinned(retired.asset,address)||!pinned(retired.recipient,address)||
+      !numbered(retired.units)||retired.units==='0'||p.allocations.length!==0||p.companyWithdrawal!==null||p.masterUsd36!=='0'||
+      p.receiptIndexes.length!==5||!pinned(p.operationId,hash)||BigInt(p.operationId)!==BigInt(p.version):body.retiredFee!==undefined))
   throw Error('Invalid exact replacement execution report');
  const history=historyEvidence.map(chainObject),seen=new Set();
  for(const item of history){
@@ -228,6 +233,8 @@ export async function rehearseReplacementExecution(pool:Pool,bytes:Buffer,expect
   if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected replacement execution database identity');
   const scope=(await client.query('SELECT * FROM orio_rotation.rehearsed_rotations WHERE controller=$1 FOR UPDATE',[controller])).rows[0];
   if(!scope||scope.receipt_digest!==rotationDigest||scope.new_asset!==activeAsset||scope.new_book!==activeBook||
+     (retired&&(retired.asset!==scope.old_asset||retired.recipient!==scope.company_recipient))||
+     (p.companyWithdrawal&&p.companyWithdrawal.recipient!==scope.company_recipient)||
      history.some(row=>row.address!==(row.kind==='Transfer'?scope.currency:controller)))
    throw Error('Replacement execution custody or token identity differs');
   const previous=(await client.query('SELECT * FROM orio_rotation.rehearsed_executions WHERE controller=$1 AND version=$2',
@@ -263,6 +270,15 @@ export async function rehearseReplacementExecution(pool:Pool,bytes:Buffer,expect
    totals.set(account,{asset:denomination,normal,net:(prior?.net??0n)+(side==='debit'?amount:-amount)});
   };
   const next=applyAutonomousExecution(from,p,post,observedAt);
+  if(retired){
+   const denomination='erc20:8453:'+scope.old_asset;
+   const oldCash=rotationAccount(controller,denomination,'company_cash');
+   const balance=async()=>(await client.query('SELECT units::text FROM orio_ledger.balances WHERE id=$1',[oldCash])).rows[0]?.units??'0';
+   const qty=BigInt(String(retired.units)),balanceBefore=BigInt(await balance());
+   if(balanceBefore<qty)throw Error('Insufficient retired company cash');
+   totals.set(oldCash,{asset:denomination,normal:'debit',net:-qty});
+   totals.set(rotationAccount(controller,denomination,'company_distributions'),{asset:denomination,normal:'debit',net:qty});
+  }
   const postings:Posting[]=[];
   for(const [id,entry] of totals){
    if(entry.net===0n)continue;
@@ -404,7 +420,7 @@ export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expe
     const p=(await client.query('SELECT * FROM orio_rotation.rehearsed_payouts WHERE external_ref=$1',[ref])).rows[0];
     if(!p||p.controller!==controller||p.event_digest!==eventDigest||p.event_block!==blockNumber||p.event_block_hash!==blockHash)
      throw Error('History payout differs from committed journal');
-   }else if(kind==='Transfer'||typeof kind==='string'&&/^CHECKPOINT_[0-4]$/.test(kind)){
+   }else if(kind==='Transfer'||typeof kind==='string'&&/^CHECKPOINT_(?:[0-4]|6)$/.test(kind)){
     const t=(await client.query('SELECT * FROM orio_rotation.rehearsed_transfers WHERE external_ref=$1',[ref])).rows[0];
     if(generation!=='1'||row.generation!=='1')throw Error('History ownership or execution predates rotation');
     if(t){

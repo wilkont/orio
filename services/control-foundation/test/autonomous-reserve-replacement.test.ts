@@ -94,7 +94,7 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   ] as const)await account(denomination,label,normal,units);
   const head=await ledger.post({idempotencyKey:'seed',externalRef:'synthetic-prior',description:'Synthetic admitted prior state',postings:entries});
   await pool.query('INSERT INTO orio_rotation.prior_checkpoints VALUES($1,$2,$3)',[key,gasDigest(before),head.eventHash]);
-  const facts={chainId:'8453',controller:key,transactionHash:input.receiptHash,blockNumber:'3',blockHash:'0x'+'a'.repeat(64),
+  const facts={chainId:'8453',controller:key,companyRecipient:address(21),transactionHash:input.receiptHash,blockNumber:'3',blockHash:'0x'+'a'.repeat(64),
    startLogIndex:'1',transferLogIndices:['2','3','4'],
    rotationEventDigest:'b'.repeat(64),checkpointEventDigest:'c'.repeat(64),
    routeLogIndex:'5',rotationLogIndex:'6',checkpointLogIndex:'7',oldAsset:master,newAsset:replacement,
@@ -189,7 +189,7 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   assert.equal(afterTransfer.get(rotationAccount(key,'erc20:8453:'+replacement,'reserve_cash')),after.reserves[1]!.reserveUnits);
   assert.equal((await pool.query('SELECT count(*) FROM orio_settlement.receipt_claims')).rows[0].count,'11');
   await assert.rejects(advance([events[0]!,events[1]!,{...events[2]!,eventDigest:'a'.repeat(64)}]),/differs from committed journal/);
-  await assert.rejects(advance([events[0]!,events[1]!,{...events[2]!,kind:'CHECKPOINT_6'}]),/no supported rotation journal adapter/);
+  await assert.rejects(advance([events[0]!,events[1]!,{...events[2]!,kind:'CHECKPOINT_7'}]),/no supported rotation journal adapter/);
   const advanced=await Promise.all([advance(),advance()]);
   assert.deepEqual(advanced,[{through,cursorPersisted:true,financialExecutionEnabled:false},
    {through,cursorPersisted:true,financialExecutionEnabled:false}]);
@@ -255,6 +255,28 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   await assert.rejects(advanceEconomics({...history,events:history.events.slice(1)}),/omits a committed mint or burn/);
   await advanceEconomics();
   assert.deepEqual((await pool.query('SELECT frontier FROM orio_rotation.history_cursors')).rows[0].frontier,to);
+  const active=await readSnapshot(),feeBody={...activeScope,retiredFee:{asset:master,recipient:facts.companyRecipient,units:'42'},
+   proof:{...purchase.proof,transactionHash:txHash('b'),blockNumber:'6',blockHash:txHash('c'),
+    previousVersion:'9',version:'10',kind:'6',operationId:'0x'+'a'.padStart(64,'0'),
+    allocations:[],supplyAtoms:active.state.supplyAtoms,companyUnits:active.company_units,
+    reserveMasterUnits:active.state.reserveMasterUnits,masterUsd36:'0',pendingClaims:active.pending_units,
+    referencePriceUsd36:active.state.priceUsd36.numerator,
+    roundingUsd54:String(BigInt(active.state.roundingUsd36.numerator)*10n**18n/BigInt(active.state.roundingUsd36.denominator))},
+   historyEvidence:[{logIndex:'5',address:key,kind:'CHECKPOINT_6',eventDigest:'b'.repeat(64)}]};
+  await assert.rejects(run({...feeBody,retiredFee:{...feeBody.retiredFee,recipient:address(22)}} as typeof feeBody),/identity differs/);
+  await assert.rejects(run({...feeBody,retiredFee:{...feeBody.retiredFee,units:'101'}} as typeof feeBody),/Insufficient retired company cash/);
+  const feeResult=await Promise.all([run(feeBody),run(feeBody)]);
+  assert.deepEqual(feeResult,[{version:'10',journalSequence:'8',financialExecutionEnabled:false},
+   {version:'10',journalSequence:'8',financialExecutionEnabled:false}]);
+  const bookedFee=new Map((await ledger.balances()).map(row=>[row.id,row.units]));
+  assert.equal(bookedFee.get(rotationAccount(key,'erc20:8453:'+master,'company_cash')),'58');
+  assert.equal(bookedFee.get(rotationAccount(key,'erc20:8453:'+replacement,'reserve_cash')),active.state.reserveMasterUnits);
+  assert.equal(bookedFee.get(rotationAccount(key,'erc20:8453:'+replacement,'company_cash')),active.company_units);
+  assert.deepEqual(await readSnapshot(),{...active,version:'10'});
+  const finalCursor={...to,blockNumber:'6',blockHash:feeBody.proof.blockHash,version:'10'};
+  await advanceEconomics({...history,cursor:to,through:finalCursor,events:[{
+   ...feeBody.historyEvidence[0]!,generation:'1',blockNumber:'6',blockHash:feeBody.proof.blockHash,
+   transactionHash:feeBody.proof.transactionHash}]});
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool)await pool.end();

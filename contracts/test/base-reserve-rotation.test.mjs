@@ -11,6 +11,7 @@ import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
 import {observeBaseRotationTransfer} from '../sdk/base-rotation-transfer.mjs';
 import {observeBaseReplacementExecution} from '../sdk/base-rotation-execution.mjs';
+import {observeRetiredBaseCompanyDelivery} from '../sdk/base-rotation-retired-fees.mjs';
 import {autonomousConfiguration} from '../../services/control-foundation/src/finalized-autonomous.ts';
 
 const artifacts=compileAutonomousContracts(true,true);
@@ -299,8 +300,28 @@ test('rotation controller conserves price, supply and funded old claims through 
  const newPayout=await observePayout(replacementPayment,await observe(expectedBookHash,{recipient},'0x2'),'1');
  assert.deepEqual([newPayout.asset,newPayout.units],[next.address,String(owed)]);
  assert.equal(await read(next,'balanceOf',[recipient]),owed);
- ok(await f.call(ctl,'deliverRetiredCompanyFees',[unchanged.fees],f.outsiderKey));
+ const feeDelivery=await f.call(ctl,'deliverRetiredCompanyFees',[unchanged.fees],f.outsiderKey);ok(feeDelivery);
  assert.equal(await read(old,'balanceOf',[holder.address]),unchanged.fees);
+ const feeState=await observe(expectedBookHash,{},'0x3'),feeTx=id('exact retired fee fixture'),feeBlockHash=feeState.runtime.blockHash;
+ const feeLogs=feeDelivery.execResult.logs.map(([address,topics,data],index)=>({address:bytesToHex(address),
+  topics:topics.map(bytesToHex),data:bytesToHex(data),transactionHash:feeTx,logIndex:'0x'+index.toString(16),
+  blockNumber:'0x3',blockHash:feeBlockHash,removed:false}));
+ const finalFeeIndex=String(BigInt(feeLogs.at(-1).logIndex));
+ const feeSource=(sourceId,extra=[])=>({sourceId,async request(method){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x3',hash:feeBlockHash,timestamp:'0x'+f.time().toString(16)};
+  if(method==='eth_getTransactionReceipt')return {to:ctl.address,transactionHash:feeTx,status:'0x1',blockNumber:'0x3',
+   blockHash:feeBlockHash,logs:[...feeLogs,...extra]};
+  throw Error(method);
+ }});
+ const feeEvidence={state:feeState,rotation:observedReceipt,transactionHash:feeTx,logIndex:finalFeeIndex,
+  companyRecipient:holder.address.toLowerCase(),first:feeSource('one'),second:feeSource('two')};
+ const feeProof=await observeRetiredBaseCompanyDelivery(feeEvidence);
+ assert.deepEqual(feeProof.retiredFee,{asset:native,recipient:holder.address.toLowerCase(),units:String(unchanged.fees)});
+ assert.equal(feeProof.proof.kind,'6');
+ assert.equal(feeProof.proof.companyUnits,String(await read(vault,'companyFees',[next.address])));
+ await assert.rejects(observeRetiredBaseCompanyDelivery({...feeEvidence,
+  second:feeSource('two',[{...feeLogs[0],address:currency.address,logIndex:'0xff'}])}),/mixes monetary activity/);
  const move=await f.call(currency,'transfer',[recipient,17n]);ok(move);
  const readback=await observe(expectedBookHash,{recipient},'0x3');
  const transferTx=id('actual fixture ordinary ORIO transfer');
