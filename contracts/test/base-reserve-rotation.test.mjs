@@ -9,6 +9,8 @@ import {createFixture} from './helpers/vm.mjs';
 import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
 import {baseRotationDeploymentReadScope,observeInactiveBaseRotationDeployment} from '../sdk/base-rotation-deployment.mjs';
 import {baseRotationDeploymentReader} from '../scripts/verify-base-rotation-deployment.mjs';
+import {rotationPreflightReader,verifyBaseRotationPreflight} from '../scripts/verify-base-rotation-preflight.mjs';
+import {circleImplementationSlot} from '../../services/control-foundation/src/chain-rpc.ts';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
@@ -99,9 +101,12 @@ test('rotation controller conserves price, supply and funded old claims through 
  const old=reference(native,tokenFile,token),next=await f.deploy(tokenFile,token,[]);
  const feed=()=>f.deploy(tokenFile,'AutonomousTestFeed',[]);
  const [a,b,c,d]=[await feed(),await feed(),await feed(),await feed()];
+ const implementation=await f.deploy(tokenFile,token,[]);
+ for(const item of [a,b,c,d])ok(await f.call(item,'set',[100_000_000n,f.time()]));
  const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
  const externalRoles={'original-master':native,'replacement-master':next.address,'launch-authority':f.authority.address,
-  'original-source-first':a.address,'original-source-second':b.address,'replacement-source-first':c.address,'replacement-source-second':d.address};
+  'original-source-first':a.address,'original-source-second':b.address,'replacement-source-first':c.address,'replacement-source-second':d.address,
+  'master-implementation':implementation.address};
  const externalManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(
   Object.entries(externalRoles).map(async ([role,address])=>({role,address,runtimeSha256:sha256(await code(address)).slice(2)})))}));
  const nonce=String((await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce);
@@ -121,6 +126,68 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.throws(()=>prepared(bytesOf({...config,replacement:{...config.replacement,maximumInput:String(1n<<256n)}})),/rotation configuration/);
  assert.throws(()=>prepared(bytesOf({...config,replacement:{...config.replacement,maximumLossBps:'10001'}})),/rotation configuration/);
  assert.equal(handoff.signed,false);assert.equal(handoff.submitted,false);assert.equal(handoff.financialExecutionEnabled,false);
+ let requests=Promise.resolve();
+ const vmCall=(params)=>{
+  const result=requests.then(async()=>{
+   const common=f.vm.common,block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common});
+   const value=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
+    data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
+   ok(value);return bytesToHex(value.execResult.returnValue);
+  });
+  requests=result.then(()=>{},()=>{});return result;
+ };
+ const handoffBytes=bytesOf(handoff),handoffSha256=pinOf(handoffBytes);
+ const openingBlockHash=id('pre-rotation deployment block'),openingTime=f.time();
+ const openingPin={blockHash:openingBlockHash,requireCanonical:true};
+ const asHex=n=>'0x'+BigInt(n).toString(16);
+ const word=address=>'0x'+address.slice(2).padStart(64,'0');
+ const priceWord=(updated,answer=100_000_000n)=>a.api.encodeFunctionResult('latestRoundData',[1n,answer,updated,updated,1n]);
+ const preReader=(sourceId,drift={})=>{
+  let pending=0;
+  return rotationPreflightReader(handoffBytes,handoffSha256,{sourceId,endpoint:'https://qualification.invalid'},async(_url,options)=>{
+   const {method,params}=JSON.parse(options.body);
+   const body=result=>Response.json({jsonrpc:'2.0',id:1,result});
+   if(method==='eth_chainId')return body('0x2105');
+   if(method==='eth_getBlockByNumber')return body({number:'0x1',hash:openingBlockHash,timestamp:asHex(openingTime)});
+   if(method==='eth_getTransactionCount'&&params[1]==='pending'){
+    assert.equal(params[0],f.sender);return body(asHex(drift.pendingDrift&&++pending>1?BigInt(nonce)+1n:nonce));
+   }
+   assert.deepEqual(params.at(-1),openingPin);
+   if(method==='eth_getCode')return body(await code(params[0]));
+   if(method==='eth_getTransactionCount')return body(asHex(params[0]===drift.occupied?1n:
+    (await f.vm.stateManager.getAccount(createAddressFromString(params[0])))?.nonce??0n));
+   if(method==='eth_getStorageAt'){
+    assert.deepEqual(params.slice(0,2),[native,circleImplementationSlot]);
+    return body(word(drift.pointer??implementation.address));
+   }
+   assert.equal(method,'eth_call');
+   if(params[0].to===native&&params[0].data==='0x5c975abb')return body('0x'+(drift.paused?'1':'0').padStart(64,'0'));
+   if(params[0].to===a.address&&params[0].data===a.api.encodeFunctionData('latestRoundData')){
+    if(drift.stale)return body(priceWord(openingTime-301n));
+    if(drift.depeg)return body(priceWord(openingTime,99_400_000n));
+    if(drift.disagreement)return body(priceWord(openingTime,100_100_000n));
+   }
+   return body(await vmCall(params));
+  });
+ };
+ const preflight=(drift,nowSeconds=Number(openingTime))=>verifyBaseRotationPreflight({handoff:handoffBytes,handoffSha256,externalManifest,
+  first:preReader('first preflight fixture'),second:preReader('second preflight fixture',drift),nowSeconds});
+ const pre=await preflight();
+ assert.equal(pre.status,'READ_ONLY_BASE_ROTATION_PREFLIGHT_MATCHED');
+ assert.equal(pre.authorizationVerified,false);assert.equal(pre.financialExecutionEnabled,false);
+ assert.equal(pre.predictedVacantAddresses.length,9);
+ assert.equal(pre.observations.original.lowerUsd36,String(10n**36n));
+ await assert.rejects(preflight({occupied:handoff.newClaims.address}),/creation address is occupied/);
+ await assert.rejects(preflight({pendingDrift:true}),/nonce changed during preflight/);
+ await assert.rejects(preflight({pointer:next.address}),/USDC implementation/);
+ await assert.rejects(preflight({paused:true}),/issuer pause/);
+ await assert.rejects(preflight({stale:true}),/stale rotation price source/);
+ await assert.rejects(preflight({depeg:true}),/outside the issuance band/);
+ await assert.rejects(preflight({disagreement:true}),/preflight sources disagree/);
+ await assert.rejects(preflight(undefined,Number(openingTime+300n)),/route expired/);
+ assert.throws(()=>preReader('read-only preflight').request('eth_getTransactionCount',[next.address,openingPin]),/outside rotation preflight scope/);
+ await assert.rejects(preReader('read-only preflight').request('eth_sendRawTransaction',['0x01']),/Unsupported read-only/);
+ await requests;
  const deployment=await f.transact(handoff.initCode);ok(deployment);
  const ctl=reference(deployment.createdAddress.toString(),'src/ORIOBaseRotationController.sol','ORIOBaseRotationController');
  assert.equal(handoff.controller,ctl.address);
@@ -139,16 +206,6 @@ test('rotation controller conserves price, supply and funded old claims through 
   originalClaims:'originalClaims',replacementOracle:'replacementOracle',replacementRoute:'replacementRoute'}))
   assert.equal(handoff.children[role],(await read(ctl,method)).toLowerCase());
  assert.equal(await code(replacementClaimsAddress),'0x');
- let requests=Promise.resolve();
- const vmCall=(params)=>{
-  const result=requests.then(async()=>{
-   const common=f.vm.common,block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common});
-   const value=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
-    data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
-   ok(value);return bytesToHex(value.execResult.returnValue);
-  });
-  requests=result.then(()=>{},()=>{});return result;
- };
  const creationTx=id('rotation creation VM transaction'),deploymentTime=f.time(),creationBlock=id('rotation creation block');
  const laterBlock=id('later inactive rotation block'),creationHashArg={blockHash:creationBlock,requireCanonical:true},
   laterHashArg={blockHash:laterBlock,requireCanonical:true};
@@ -167,7 +224,6 @@ test('rotation controller conserves price, supply and funded old claims through 
   assert.equal(method,'eth_call');assert.deepEqual(params[1],laterHashArg);
   return vmCall(params);
  }});
- const handoffBytes=bytesOf(handoff);
  const deploymentScope=baseRotationDeploymentReadScope(handoffBytes,pinOf(handoffBytes),creationTx);
  const transportReader=(name,mutate)=>{
   const reader=deployingReader(name,mutate);

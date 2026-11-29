@@ -22,7 +22,7 @@ const hash=bytes=>sha256(bytes).slice(2);
 const digest=x=>typeof x==='string'&&/^[0-9a-f]{64}(?![\s\S])/.test(x);
 const create=(from,nonce)=>getCreateAddress({from,nonce}).toLowerCase();
 
-function readHandoff(bytes,pin){
+export function readPinnedRotationHandoff(bytes,pin){
  if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>128_000||!digest(pin)||hash(bytes)!==pin)
   throw Error('Rotation deployment handoff differs from its independent pin');
  const h=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
@@ -40,15 +40,13 @@ function readHandoff(bytes,pin){
 }
 
 export function baseRotationDeploymentReadScope(handoff,handoffSha256,transactionHash){
- const {deployer}=readHandoff(handoff,handoffSha256),tx=chainHash(transactionHash);
+ const {deployer}=readPinnedRotationHandoff(handoff,handoffSha256),tx=chainHash(transactionHash);
  if(tx===zero)throw Error('Missing rotation deployment transaction');
  return {sender:deployer,transactionHash:tx};
 }
 
-/** Finalized direct creation and inactive state, not funding, launch or legal approval. */
-export async function observeInactiveBaseRotationDeployment({handoff,handoffSha256,externalManifest,transactionHash,first,second,nowSeconds}){
- const h=readHandoff(handoff,handoffSha256),tx=chainHash(transactionHash),r=h.replacement;
- if(tx===zero)throw Error('Missing rotation deployment transaction');
+export async function verifyRotationExternalRuntime(h,externalManifest,first,second,nowSeconds){
+ const r=h.replacement;
  const external=await verifyRuntimeContractEvidence({chainId:h.chainId,contractSetDigest:h.externalContractSetDigest},
   externalManifest,first,second,nowSeconds);
  const rolesByName=new Map(external.contracts.map(x=>[x.role,x]));
@@ -58,6 +56,14 @@ export async function observeInactiveBaseRotationDeployment({handoff,handoffSha2
  if(external.contracts.length>56||Object.entries(expectations).some(([role,address])=>rolesByName.get(role)?.address!==address)||
     external.contracts.some(x=>[h.controller,...Object.values(h.children)].includes(x.address)||
      ['rotation-controller',...Object.values(roles)].includes(x.role)))throw Error('External rotation manifest does not match the deployment scope');
+ return {external,rolesByName};
+}
+
+/** Finalized direct creation and inactive state, not funding, launch or legal approval. */
+export async function observeInactiveBaseRotationDeployment({handoff,handoffSha256,externalManifest,transactionHash,first,second,nowSeconds}){
+ const h=readPinnedRotationHandoff(handoff,handoffSha256),tx=chainHash(transactionHash),r=h.replacement;
+ if(tx===zero)throw Error('Missing rotation deployment transaction');
+ const {external,rolesByName}=await verifyRotationExternalRuntime(h,externalManifest,first,second,nowSeconds);
  const child=h.children,head={blockHash:external.blockHash,requireCanonical:true};
  const read=async reader=>{
   const proof=await finalizedReceipt(reader,h.chainId,tx),height=BigInt(proof.blockNumber),receipt=proof.receipt;
