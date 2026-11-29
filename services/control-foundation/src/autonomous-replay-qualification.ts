@@ -5,9 +5,11 @@ const deploymentBlock=BigInt(qualificationSettlement.deployment.deploymentBlock)
 const expected=qualificationFacts.map(f=>({...f,block:BigInt(f.blockNumber)}));
 
 export function readQualificationResume(value:unknown){
- const reply=chainObject(value),result=chainObject(reply.result);
+ const reply=chainObject(value);
+ if(reply.ok!==true)throw Error('Invalid durable replay progress');
+ const result=chainObject(reply.result);
  const count=result.completedFinancialFacts,steps=result.durableSteps;
- if(reply.ok!==true||result.state!=='DURABLE_REPLAY_PREFIX'||typeof count!=='number'||!Number.isInteger(count)||count<0||
+ if(result.state!=='DURABLE_REPLAY_PREFIX'||typeof count!=='number'||!Number.isInteger(count)||count<0||
   count>expected.length||typeof steps!=='number'||!Number.isInteger(steps)||steps<count||steps>2200||
   typeof result.throughBlock!=='string'||!/^[1-9][0-9]{0,9}(?![\s\S])/.test(result.throughBlock))
   throw Error('Invalid durable replay progress');
@@ -19,6 +21,18 @@ export function readQualificationResume(value:unknown){
    result.logIndex!==(last&&last.block===cursor?last.logIndex:((1n<<256n)-1n).toString())))
   throw Error('Invalid durable replay checkpoint');
  return {cursor,position:count,durableSteps:steps};
+}
+
+/** Fresh runs must establish the fixed scoped login and an empty durable cursor
+ * before the first write-capable call. Only explicit resume accepts prior work. */
+export async function verifyQualificationReplayOpening(checkWindow:()=>void,readProgress:()=>Promise<unknown>,resume:boolean){
+ checkWindow();
+ const evidence=await readProgress();
+ const opening=readQualificationResume(evidence);
+ if(!resume&&(opening.position!==0||opening.durableSteps!==0))
+  throw Error('Fresh qualification requires an untouched replay database');
+ checkWindow();
+ return evidence;
 }
 
 /** Drives one private testnet importer. The database audit independently

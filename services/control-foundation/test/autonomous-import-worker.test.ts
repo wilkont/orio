@@ -2,11 +2,36 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {AutonomousImportWorker} from '../src/autonomous-import-worker.ts';
 import type {AutonomousImportTarget} from '../src/autonomous-import-worker.ts';
-import {createAutonomousImportHandler} from '../src/autonomous-import-runtime.ts';
+import {createAutonomousImportHandler,observeQualificationDependency} from '../src/autonomous-import-runtime.ts';
 import {ChainFinalityPending} from '../src/chain-evidence.ts';
 import {autonomousTopics} from '../src/finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from '../src/finalized-autonomous.ts';
 import {isQualificationSettlementDeployment,qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
+
+test('qualification dependency diagnostics redact all causes and preserve outcomes',async()=>{
+ const lines:string[]=[];
+ const emit=(line:string)=>{lines.push(line);};
+ assert.equal(await observeQualificationDependency('db_cursor',async()=>42,emit),42);
+ const failure=Error('secret endpoint, password and SQL');
+ const fail=async()=>{throw failure;};
+ const failedStages=['db_cursor','db_progress','rpc_first','rpc_second'] as const;
+ for(const stage of failedStages){
+  await assert.rejects(observeQualificationDependency(stage,fail,emit),error=>error===failure);
+ }
+ assert.deepEqual(lines.map(line=>JSON.parse(line)),failedStages
+  .map(stage=>({event:'ORIO_QUALIFICATION_DEPENDENCY_FAILED',stage})));
+ const pending=new ChainFinalityPending('not ready');
+ await assert.rejects(observeQualificationDependency('rpc_first',async()=>{throw pending;},emit),error=>error===pending);
+ assert.equal(lines.length,4);
+ await assert.rejects(observeQualificationDependency('db_cursor',fail,()=>{throw Error('log failure');}),error=>error===failure);
+ const token='sensitive token material';
+ assert.equal(await observeQualificationDependency('db_iam_token',async()=>token,emit),token);
+ await assert.rejects(observeQualificationDependency('db_iam_token',fail,emit),error=>error===failure);
+ assert.deepEqual(lines.slice(4).map(line=>JSON.parse(line)),[
+  'ORIO_QUALIFICATION_TOKEN_REQUESTED','ORIO_QUALIFICATION_TOKEN_READY',
+  'ORIO_QUALIFICATION_TOKEN_REQUESTED','ORIO_QUALIFICATION_DEPENDENCY_FAILED',
+ ].map(event=>({event,stage:'db_iam_token'})));
+});
 const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0'),hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
 const c:AutonomousDeployment={id:'worker',chainId:'84532',deploymentBlock:'1',controller:address(1),currency:address(2),vault:address(3),master:address(4),claims:address(5),companyRecipient:address(6),masterDecimals:6};
 const topicAddress=(n:number)=>'0x'+'0'.repeat(24)+address(n).slice(2);

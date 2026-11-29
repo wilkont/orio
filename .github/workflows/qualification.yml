@@ -82,3 +82,5 @@ jobs:
         working-directory: services/control-foundation
       - run: python3 -m unittest discover -p 'test_*.py'
         working-directory: packages/monetary-reference
+      - run: python3 -m unittest discover -p 'test_*.py'
+        working-directory: infrastructure/aws

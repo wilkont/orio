@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {observeQualificationReplay} from '../src/autonomous-replay-qualification.ts';
+import {observeQualificationReplay,verifyQualificationReplayOpening} from '../src/autonomous-replay-qualification.ts';
 
 const ok=(state:string,height:number)=>({ok:true,result:{state,throughBlock:String(height)}});
 const checks={checkWindow:()=>{},wait:async()=>{}};
@@ -46,6 +46,24 @@ const resume=(block:string,log:string,count:number,steps:number)=>({ok:true,resu
  state:'DURABLE_REPLAY_PREFIX',throughBlock:block,logIndex:log,completedFinancialFacts:count,durableSteps:steps,
  blockHash:'0x'+'1'.repeat(64),
 }});
+test('fresh mode requires an empty read-only opening; only resume accepts committed steps',async()=>{
+ const fresh=resume('63172720','-1',0,0);
+ const opening={...fresh,result:{...fresh.result,blockHash:null}};
+ const progressed=resume('63541125','12',2,1852);
+ const rejected={ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};
+ assert.equal(await verifyQualificationReplayOpening(checks.checkWindow,async()=>opening,false),opening);
+ assert.equal(await verifyQualificationReplayOpening(checks.checkWindow,async()=>progressed,true),progressed);
+ await assert.rejects(verifyQualificationReplayOpening(checks.checkWindow,async()=>progressed,false),/untouched replay database/);
+ for(const value of [fresh,rejected,{...opening,result:{...opening.result,throughBlock:'63172721'}}])
+  await assert.rejects(verifyQualificationReplayOpening(checks.checkWindow,async()=>value,false),/Invalid durable replay/);
+ await assert.rejects(verifyQualificationReplayOpening(checks.checkWindow,async()=>{throw Error('unknown transport outcome');},false),
+  /unknown transport outcome/);
+ let checksRun=0;
+ await assert.rejects(verifyQualificationReplayOpening(()=>{if(++checksRun===2)throw Error('expired after probe');},async()=>opening,false),
+  /expired after probe/);
+ await assert.rejects(verifyQualificationReplayOpening(()=>{throw Error('expired before probe');},async()=>assert.fail('should not invoke'),false),
+  /expired before probe/);
+});
 test('explicit durable resume does not repeat committed financial facts or treat transport failure as a retry',async()=>{
  const start=resume('63541125','12',2,1852);
  let calls=0;

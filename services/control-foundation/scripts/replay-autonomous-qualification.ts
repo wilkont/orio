@@ -3,7 +3,7 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
-import {observeQualificationReplay} from '../src/autonomous-replay-qualification.ts';
+import {observeQualificationReplay,verifyQualificationReplayOpening} from '../src/autonomous-replay-qualification.ts';
 import {isQualificationSettlementDeployment,qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
 import {openQualificationInvocationBudget} from '../src/autonomous-invocation-budget.ts';
 import {autonomousConfiguration} from '../src/finalized-autonomous.ts';
@@ -65,12 +65,13 @@ try{
   if(meta.StatusCode!==200||meta.FunctionError)throw Error('Private Lambda invocation failed');
   return JSON.parse(await readFile(receipt,'utf8'));
  };
- checkWindow();
- const resume=mode==='--approved-private-replay-resume'?await invoke('read-replay-progress'):undefined;
+ const opening=await verifyQualificationReplayOpening(checkWindow,()=>invoke('read-replay-progress'),
+  mode==='--approved-private-replay-resume');
+ console.log(JSON.stringify({status:'READ_ONLY_REPLAY_OPENING_VERIFIED'}));
  const result=await observeQualificationReplay({checkWindow,wait:()=>pause(15_000),
   invoke:()=>invoke('replay-batch'),
   onImported:event=>console.log(JSON.stringify(event)),
-  ...(resume===undefined?{}:{resume}),
+  resume:opening,
  });
  checkWindow();
  const replay=await invoke('verify-committed-payout');

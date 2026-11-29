@@ -6,7 +6,7 @@ import {AutonomousSettlement} from './autonomous-settlement.ts';
 import {HttpsAutonomousReader} from './chain-rpc.ts';
 import {chainHash,chainObject,chainQuantity,ChainFinalityPending} from './chain-evidence.ts';
 import {autonomousConfiguration} from './finalized-autonomous.ts';
-import type {AutonomousDeployment} from './finalized-autonomous.ts';
+import type {AutonomousDeployment,AutonomousReader} from './finalized-autonomous.ts';
 import {metadataCaSha256,metadataHost} from './metadata-iam.ts';
 import {isQualificationSettlementDeployment,maximumQuietReplayBatchSteps,qualificationSettlement} from './autonomous-replay-fixture.ts';
 import {readAutonomousReplayPrefix} from './autonomous-replay-prefix.ts';
@@ -14,6 +14,30 @@ import {readAutonomousReplayPrefix} from './autonomous-replay-prefix.ts';
 export const autonomousWorkerLogin='orio_autonomous_worker';
 const database='orio_control_qualification';
 const region='us-east-1';
+
+type QualificationFailureStage='db_cursor'|'db_progress'|'db_iam_token'|'rpc_first'|'rpc_second';
+
+/** Use only fixed labels. Never serialize the cause, endpoint, token, or query. */
+export async function observeQualificationDependency<T>(stage:QualificationFailureStage,action:()=>Promise<T>,
+ emit:(line:string)=>void=(line)=>console.warn(line)):Promise<T>{
+ const record=(event:'ORIO_QUALIFICATION_DEPENDENCY_FAILED'|'ORIO_QUALIFICATION_TOKEN_REQUESTED'|'ORIO_QUALIFICATION_TOKEN_READY')=>{
+  try{emit(JSON.stringify({event,stage}));}catch{/* Preserve the original outcome. */}
+ };
+ if(stage==='db_iam_token')record('ORIO_QUALIFICATION_TOKEN_REQUESTED');
+ try{
+  const result=await action();
+  if(stage==='db_iam_token')record('ORIO_QUALIFICATION_TOKEN_READY');
+  return result;
+ }
+ catch(cause){
+  if(!(cause instanceof ChainFinalityPending))record('ORIO_QUALIFICATION_DEPENDENCY_FAILED');
+  throw cause;
+ }
+}
+
+function observedReader(reader:AutonomousReader,stage:'rpc_first'|'rpc_second'):AutonomousReader{
+ return {sourceId:reader.sourceId,request:(method,params)=>observeQualificationDependency(stage,()=>reader.request(method,params))};
+}
 
 /** Private, fixed commands only; callers cannot supply any execution parameters. */
 export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker,'step'>,verifyCommittedPayout?:()=>Promise<unknown>,
@@ -75,29 +99,35 @@ export function qualificationImportConfiguration(env:Readonly<Record<string,stri
 
 export function createQualificationAutonomousImporter(env:Readonly<Record<string,string|undefined>>,ca:Uint8Array){
  const {host,deployment,endpoints}=qualificationImportConfiguration(env,ca);
- const first=new HttpsAutonomousReader({sourceId:'first',endpoint:endpoints[0].href});
- const second=new HttpsAutonomousReader({sourceId:'second',endpoint:endpoints[1].href});
+ const first=observedReader(new HttpsAutonomousReader({sourceId:'first',endpoint:endpoints[0].href}),'rpc_first');
+ const second=observedReader(new HttpsAutonomousReader({sourceId:'second',endpoint:endpoints[1].href}),'rpc_second');
  const signer=new Signer({hostname:host,port:5432,username:autonomousWorkerLogin,region});
- const pool=new Pool({host,port:5432,database,user:autonomousWorkerLogin,password:()=>signer.getAuthToken(),max:1,
+ const pool=new Pool({host,port:5432,database,user:autonomousWorkerLogin,
+  password:()=>observeQualificationDependency('db_iam_token',()=>signer.getAuthToken()),max:1,
   ssl:{ca:Buffer.from(ca).toString('utf8'),rejectUnauthorized:true},
   idleTimeoutMillis:30_000,connectionTimeoutMillis:5_000,query_timeout:10_000,
   options:'-c search_path=pg_catalog -c statement_timeout=5000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=40000'});
  pool.on('error',()=>console.error('Qualification importer database connection unavailable'));
  const target=new AutonomousSettlement(pool,first,second,deployment,'scoped');
+ const cursor=()=>observeQualificationDependency('db_cursor',()=>target.cursor());
  // The public Base Sepolia RPC rejected larger eth_getLogs ranges during qualification.
- const worker=new AutonomousImportWorker(first,second,deployment,target,200n);
+ const worker=new AutonomousImportWorker(first,second,deployment,{
+  cursor,importExecution:(...args)=>target.importExecution(...args),importClaim:(...args)=>target.importClaim(...args),
+  importTransfer:(...args)=>target.importTransfer(...args),advanceEmptyHistory:(...args)=>target.advanceEmptyHistory(...args),
+ },200n);
  if(!isQualificationSettlementDeployment(deployment))return createAutonomousImportHandler(worker);
  return createAutonomousImportHandler(worker,async()=>{
   const payout=qualificationSettlement.payout;
-  const cursor=await target.cursor();
-  if(cursor.blockNumber!==payout.blockNumber||cursor.logIndex!==payout.logIndex)throw Error('Payout probe requires the exact terminal cursor');
+  const position=await cursor();
+  if(position.blockNumber!==payout.blockNumber||position.logIndex!==payout.logIndex)throw Error('Payout probe requires the exact terminal cursor');
   const sequence=await target.importClaim(payout.transactionHash,payout.logIndex,true);
   if(sequence!==payout.journalSequence)throw Error('Unexpected committed payout journal');
   return {state:'COMMITTED_PAYOUT_REPLAYED',journalSequence:sequence};
  },async()=>{
-  const client=await pool.connect();
-  let progress;
-  try{progress=await readAutonomousReplayPrefix(client);}finally{client.release();}
+  const progress=await observeQualificationDependency('db_progress',async()=>{
+   const client=await pool.connect();
+   try{return await readAutonomousReplayPrefix(client);}finally{client.release();}
+  });
   if(progress.blockHash!==null){
    const height=BigInt(progress.throughBlock),hash=chainHash(progress.blockHash);
    await Promise.all([first,second].map(async source=>{
