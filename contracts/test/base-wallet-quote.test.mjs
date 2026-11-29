@@ -8,6 +8,7 @@ import { HttpsBaseWalletSimulationReader } from '../../services/control-foundati
 import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulation.mjs';
 import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBaseWalletOperation } from '../sdk/base-wallet-signed-operation.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
+import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -17,7 +18,7 @@ const roles={controller:address(1),currency:address(2),'reserve-vault':address(3
 const verified={configuration:{chainId:'8453',controller:roles.controller,currency:roles.currency,vault:roles['reserve-vault'],
  master:roles.master,claims:roles['withdrawal-claims']},runtime:{status:'VERIFIED_LISTED_RUNTIME_ONLY',chainId:'8453',
  contractSetDigest:'a'.repeat(64),blockHash:id('synthetic finalized block'),blockNumber:'10',blockTimestamp:String(Date.parse('2026-11-28T21:40:00Z')/1000),
- contracts:Object.entries(roles).map(([role,address])=>({role,address}))},approvalSetDigest:id('synthetic activation')};
+ contracts:Object.entries(roles).map(([role,address])=>({role,address,runtimeSha256:sha256('0x6000').slice(2)}))},approvalSetDigest:id('synthetic activation')};
 const batchAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const tokenAbi=new Interface(['function approve(address,uint256)','function transfer(address,uint256)']);
 const controllerAbi=new Interface(['function purchase(bytes32,uint256,uint256,uint256)']);
@@ -187,7 +188,7 @@ test('fresh simulation uses the exact authorized wallet call and rejects stale, 
   userOperation:{...userOperation,callData:'0x34fcd5be00'}},()=>assert.fail('contacted provider for unapproved call')),/call differs from quoted digest/i);
 });
 
-test('signed operation verifies separate treasury, gas consent and execution signatures for the exact held quote',()=>{
+test('signed operation verifies separate signatures and canonical nonce, owner and paymaster state',async()=>{
  const f=fixture(),{quote,action}=quoteBaseWalletAction(f);
  const customer=new Wallet('0x'+'5a'.repeat(32)),signer=new Wallet('0x'+'6a'.repeat(32));
  const authorization={wallet:owner,owner:customer.address.toLowerCase(),ownerRevision:'2',ownerKind:'EOA',
@@ -195,7 +196,7 @@ test('signed operation verifies separate treasury, gas consent and execution sig
  const operation={sender:owner,nonce:'9',initCode:'0x',callData:action.callData,
   accountGasLimits:'0x'+(400000n).toString(16).padStart(32,'0')+(300000n).toString(16).padStart(32,'0'),
   preVerificationGas:'50000',gasFees:'0x'+(100000n).toString(16).padStart(32,'0')+(1000000n).toString(16).padStart(32,'0'),
-  paymasterAndData:roles.paymaster+'0'.repeat(64),signature:'0x'};
+  paymasterAndData:roles.paymaster+(100000n).toString(16).padStart(32,'0')+(50000n).toString(16).padStart(32,'0'),signature:'0x'};
  const reservation={quote,reserveReceipt:{sequence:'1',requestHash:'b'.repeat(64),eventHash:'c'.repeat(64)}};
  const material=prepareReservedBaseWalletPermit(f,reservation,operation,authorization.paymasterRevision);
  const userConsent=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,material.digest)).serialized;
@@ -222,4 +223,41 @@ test('signed operation verifies separate treasury, gas consent and execution sig
   {authorization:{...authorization,ownerKind:'ERC1271'}},
  ])assert.throws(()=>verify({...args,...changed}),/authority|authorities|permit bytes/);
  assert.throws(()=>verifySignedBaseWalletOperation(args,()=>Date.parse(quote.expiresAt)),/expired/);
+ const bindings={...args,clock:()=>Date.parse(now),expectedWalletRuntimeHash:keccak256('0x6000'),
+  first:{sourceId:'one',endpoint:'https://one.example'},second:{sourceId:'two',endpoint:'https://two.example'}};
+ const block={number:'0x15',hash:id('live-admission fixture checkpoint'),timestamp:'0x'+BigInt(Date.parse(now)/1000).toString(16)};
+ const views=new Interface(['function owner() view returns (address)','function ownerRevision() view returns (uint256)',
+  'function pendingRecovery() view returns (address,uint48,bytes32)','function entryPoint() view returns (address)',
+  'function paymaster() view returns (address)','function revision() view returns (uint64)',
+  'function reservationSigner() view returns (address)','function executionEnabled() view returns (bool)',
+  'function usedReservations(bytes32) view returns (bool)','function getNonce(address,uint192) view returns (uint256)',
+  'function balanceOf(address) view returns (uint256)']);
+ const transport=changes=>({
+  makeSimulationReader(){return {chain:async()=>'0x2105',block:async()=>block,walletCode:async()=>'0x6000',simulate:async()=>'0x'};},
+  makeStateReader(config){return {sourceId:config.sourceId,async request(method,params){
+   if(method==='eth_chainId')return '0x2105';
+   if(method==='eth_getBlockByNumber')return block;
+   assert.deepEqual(params[1],{blockHash:block.hash,requireCanonical:true});
+   if(method==='eth_getCode')return [authorization.owner,authorization.treasurySigner].includes(params[0])?
+    (changes.code??'0x'):'0x6000';
+   assert.equal(method,'eth_call');
+   const decoded=views.parseTransaction({data:params[0].data});
+   const values={owner:[authorization.owner],ownerRevision:[2n],pendingRecovery:[address(0),0n,'0x'+'0'.repeat(64)],
+    entryPoint:[entryPoint],paymaster:[roles.paymaster],revision:[1n],reservationSigner:[authorization.treasurySigner],
+    executionEnabled:[true],usedReservations:[false],getNonce:[9n],balanceOf:[900_000_000_000n],...changes.values};
+   if(decoded.name==='usedReservations')assert.equal(decoded.args[0],proof.reservationId);
+   if(decoded.name==='getNonce')assert.deepEqual([decoded.args[0].toLowerCase(),decoded.args[1]],[owner,0n]);
+   return views.encodeFunctionResult(decoded.name,values[decoded.name]);
+  }};}
+ });
+ const ready=await verifyBaseWalletReadyForBundlerCheck(bindings,transport({}));
+ assert.equal(ready.requiredPrefundWei,'900000000000');
+ assert.equal(ready.userOperationHash,hash);
+ assert.equal(ready.status,'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET');
+ assert.equal(ready.bundlerAdmissionVerified,false);
+ for(const [values,error] of [[{getNonce:[10n]},/nonce/],[{balanceOf:[899_999_999_999n]},/prefund/],
+  [{usedReservations:[true]},/reservation/],[{executionEnabled:[false]},/paymaster binding/],
+  [{ownerRevision:[3n]},/owner, revision/],[{pendingRecovery:[address(13),19n,id('new proposal')]},/recovery/]])
+  await assert.rejects(verifyBaseWalletReadyForBundlerCheck(bindings,transport({values})),error);
+ await assert.rejects(verifyBaseWalletReadyForBundlerCheck(bindings,transport({code:'0x6000'})),/signer type/);
 });

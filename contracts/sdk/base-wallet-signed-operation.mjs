@@ -60,6 +60,7 @@ export function verifySignedBaseWalletOperation({quoteInput,reservation,operatio
  compactSignature(operation.signature,baseAccountAuthorizationHash(sender,ownerRevision,userOperationHash),owner);
  const facts={chainId:'8453',entryPoint:baseEntryPoint,sender,quoteDigest:reservation.quote.digest,
   operationDigest:material.value.operationDigest,userOperationHash,ownerRevision,paymasterRevision,
+  reservationId:material.permit.reservationId,validAfter:material.permit.validAfter,validUntil:material.permit.validUntil,
   signedEnvelopeDigest:gasDigest(scoped.map(key=>operation[key])),callDigest:sha256(operation.callData).slice(2)};
  return {...facts,status:'EXACT_BASE_USER_OPERATION_SIGNATURES_VERIFIED_OFFLINE',
   entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false};
