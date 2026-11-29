@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createBlock } from '@ethereumjs/block';
-import { Interface, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
+import { Interface, Transaction, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
 import { prepareInactiveBaseDeployment } from '../scripts/prepare-base-inactive-deployment.mjs';
 import { prepareBaseWalletFactory } from '../scripts/prepare-base-wallet-factory.mjs';
 import { verifyBaseDeploymentPreflight } from '../scripts/verify-base-deployment-preflight.mjs';
+import { baseDeploymentPermitBytes,prepareAuthorizedBaseDeployment } from '../scripts/prepare-base-deployment-authorization.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -161,14 +162,59 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal(Object.keys(preflight.predictedVacantAddresses).length,13);
  assert.equal(preflight.authorizationVerified,false);
  assert.equal(preflight.productionProvidersQualified,false);
+ const clock=()=>Number(f.time())*1000;
+ const rehearsalBytes=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',originalPlanSha256:sha(planBytes),
+  creations:plan.steps.map(step=>({role:step.role,initCodeHash:step.initCodeHash,gasUsed:'10000000'}))}));
+ const financial=generateKeyPairSync('ed25519'),signerId='isolated-deployment-owner';
+ const trustBytes=Buffer.from(JSON.stringify([{id:signerId,roles:['financial'],revoked:false,
+  publicKeyPem:financial.publicKey.export({type:'spki',format:'pem'}).toString()}]));
+ const permitData={schemaVersion:1,purpose:'BASE_INACTIVE_CONTRACT_CREATIONS',chainId:'8453',
+  originalPlanSha256:sha(planBytes),externalContractSetDigest:sha(externalRuntimeManifest),releaseDigest:plan.releaseDigest,
+  trustDigest:sha(trustBytes),rehearsalDigest:sha(rehearsalBytes),authorizationId:'c'.repeat(64),
+  signerId,issuedAtMs:clock()-1,expiresAtMs:clock()+120000,maximumTotalFeeWei:'2000000000',
+  fees:plan.steps.map(step=>({role:step.role,gasLimit:'25000000',maxFeePerGasWei:'10',maxPriorityFeePerGasWei:'2',
+   maximumL1FeeWei:'100',maximumOperatorFeeWei:'100'}))};
+ const signPermit=payload=>({payload,signature:sign(null,baseDeploymentPermitBytes(payload),financial.privateKey).toString('base64')});
+ const resources=(sourceId,drift)=>({state:preReader(sourceId),
+  balance:{sourceId,async request(method,params){
+   assert.equal(method,'eth_getBalance');
+   assert.deepEqual(params,[f.sender,{blockHash:preBlock,requireCanonical:true}]);
+   return quantity(drift==='balance'?1n:10n**18n);
+  }},
+  fees:{sourceId,async request(method,params){
+   if(method==='eth_chainId')return '0x2105';
+   if(method==='eth_getBlockByNumber')return {number:'0x1',hash:preBlock,timestamp:quantity(f.time()),baseFeePerGas:'0x1'};
+   assert.equal(method,'eth_call');
+   return '0x'+(drift==='price'?'ff':'02').padStart(64,'0');
+  }}});
+ const authorizationInput={...preInput,clock,rehearsalBytes,trustBytes,expectedTrustDigest:sha(trustBytes),
+  permit:signPermit(permitData),first:resources('first'),second:resources('second')};
+ await assert.rejects(prepareAuthorizedBaseDeployment({...authorizationInput,
+  permit:signPermit({...permitData,maximumTotalFeeWei:'100'})}),/fee ceilings exceed/);
+ await assert.rejects(prepareAuthorizedBaseDeployment({...authorizationInput,permit:signPermit({...permitData,expiresAtMs:clock()})}),
+  /exact inactive deployment spend authorization/);
+ await assert.rejects(prepareAuthorizedBaseDeployment({...authorizationInput,rehearsalBytes:Buffer.from('altered')}),/rehearsal differs/);
+ await assert.rejects(prepareAuthorizedBaseDeployment({...authorizationInput,second:resources('second','balance')}),/sender funding/);
+ await assert.rejects(prepareAuthorizedBaseDeployment({...authorizationInput,first:resources('first','price'),second:resources('second','price')}),
+  /prices exceed/);
+ const authorized=await prepareAuthorizedBaseDeployment(authorizationInput);
+ assert.equal(authorized.transactions.length,7);
+ assert.equal(authorized.signed,false);
+ assert.equal(authorized.onchainAllInFeeCap,false);
  const deployed=new Map();
  for(const [index,step] of plan.steps.entries()){
   assert.equal(step.nonce,String(starting+BigInt(index)));
   assert.equal(step.value,'0');
   assert.equal(step.to,null);
   assert.equal(step.initCodeHash,keccak256(step.data));
+  const unsigned=Transaction.from(authorized.transactions[index].unsignedType2);
+  assert.equal(unsigned.data,step.data);
+  assert.equal(unsigned.chainId,8453n);
+  assert.equal(unsigned.nonce,Number(step.nonce));
+  assert.equal(unsigned.signature,null);
   const result=await f.transact(step.data);
   ok(result);
+  assert.ok(result.totalGasSpent<=BigInt(permitData.fees[index].gasLimit));
   assert.equal(result.createdAddress.toString(),step.predictedAddress);
   deployed.set(step.role,child(step.predictedAddress,step.source,step.contract));
  }

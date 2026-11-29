@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { baseNativeUsdc, circleImplementationSlot, HttpsBaseLaunchReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+import { baseNativeUsdc, circleImplementationSlot, HttpsBaseDeploymentBalanceReader, HttpsBaseLaunchReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+
+test('deployment funding reader permits only the exact sender at a canonical block',async()=>{
+ const sender='0x'+'1'.repeat(40),pin={blockHash:'0x'+'a'.repeat(64),requireCanonical:true};
+ let calls=0;
+ const reader=new HttpsBaseDeploymentBalanceReader({sourceId:'read-only',endpoint:'https://rpc.example.invalid'},sender,async (_url,init)=>{
+  calls++;
+  assert.deepEqual(JSON.parse(String(init?.body)),{jsonrpc:'2.0',id:1,method:'eth_getBalance',params:[sender,pin]});
+  return Response.json({jsonrpc:'2.0',id:1,result:'0x1'});
+ });
+ assert.equal(await reader.request('eth_getBalance',[sender,pin]),'0x1');
+ await assert.rejects(reader.request('eth_getBalance',[sender,'pending']),/Unsupported/);
+ await assert.rejects(reader.request('eth_getBalance',['0x'+'2'.repeat(40),pin]),/Unsupported/);
+ assert.equal(calls,1);
+});
 
 test('launch storage RPC reads only the canonical native USDC implementation slot',async()=>{
  const pin={blockHash:'0x'+'c'.repeat(64),requireCanonical:true};

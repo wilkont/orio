@@ -7,6 +7,7 @@ type ReserveMethod='eth_chainId'|'eth_getBlockByNumber'|'eth_getCode'|'eth_call'
 type AutonomousMethod=Parameters<AutonomousReader['request']>[0];
 type TreasuryMethod=ReserveMethod|Method|'eth_getTransactionCount'|'eth_getTransactionByHash';
 type CustodyMethod=ReserveMethod|'eth_getStorageAt';
+type BalanceMethod='eth_getBalance';
 export const baseNativeUsdc='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 export const circleImplementationSlot='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
 export interface ReserveReader {
@@ -53,8 +54,9 @@ class ReadOnlyHttpsRpc {
     this.fetch = fetchImplementation;
   }
 
-  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod | CustodyMethod, params: unknown[], feeObservation=false,
-    pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string},baseCustody=false): Promise<unknown> {
+  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod | CustodyMethod | BalanceMethod, params: unknown[], feeObservation=false,
+    pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string},baseCustody=false,
+    balanceAddress?:string): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -71,6 +73,7 @@ class ReadOnlyHttpsRpc {
     const code=method==='eth_getCode'&&params.length===2&&target(params[0])&&pinned(params[1]);
     const nonce=method==='eth_getTransactionCount'&&treasury&&params.length===2&&params[0]===treasury.sender&&
       (pinned(params[1])||params[1]==='pending');
+    const balance=method==='eth_getBalance'&&balanceAddress&&params.length===2&&params[0]===balanceAddress&&pinned(params[1]);
     const transaction=method==='eth_getTransactionByHash'&&treasury?.transactionHash&&params.length===1&&params[0]===treasury.transactionHash;
     const implementation=method==='eth_getStorageAt'&&baseCustody&&params.length===3&&params[0]===baseNativeUsdc&&
      params[1]===circleImplementationSlot&&pinned(params[2]);
@@ -89,7 +92,7 @@ class ReadOnlyHttpsRpc {
       Array.isArray(filter.address)&&filter.address.length===3&&filter.address.every(target)&&new Set(filter.address).size===3&&
       Array.isArray(filter.topics)&&filter.topics.length===1&&Array.isArray(filter.topics[0])&&filter.topics[0].length===3&&
       filter.topics[0].every((t:unknown)=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t));
-    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation)
+    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation && !balance)
       throw new Error('Unsupported read-only chain RPC request');
     try {
       const response = await this.fetch(this.endpoint, {
@@ -126,6 +129,23 @@ class ReadOnlyHttpsRpc {
       throw new Error('Chain RPC request failed');
     }
   }
+}
+
+/** Read one declared funding address at a canonical checkpoint; no pending balance or writes. */
+export class HttpsBaseDeploymentBalanceReader {
+ readonly sourceId:string;
+ private readonly transport:ReadOnlyHttpsRpc;
+ private readonly address:string;
+ constructor(configuration:ChainRpcConfiguration,address:string,fetchImplementation:typeof fetch=fetch){
+  if(!/^0x[0-9a-f]{40}(?![\s\S])/.test(address)||BigInt(address)===0n)throw Error('Invalid deployment balance address');
+  this.address=address;
+  this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+  this.sourceId=this.transport.sourceId;
+ }
+ async request(method:BalanceMethod,params:unknown[]):Promise<unknown>{
+  if(method!=='eth_getBalance')throw Error('Unsupported deployment balance request');
+  return this.transport.request(method,params,false,undefined,false,undefined,false,this.address);
+ }
 }
 
 /** One ABI-shaped TimelockController hashOperation read for the fixed launch call. */

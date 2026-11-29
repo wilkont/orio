@@ -79,17 +79,15 @@ export async function verifyBaseDeploymentPreflight(input){
   productionProvidersQualified:false,submitted:false,financialExecutionEnabled:false};
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- try{
-  const [plan,expectedPlanDigest,manifest,externalContractSetDigest,output]=process.argv.slice(2);
-  if(process.argv.length!==7||!output?.endsWith('.json'))throw Error('Invalid argument count');
-  const [planBytes,externalRuntimeManifest]=await Promise.all([boundedFile(plan,1_048_576),boundedFile(manifest,65_536)]);
-  const input={planBytes,expectedPlanDigest,externalRuntimeManifest,externalContractSetDigest};
-  const {sender,future}=readScope(input);
-  const source=slot=>{
-   const endpoint=process.env['ORIO_RUNTIME_RPC_'+slot],sourceId=new URL(endpoint).hostname;
-   const headers=parseRpcHeaders(process.env['ORIO_RUNTIME_RPC_'+slot+'_HEADERS']);
-   const config={sourceId,endpoint,...(headers?{headers}:{})};
+export function baseDeploymentProviderConfig(slot){
+ const endpoint=process.env['ORIO_RUNTIME_RPC_'+slot],sourceId=new URL(endpoint).hostname;
+ const headers=parseRpcHeaders(process.env['ORIO_RUNTIME_RPC_'+slot+'_HEADERS']);
+ return {sourceId,endpoint,...(headers?{headers}:{})};
+}
+
+export function baseDeploymentReadOnlySource(input,config){
+   const {sender,future}=readScope(input);
+   const {sourceId}=config;
    const nonceReaders=new Map([sender,...future.values()].map(address=>[address,new HttpsBaseTreasuryReader(config,{sender:address})]));
    const custody=new HttpsBaseReserveCustodyReader(config);
    return {sourceId,request(method,params){
@@ -100,7 +98,15 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     }
     return custody.request(method,params);
    }};
-  };
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+ try{
+  const [plan,expectedPlanDigest,manifest,externalContractSetDigest,output]=process.argv.slice(2);
+  if(process.argv.length!==7||!output?.endsWith('.json'))throw Error('Invalid argument count');
+  const [planBytes,externalRuntimeManifest]=await Promise.all([boundedFile(plan,1_048_576),boundedFile(manifest,65_536)]);
+  const input={planBytes,expectedPlanDigest,externalRuntimeManifest,externalContractSetDigest};
+  const source=slot=>baseDeploymentReadOnlySource(input,baseDeploymentProviderConfig(slot));
   const result=await verifyBaseDeploymentPreflight({...input,first:source('FIRST'),second:source('SECOND')});
   await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
   console.log('Wrote one read-only Base deployment preflight; no authorization or transaction created.');
