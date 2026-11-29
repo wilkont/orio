@@ -332,3 +332,72 @@ test('scoped company ETH credit records deposit and fee once, and does not touch
   }finally{await root.end();}
  }
 });
+
+test('rotation opening ties the exact first company deposit to one all-ETH journal without touching customer accounts',
+ {skip:!process.env.ORIO_TEST_CONTAINER},async()=>{
+ const url=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank'),container=process.env.ORIO_TEST_CONTAINER??'';
+ const docker=(...args:string[])=>execFileSync('docker',args,{encoding:'utf8'}).trim();
+ const db='orio_base_treasury_qualification',login='orio_base_treasury_credit_worker',runtime='orio_local_treasury_test_runtime';
+ if(!/^orio-control-test-[a-f0-9-]{36}$/.test(container)||url.hostname!=='127.0.0.1'||url.pathname!=='/orio_test'||
+    docker('port',container,'5432')!==url.host||
+    docker('inspect','--format','{{range .Mounts}}{{.Type}} {{.Destination}}{{end}}',container)!=='tmpfs /var/lib/postgresql/data')
+  throw Error('Use isolated PostgreSQL container');
+ const root=new Pool({connectionString:url.href});
+ let made=false,admin:Pool|undefined,worker:Pool|undefined;
+ try{
+  await root.query('CREATE DATABASE '+db);made=true;
+  const local=new URL(url);local.pathname='/'+db;
+  admin=new Pool({connectionString:local.href});
+  const migrations=new URL('../migrations/',import.meta.url);
+  for(const f of(await readdir(migrations)).filter(f=>/^\d{3}_.+\.sql$/.test(f)).sort())
+   await admin.query((await readFile(new URL(f,migrations),'utf8')).replaceAll('orio_ledger_runtime',runtime));
+  await admin.query(await readFile(new URL('../pending-migrations/027_base_company_treasury_local_credit.sql',import.meta.url),'utf8'));
+  await admin.query(`CREATE ROLE ${login} LOGIN PASSWORD 'disposable-company-gas-credit-fixture';
+   GRANT orio_base_treasury_credit TO ${login}; REVOKE CONNECT,TEMPORARY ON DATABASE ${db} FROM PUBLIC;
+   GRANT CONNECT ON DATABASE ${db} TO ${login}`);
+  const scoped=new URL(local);scoped.username=login;scoped.password='disposable-company-gas-credit-fixture';
+  worker=new Pool({connectionString:scoped.href,max:2});
+  const ledger=new ControlLedger(admin),customerAsset='erc20:8453:fixture-usdc';
+  const prepaid=gasAccounts({ownerRef:'rotation-fixture-user',paymentAsset:customerAsset,chainId:'8453',transactionId:'rotation-fixture'}).prepaid;
+  const customer=[{id:'fixture_rotation_reserve_cash',normalSide:'debit' as const,units:'50'},
+   {id:'fixture_rotation_backing',normalSide:'credit' as const,units:'50'},
+   {id:'fixture_rotation_prepay_cash',normalSide:'debit' as const,units:'9'},{id:prepaid,normalSide:'credit' as const,units:'9'}];
+  for(const {id,normalSide} of customer)await ledger.createAccount({id,asset:customerAsset,normalSide,allowNegative:false});
+  await ledger.post({idempotencyKey:'rotation-fixture-opening',externalRef:'rotation-fixture-opening',
+   description:'Synthetic unrelated customer ledger assets',postings:customer.map(({id,normalSide,units})=>({accountId:id,side:normalSide,units}))});
+  const input={...fixture({rotation:true,currentDeposit:1000}),transactionHash:txHash,logIndex:'4'};
+  const {command:c}=await prepareBaseCompanyGasAccounting(input),owner=await admin.connect();
+  try{
+   await assert.rejects(reconcileLocalBaseGasTreasuryOpening(owner,input),/exact company gas credit/);
+   await admin.query('INSERT INTO orio_gas.base_company_credit_commands VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+    [c.login,c.authorizationId,c.authorizationDigest,c.receiptRef,c.evidenceDigest,c.depositWei,c.depositBeforeWei,
+     c.depositAfterWei,c.executionFeeWei,c.l1FeeWei,c.operatorFeeWei]);
+   const run=()=>worker!.query('SELECT orio_gas.apply_bound_base_company_credit() AS receipt').then(r=>r.rows[0].receipt);
+   const [a,b]=await Promise.all([run(),run()]);assert.deepEqual(a,b);
+   const report=await reconcileLocalBaseGasTreasuryOpening(owner,input);
+   assert.equal(report.availableWei,'1000');assert.equal(report.companyNetworkFeeWei,'60610');
+   assert.equal(report.rotationOpening?.openingSha256,input.rotationOpening?.sha256);
+   assert.equal(report.rotationOpening?.localLedgerReconciled,true);assert.equal(report.rotationOpening?.hostedLedgerReconciled,false);
+   assert.equal(report.productionEvidence,false);assert.deepEqual(await reconcileLocalBaseGasTreasuryOpening(owner,input),report);
+   const balances=new Map((await ledger.balances()).map(row=>[row.id,row.units]));
+   for(const account of customer)assert.equal(balances.get(account.id),account.units);
+   await ledger.createAccount({id:'rotation_fixture_extra_eth',asset:'native:8453:ETH',normalSide:'debit',allowNegative:false});
+   await ledger.post({idempotencyKey:'rotation-extra-company-capital',externalRef:'rotation-extra-company-capital',
+    description:'Simulated unrelated native company credit',postings:[
+     {accountId:'rotation_fixture_extra_eth',side:'debit',units:'1'},
+     {accountId:'gas_company_contributed_capital_8453',side:'credit',units:'1'}]});
+   await assert.rejects(reconcileLocalBaseGasTreasuryOpening(owner,input),/first-deposit company capital/);
+  }finally{owner.release();}
+ }finally{
+  await Promise.all([worker?.end(),admin?.end()]);
+  try{
+   if(made){
+    for(let i=0;;i++){
+     try{await root.query('DROP DATABASE '+db);break;}
+     catch(error){if((error as {code?:string}).code!=='55006'||i===9)throw error;await setTimeout(100);}
+    }
+    await root.query('DROP ROLE IF EXISTS '+login+',orio_base_treasury_credit,'+runtime);
+   }
+  }finally{await root.end();}
+ }
+});
