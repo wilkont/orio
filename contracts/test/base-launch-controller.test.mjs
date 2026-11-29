@@ -534,6 +534,78 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  });
 });
 
+test('Base retains the exact one-atom appreciation through funded full redemption and zero-supply reopening',async()=>{
+ const f=await createFixture(artifacts,8453,'base-launch');
+ const holder=new Wallet(bytesToHex(f.key)),residualHolder=new Wallet(bytesToHex(f.outsiderKey));
+ const [a,b]=[await fakeFeed(f),await fakeFeed(f)];
+ const tokenFile='test/AutonomousFixtures.sol',tokenName='AutonomousTestAsset';
+ await f.vm.stateManager.putCode(createAddressFromString(masterAddress),
+  hexToBytes('0x'+artifacts[tokenFile][tokenName].evm.deployedBytecode.object));
+ const controller=await f.deploy(factoryFile,factoryName,launchArgs(a,b,holder.address,f.authority.address));
+ const master=child(masterAddress,tokenFile,tokenName);
+ const currency=child((await f.read(controller,'currency'))[0],'src/ORIOCurrency.sol','ORIOCurrency');
+ const vault=child((await f.read(controller,'vault'))[0],'src/ORIOReserveVault.sol','ORIOReserveVault');
+ const payouts=child((await f.read(controller,'payouts'))[0],'src/ORIOWithdrawalClaims.sol','ORIOWithdrawalClaims');
+ const read=async(contract,method,args=[]) => (await f.read(contract,method,args))[0];
+ const version=()=>read(controller,'stateVersion');
+ const price=()=>read(controller,'referencePriceUsd36');
+ const company=()=>read(vault,'companyFees',[masterAddress]);
+ const supply=()=>read(currency,'totalSupply');
+ const reserve=()=>read(vault,'reserveUnits');
+ const usd=10n**36n,microUsd54=10n**48n;
+ const verifyConservation=async()=>{
+  assert.equal(await reserve()*microUsd54,await supply()*await price()+await read(controller,'roundingUsd54'));
+  assert.equal(await read(master,'balanceOf',[vault.address]),await reserve()+await company());
+  assert.equal(await read(master,'balanceOf',[payouts.address]),await read(payouts,'totalOwed'));
+ };
+ ok(await f.govern(controller,'activateIssuance',[id('disconnected residual test'),f.time()+300n]));
+ ok(await f.call(master,'mintFixture',[holder.address,1_010_000_000n]));
+ ok(await f.call(master,'approve',[vault.address,1_010_000_000n]));
+ ok(await f.call(controller,'purchase',[id('initial residual purchase'),0,1_000_000_000n,1]));
+ assert.equal(await supply(),990n*10n**18n);
+ ok(await f.call(currency,'transfer',[residualHolder.address,1n]));
+ async function redeem(wallet,atoms,nonce,payout){
+  const epochId=await read(controller,'currentEpochId');
+  const close=await read(controller,'origin')+epochId*60n;
+  const request={requestId:id('residual test '+wallet.address+' '+nonce),epochId,owner:wallet.address,recipient:wallet.address,
+   atoms,minimumPayout:payout,nonce,deadline:close+120n};
+  const sig=wallet.signingKey.sign(await read(controller,'withdrawalHash',[request])).serialized;
+  ok(await f.call(controller,'enqueue',[request,sig],f.outsiderKey));
+  f.setTime(close);
+  const settlement=await f.call(controller,'settleEpoch',[],f.outsiderKey);ok(settlement);
+  return f.logs(settlement,controller).find(log=>log.name==='WithdrawalAllocation').args;
+ }
+ const allocation=await redeem(holder,await supply()-1n,1n,980_099_999n);
+ assert.deepEqual([allocation.payout,allocation.fee,allocation.company],[980_099_999n,9_900_000n,1_980_000n]);
+ const retainedPrice=usd+7_920_000n*microUsd54;
+ assert.equal(await price(),retainedPrice);
+ assert.equal(await supply(),1n);
+ assert.equal(await reserve(),7_920_001n);
+ await verifyConservation();
+ const last=await redeem(residualHolder,1n,1n,7_840_799n);
+ assert.deepEqual([last.payout,last.fee,last.company],[7_840_799n,79_201n,79_201n]);
+ assert.equal(await supply(),0n);
+ assert.equal(await reserve(),1n);
+ assert.equal(await read(controller,'phase'),2n);
+ const reopening=id('reopening at retained price');
+ rejected(await f.call(controller,'purchase',[reopening,await version(),10_000_000n,1]));
+ await verifyConservation();
+ ok(await f.call(controller,'reconcileZeroSupply',[],f.outsiderKey));
+ assert.equal(await read(controller,'phase'),3n);
+ assert.equal(await price(),retainedPrice);
+ rejected(await f.call(controller,'purchase',[reopening,await version(),8_000_001n,1]));
+ ok(await f.call(controller,'purchase',[reopening,await version(),8_000_002n,1]));
+ assert.equal(await supply(),1n);
+ assert.equal(await price(),retainedPrice);
+ assert.equal(await company(),12_139_202n);
+ assert.equal(await read(payouts,'totalOwed'),987_940_798n);
+ await verifyConservation();
+ ok(await f.call(payouts,'claimFor',[holder.address],f.outsiderKey));
+ ok(await f.call(payouts,'claimFor',[residualHolder.address],f.outsiderKey));
+ assert.equal(await read(payouts,'totalOwed'),0n);
+ await verifyConservation();
+});
+
 test('Base launch controller refuses a qualification chain',async()=>{
  const f=await createFixture(artifacts,84532),[a,b]=[await fakeFeed(f),await fakeFeed(f)];
  await assert.rejects(f.deploy(factoryFile,factoryName,launchArgs(a,b,f.sender,f.authority.address)),/deployment/);
