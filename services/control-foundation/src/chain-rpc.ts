@@ -56,7 +56,8 @@ class ReadOnlyHttpsRpc {
 
   async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod | CustodyMethod | BalanceMethod, params: unknown[], feeObservation=false,
     pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string},baseCustody=false,
-    balanceAddress?:string, simulation?:{from:string;to:string;data:string;gas:string}, scopedSearch?:object): Promise<unknown> {
+    balanceAddress?:string, simulation?:{from:string;data:string;gas:string;to:string}|{from:string;data:string;gas:string;value:'0x0'},
+    scopedSearch?:object): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -179,6 +180,26 @@ export class HttpsBaseWalletSimulationReader {
   walletCode(blockHash:string){return this.#rpc.request('eth_getCode',[this.#call.to,{blockHash,requireCanonical:true}]);}
   simulate(blockHash:string){return this.#rpc.request('eth_call',[this.#call,{blockHash,requireCanonical:true}],false,undefined,false,
     undefined,false,undefined,this.#call);}
+}
+
+/** Simulate one exact zero-value direct CREATE; never accept caller RPC parameters. */
+export class HttpsBaseRotationCreationReader {
+  readonly #rpc:ReadOnlyHttpsRpc;
+  readonly #call:Readonly<{from:string;data:string;gas:string;value:'0x0'}>;
+  constructor(configuration:ChainRpcConfiguration,action:{sender:string;initCode:string;gasLimit:string},
+    fetchImplementation:typeof fetch=fetch){
+    const {sender,initCode,gasLimit}=action;
+    if(typeof sender!=='string'||!/^0x[0-9a-f]{40}(?![\s\S])/.test(sender)||BigInt(sender)===0n||
+       typeof initCode!=='string'||initCode.length>98_306||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(initCode)||
+       typeof gasLimit!=='string'||!/^[1-9][0-9]{0,7}(?![\s\S])/.test(gasLimit)||BigInt(gasLimit)>16_777_216n)
+      throw Error('Invalid exact rotation creation simulation scope');
+    this.#rpc=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+    this.#call=Object.freeze({from:sender,data:initCode,gas:'0x'+BigInt(gasLimit).toString(16),value:'0x0'});
+  }
+  simulate(blockHash:string){
+    return this.#rpc.request('eth_call',[this.#call,{blockHash,requireCanonical:true}],false,undefined,false,
+      undefined,false,undefined,this.#call);
+  }
 }
 
 /** Read one declared funding address at a canonical checkpoint; no pending balance or writes. */

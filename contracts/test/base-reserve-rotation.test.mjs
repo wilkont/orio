@@ -140,11 +140,12 @@ test('rotation controller conserves price, supply and funded old claims through 
  const openingBlockHash=id('pre-rotation deployment block'),openingTime=f.time();
  const openingPin={blockHash:openingBlockHash,requireCanonical:true};
  const asHex=n=>'0x'+BigInt(n).toString(16);
+ const gasLimit='16000000';
  const word=address=>'0x'+address.slice(2).padStart(64,'0');
  const priceWord=(updated,answer=100_000_000n)=>a.api.encodeFunctionResult('latestRoundData',[1n,answer,updated,updated,1n]);
- const preReader=(sourceId,drift={})=>{
+ const preReader=(sourceId,drift={},limit=gasLimit)=>{
   let pending=0;
-  return rotationPreflightReader(handoffBytes,handoffSha256,{sourceId,endpoint:'https://qualification.invalid'},async(_url,options)=>{
+  return rotationPreflightReader(handoffBytes,handoffSha256,limit,{sourceId,endpoint:'https://qualification.invalid'},async(_url,options)=>{
    const {method,params}=JSON.parse(options.body);
    const body=result=>Response.json({jsonrpc:'2.0',id:1,result});
    if(method==='eth_chainId')return body('0x2105');
@@ -161,6 +162,25 @@ test('rotation controller conserves price, supply and funded old claims through 
     return body(word(drift.pointer??implementation.address));
    }
    assert.equal(method,'eth_call');
+   if(!Object.hasOwn(params[0],'to')){
+    assert.equal(params.length,2);
+    assert.deepEqual(params[0],{from:f.sender,data:handoff.initCode,gas:asHex(limit),value:'0x0'});
+    const result=requests.then(async()=>{
+     await f.vm.stateManager.checkpoint();
+     try{
+      const receipt=await f.transact(params[0].data,undefined,f.key,0n,BigInt(params[0].gas));
+      ok(receipt);assert.equal(receipt.createdAddress.toString(),handoff.controller);
+      const runtime=await code(handoff.controller);
+      if(drift.runtime)return '0x'+(runtime.slice(2,4)==='00'?'01':'00')+runtime.slice(4);
+      if(drift.immutable){
+       const prefix=2+2*handoff.controllerRuntime.slots.origin[0];
+       return runtime.slice(0,prefix)+'00'.repeat(32)+runtime.slice(prefix+64);
+      }
+      return runtime;
+     }finally{await f.vm.stateManager.revert();}
+    });
+    requests=result.then(()=>{},()=>{});return body(await result);
+   }
    if(params[0].to===native&&params[0].data==='0x5c975abb')return body('0x'+(drift.paused?'1':'0').padStart(64,'0'));
    if(params[0].to===a.address&&params[0].data===a.api.encodeFunctionData('latestRoundData')){
     if(drift.stale)return body(priceWord(openingTime-301n));
@@ -170,13 +190,16 @@ test('rotation controller conserves price, supply and funded old claims through 
    return body(await vmCall(params));
   });
  };
- const preflight=(drift,nowSeconds=Number(openingTime))=>verifyBaseRotationPreflight({handoff:handoffBytes,handoffSha256,externalManifest,
-  first:preReader('first preflight fixture'),second:preReader('second preflight fixture',drift),nowSeconds});
+ const preflight=(drift,nowSeconds=Number(openingTime),limit=gasLimit)=>verifyBaseRotationPreflight({handoff:handoffBytes,handoffSha256,
+  externalManifest,gasLimit:limit,first:preReader('first preflight fixture',{},limit),
+  second:preReader('second preflight fixture',drift,limit),nowSeconds});
  const pre=await preflight();
  assert.equal(pre.status,'READ_ONLY_BASE_ROTATION_PREFLIGHT_MATCHED');
  assert.equal(pre.authorizationVerified,false);assert.equal(pre.financialExecutionEnabled,false);
  assert.equal(pre.predictedVacantAddresses.length,9);
  assert.equal(pre.observations.original.lowerUsd36,String(10n**36n));
+ assert.equal(pre.observations.creation.gasLimit,gasLimit);
+ assert.equal(await code(handoff.controller),'0x');
  await assert.rejects(preflight({occupied:handoff.newClaims.address}),/creation address is occupied/);
  await assert.rejects(preflight({pendingDrift:true}),/nonce changed during preflight/);
  await assert.rejects(preflight({pointer:next.address}),/USDC implementation/);
@@ -184,10 +207,15 @@ test('rotation controller conserves price, supply and funded old claims through 
  await assert.rejects(preflight({stale:true}),/stale rotation price source/);
  await assert.rejects(preflight({depeg:true}),/outside the issuance band/);
  await assert.rejects(preflight({disagreement:true}),/preflight sources disagree/);
+ await assert.rejects(preflight({runtime:true}),/runtime differs from compiler template/);
+ await assert.rejects(preflight({immutable:true}),/Unexpected rotation controller immutable: origin/);
+ await assert.rejects(preflight({},Number(openingTime),'100000'),/RPC/);
  await assert.rejects(preflight(undefined,Number(openingTime+300n)),/route expired/);
  assert.throws(()=>preReader('read-only preflight').request('eth_getTransactionCount',[next.address,openingPin]),/outside rotation preflight scope/);
+ assert.throws(()=>preReader('read-only preflight').simulateCreation(openingBlockHash,'15000000'),/gas ceiling differs/);
  await assert.rejects(preReader('read-only preflight').request('eth_sendRawTransaction',['0x01']),/Unsupported read-only/);
  await requests;
+ f.advance(1n);
  const deployment=await f.transact(handoff.initCode);ok(deployment);
  const ctl=reference(deployment.createdAddress.toString(),'src/ORIOBaseRotationController.sol','ORIOBaseRotationController');
  assert.equal(handoff.controller,ctl.address);
@@ -243,6 +271,8 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.equal(inactive.status,'BASE_ROTATION_DEPLOYMENT_OBSERVED_INACTIVE');
  assert.equal(inactive.financialExecutionEnabled,false);assert.equal(inactive.deploymentBlockHash,creationBlock);
  assert.equal(inactive.observedBlockHash,laterBlock);assert.deepEqual(inactive.newClaims,handoff.newClaims);
+ assert.equal(inactive.controllerRuntime.originIndependentRuntimeSha256,pre.observations.creation.originIndependentRuntimeSha256);
+ assert.notEqual(inactive.controllerRuntime.runtimeSha256,pre.observations.creation.runtimeSha256);
  const manifest=bytesOf(inactive.manifest);
  assert.equal(inactive.contractSetDigest,pinOf(manifest));
  await assert.rejects(observeDeployment({tx:{input:'0x01'}}),/creation bytes/);

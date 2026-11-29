@@ -4,8 +4,9 @@ import {Interface} from 'ethers';
 import {boundedFile} from './prepare-base-wallet-factory.mjs';
 import {baseDeploymentProviderConfig} from './verify-base-deployment-preflight.mjs';
 import {readPinnedRotationHandoff,verifyRotationExternalRuntime} from '../sdk/base-rotation-deployment.mjs';
+import {verifyBaseRotationControllerRuntime} from '../sdk/base-rotation-runtime.mjs';
 import {chainHash,chainObject,chainQuantity} from '../../services/control-foundation/src/chain-evidence.ts';
-import {baseNativeUsdc,circleImplementationSlot,HttpsBaseReserveCustodyReader,HttpsBaseTreasuryReader}
+import {baseNativeUsdc,circleImplementationSlot,HttpsBaseReserveCustodyReader,HttpsBaseRotationCreationReader,HttpsBaseTreasuryReader}
  from '../../services/control-foundation/src/chain-rpc.ts';
 
 const abi=new Interface(['function decimals() view returns(uint8)','function paused() view returns(bool)',
@@ -13,11 +14,15 @@ const abi=new Interface(['function decimals() view returns(uint8)','function pau
 const addresses=h=>[h.controller,...Object.values(h.children)];
 const usdLower=995n*10n**33n,usdUpper=1005n*10n**33n;
 
-export function rotationPreflightReader(handoff,handoffSha256,config,fetchImplementation){
+export function rotationPreflightReader(handoff,handoffSha256,gasLimit,config,fetchImplementation){
  const h=readPinnedRotationHandoff(handoff,handoffSha256),sender=h.deployer;
  const nonces=new Map([sender,...addresses(h)].map(address=>[address,new HttpsBaseTreasuryReader(config,{sender:address},fetchImplementation)]));
  const custody=new HttpsBaseReserveCustodyReader(config,fetchImplementation);
- return {sourceId:custody.sourceId,request(method,params){
+ const creation=new HttpsBaseRotationCreationReader(config,{sender,initCode:h.initCode,gasLimit},fetchImplementation);
+ return {sourceId:custody.sourceId,simulateCreation(blockHash,limit){
+  if(limit!==gasLimit)throw Error('Rotation creation gas ceiling differs from the scoped simulation');
+  return creation.simulate(blockHash);
+ },request(method,params){
   if(method==='eth_getTransactionCount'){
    const scoped=nonces.get(params[0]);
    if(!scoped||params[1]==='pending'&&params[0]!==sender)throw Error('Nonce request outside rotation preflight scope');
@@ -28,8 +33,10 @@ export function rotationPreflightReader(handoff,handoffSha256,config,fetchImplem
 }
 
 /** Read-only observation; the pending nonce is not a reservation. */
-export async function verifyBaseRotationPreflight({handoff,handoffSha256,externalManifest,first,second,nowSeconds}){
+export async function verifyBaseRotationPreflight({handoff,handoffSha256,externalManifest,gasLimit,first,second,nowSeconds}){
  const h=readPinnedRotationHandoff(handoff,handoffSha256),sender=h.deployer,expectedNonce=BigInt(h.nonce);
+ if(typeof gasLimit!=='string'||!/^[1-9][0-9]{0,7}(?![\s\S])/.test(gasLimit)||BigInt(gasLimit)>16_777_216n)
+  throw Error('Invalid rotation creation gas ceiling');
  const now=nowSeconds??Math.floor(Date.now()/1000);
  const {external,rolesByName}=await verifyRotationExternalRuntime(h,externalManifest,first,second,now);
  const pointer=rolesByName.get('master-implementation')?.address;
@@ -73,11 +80,13 @@ export async function verifyBaseRotationPreflight({handoff,handoffSha256,externa
    return {rounds,lowerUsd36:String(low)};
   };
   const [original,replacement]=await Promise.all([pair(h.initialSources),pair(h.replacement.sources)]);
+  const simulated=await reader.simulateCreation(external.blockHash,gasLimit);
+  const creation=verifyBaseRotationControllerRuntime(h,simulated,timestamp,secondaryDecimals[0]);
   if(await nonceAt(sender,'pending')!==expectedNonce)throw Error('Pending rotation nonce changed during preflight');
   const canonical=chainObject(await reader.request('eth_getBlockByNumber',['0x'+BigInt(external.blockNumber).toString(16),false]));
   if(chainHash(canonical.hash)!==external.blockHash||chainQuantity(canonical.number)!==BigInt(external.blockNumber)||
     chainQuantity(canonical.timestamp)!==timestamp)throw Error('Rotation preflight anchor changed');
-  return {original,replacement,replacementDecimals:String(secondaryDecimals[0])};
+  return {original,replacement,replacementDecimals:String(secondaryDecimals[0]),creation:{...creation,gasLimit,valueWei:'0'}};
  };
  const reads=await Promise.allSettled([read(first),read(second)]);
  for(const result of reads)if(result.status==='rejected')throw result.reason;
@@ -96,15 +105,15 @@ export async function verifyBaseRotationPreflight({handoff,handoffSha256,externa
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  try{
-  const [input,handoffSha256,manifest,output]=process.argv.slice(2);
-  if(process.argv.length!==6||!output?.endsWith('.json'))throw Error('Invalid argument count');
+  const [input,handoffSha256,manifest,gasLimit,output]=process.argv.slice(2);
+  if(process.argv.length!==7||!output?.endsWith('.json'))throw Error('Invalid argument count');
   const [handoff,externalManifest]=await Promise.all([boundedFile(input,128_000),boundedFile(manifest,65_536)]);
-  const reader=slot=>rotationPreflightReader(handoff,handoffSha256,baseDeploymentProviderConfig(slot));
-  const result=await verifyBaseRotationPreflight({handoff,handoffSha256,externalManifest,first:reader('FIRST'),second:reader('SECOND')});
+  const reader=slot=>rotationPreflightReader(handoff,handoffSha256,gasLimit,baseDeploymentProviderConfig(slot));
+  const result=await verifyBaseRotationPreflight({handoff,handoffSha256,externalManifest,gasLimit,first:reader('FIRST'),second:reader('SECOND')});
   await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
   console.log('Wrote one read-only Base rotation preflight; no authorization or transaction created.');
  }catch{
-  console.error('No rotation preflight written: verify handoff, dependencies, fresh price rounds, route expiry and exact nonce.');
+  console.error('No rotation preflight written: verify handoff, dependencies, price rounds, route expiry, nonce and creation simulation.');
   process.exitCode=1;
  }
 }

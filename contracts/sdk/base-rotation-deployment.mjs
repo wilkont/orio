@@ -2,6 +2,7 @@ import {getCreateAddress,Interface,keccak256,sha256} from 'ethers';
 import {chainAddress,chainHash,chainObject,chainQuantity,finalizedReceipt}
  from '../../services/control-foundation/src/chain-evidence.ts';
 import {verifyRuntimeContractEvidence} from '../../services/control-foundation/src/runtime-contract-evidence.ts';
+import {verifyBaseRotationControllerRuntime} from './base-rotation-runtime.mjs';
 
 const zero='0x'+'0'.repeat(64),master='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const roles={originalOracle:'original-oracle',currency:'currency',locks:'settlement-locks',reserveVault:'reserve-vault',
@@ -87,11 +88,13 @@ export async function observeInactiveBaseRotationDeployment({handoff,handoffSha2
     throw Error('Missing or malformed rotation deployment runtime');
    return value;
   };
+  let controllerBytes;
   const created=await Promise.all([['rotation-controller',h.controller],...Object.entries(roles).map(([key,role])=>[role,child[key]])]
    .map(async ([role,address])=>{
     const deployed=await code(address,deploymentPin),atHead=proof.blockHash===external.blockHash?deployed:await code(address,head);
     if(deployed!==atHead)throw Error('Rotation deployment runtime changed before readback');
     const runtimeSha256=hash(deployed);
+    if(role==='rotation-controller')controllerBytes=deployed;
     if(role==='original-claims'&&runtimeSha256!==h.originalClaims.runtimeSha256)throw Error('Original claim book does not match the compiler pin');
     return {role,address,runtimeSha256};
    }));
@@ -111,6 +114,7 @@ export async function observeInactiveBaseRotationDeployment({handoff,handoffSha2
   };
   const m=await call(r.asset,'decimals'),replacementDecimals=Number(m[0]);
   if(replacementDecimals>18)throw Error('Unsupported replacement asset precision');
+  const controllerRuntime=verifyBaseRotationControllerRuntime(h,controllerBytes,origin,BigInt(replacementDecimals));
   const c=h.controller,v=child.reserveVault,o=child.originalOracle,j=child.replacementOracle,route=child.replacementRoute;
   const checks=[[c,'currency',child.currency],[c,'locks',child.locks],[c,'vault',v],[c,'master',master],
    [c,'payouts',child.originalClaims],[c,'originalClaims',child.originalClaims],[c,'oracle',o],[c,'replacementOracle',j],
@@ -143,7 +147,7 @@ export async function observeInactiveBaseRotationDeployment({handoff,handoffSha2
    if(chainHash(anchor.hash)!==d||chainQuantity(anchor.number)!==n||chainQuantity(anchor.timestamp)!==t)
     throw Error('Rotation deployment observation anchor changed');
   }
-  return {created,blockHash:proof.blockHash,blockNumber:proof.blockNumber,origin:String(origin)};
+  return {created,controllerRuntime,blockHash:proof.blockHash,blockNumber:proof.blockNumber,origin:String(origin)};
  };
  const reads=await Promise.allSettled([read(first),read(second)]);
  for(const result of reads)if(result.status==='rejected')throw result.reason;
@@ -154,5 +158,5 @@ export async function observeInactiveBaseRotationDeployment({handoff,handoffSha2
  return {status:'BASE_ROTATION_DEPLOYMENT_OBSERVED_INACTIVE',chainId:h.chainId,handoffSha256,transactionHash:tx,
   controller:h.controller,deploymentBlockHash:one.blockHash,deploymentBlockNumber:one.blockNumber,origin:one.origin,
   observedBlockHash:external.blockHash,observedBlockNumber:external.blockNumber,sources:external.sources,
-  manifest,contractSetDigest,newClaims:h.newClaims,financialExecutionEnabled:false};
+  manifest,contractSetDigest,controllerRuntime:one.controllerRuntime,newClaims:h.newClaims,financialExecutionEnabled:false};
 }

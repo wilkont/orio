@@ -73,11 +73,18 @@ export function prepareBaseRotationController(bytes,pin,loadArtifacts=()=>compil
  const initCode='0x'+artifact.evm.bytecode.object+new Interface(artifact.abi).encodeDeploy(args).slice(2);
  if(!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(initCode)||(initCode.length-2)/2>49_152)
   throw Error('Invalid or oversized compiled rotation init code');
+ const runtimeTemplate=Buffer.from(artifact.evm.deployedBytecode.object,'hex');
+ const slots=Object.fromEntries(Object.entries(artifact.immutableSlotsByName).map(([name,values])=>[name,values.map(({start,length})=>{
+  if(length!==32||!Number.isSafeInteger(start)||start<0||start+length>runtimeTemplate.length||
+     runtimeTemplate.subarray(start,start+length).some(byte=>byte!==0))throw Error('Invalid compiler rotation immutable slot');
+  return start;
+ })]));
  return {schemaVersion:1,status:'UNSIGNED_BASE_ROTATION_CONTROLLER_HANDOFF',chainId:c.chainId,
   configurationSha256:pin,releaseDigest:c.releaseDigest,externalContractSetDigest:c.externalContractSetDigest,
   compiler:solc.version(),deployer:c.deployer,nonce:c.deployerNonce,valueWei:'0',controller,children,
   companyRecipient:c.companyRecipient,launchAuthority:c.launchAuthority,initialSources:c.initialSources,
   admissionSeconds:c.admissionSeconds,replacement:r,
+  controllerRuntime:{byteLength:runtimeTemplate.length,templateSha256:sha(runtimeTemplate),slots},
   originalClaims:claimBook(artifacts,controller,master,5),newClaims:claimBook(artifacts,controller,r.asset,8),
   initCodeKeccak256:keccak256(initCode),initCode,signed:false,submitted:false,financialExecutionEnabled:false};
 }
