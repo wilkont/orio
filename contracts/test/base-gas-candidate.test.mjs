@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import { AbiCoder, Interface, Wallet, ZeroAddress, ZeroHash, concat, id, keccak256, toBeHex } from 'ethers';
-import { bytesToHex, createAddressFromString } from '@ethereumjs/util';
+import { bytesToHex, createAddressFromString,hexToBytes } from '@ethereumjs/util';
+import {createTxFromRLP} from '@ethereumjs/tx';
+import {createBlock} from '@ethereumjs/block';
+import {runTx} from '@ethereumjs/vm';
 import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
+import {verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 
 const artifacts=compileContracts(true,undefined,true), file='src/ORIOBaseGasContracts.sol';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol';
@@ -189,8 +193,15 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const renewed=await quoteBaseRecoveryRelay(relayInput());
  const renewedInput={...relayInput(),quote:renewed.quote,
   signature:await replacement.signTypedData(renewed.consent.domain,renewed.consent.types,renewed.consent.value)};
- assert.equal((await verifyBaseRecoveryRelayConsent(renewedInput)).intent.data,renewed.intent.data);
- const finalized=await f.transact(renewed.intent.data,account.address);
+ const renewedVerified=await verifyBaseRecoveryRelayConsent(renewedInput);
+ assert.equal(renewedVerified.intent.data,renewed.intent.data);
+ const nonce=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
+ const operator=new Wallet(bytesToHex(f.key));
+ const raw=await operator.signTransaction({type:2,chainId:8453,to:account.address,nonce,gasLimit:100000n,
+  maxFeePerGas:10n,maxPriorityFeePerGas:2n,data:renewed.intent.data,value:0n,accessList:[]});
+ const typed=createTxFromRLP(hexToBytes(raw),{common:f.vm.common});
+ const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
+ const finalized=await runTx(f.vm,{tx:typed,block});
  ok(finalized);
  assert.equal(f.logs(finalized,account).filter(log=>log.name==='OwnerRecovered').length,1);
  rejected(await f.transact(renewed.intent.data,account.address));
@@ -201,4 +212,37 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(recovered.oldOwnerExecutionFrozen,false);
  assert.equal(recovered.submitted,false);
  await assert.rejects(verifyBaseRecoveryRelayConsent(renewedInput),/ready pending proposal/);
+ const hash=keccak256(raw),hex=n=>'0x'+BigInt(n).toString(16),word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
+ const seal={schemaVersion:1,intent:renewedVerified.intent,quote:renewedVerified.quote,signature:renewedInput.signature,
+  signedTransaction:raw,authorizationDigest:renewedVerified.authorization.authorizationDigest,consentVerifiedAt:renewedVerified.consentVerifiedAt};
+ const archive=entry=>{const archiveBytes=Buffer.from(JSON.stringify(entry));return {archiveBytes,expectedArchiveDigest:sha(archiveBytes)};};
+ const chain=(sourceId,drift)=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time())};
+  if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
+   assert.deepEqual(params,[hash]);
+   const fields={blockHash,blockNumber:'0x1',transactionIndex:'0x0',type:'0x2',from:f.sender,to:account.address};
+   if(method==='eth_getTransactionByHash')return {...fields,hash,chainId:'0x2105',value:'0x0',nonce:hex(nonce),gas:hex(100000n),
+    input:drift==='calldata'?'0x':renewed.intent.data,maxFeePerGas:'0xa',maxPriorityFeePerGas:'0x2',accessList:[]};
+   const logs=finalized.execResult.logs.map(([address,topics,data],i)=>({address:bytesToHex(address),topics:topics.map(bytesToHex),
+    data:drift==='owner'?'0x'+'0'.repeat(64):bytesToHex(data),removed:false,logIndex:hex(i),blockHash,blockNumber:'0x1',transactionHash:hash}));
+   return {...fields,status:drift==='reverted'?'0x0':'0x1',transactionHash:hash,gasUsed:hex(finalized.totalGasSpent),effectiveGasPrice:'0x9',
+    l1Fee:hex(drift==='fees'?21n:drift==='disagree'?4n:3n),operatorFee:'0x2',logs};
+  }
+  if(method==='eth_getCode')return bytesToHex(await runtime(account.address));
+  assert.equal(method,'eth_call');
+  assert.equal(params[0].data,'0x275aedd2'+word(finalized.totalGasSpent).slice(2));
+  return word(2n);
+ }});
+ const receiptInput={...pack(enrollment),...archive(seal),first:chain('one'),second:chain('two')};
+ for(const [drift,error] of [['owner',/wrong owner or revision/],['fees',/exceeds quoted ceilings/],['reverted',/failed or receipt mismatch/],
+  ['calldata',/does not match the privately retained/],['disagree',/providers disagree/]])
+  await assert.rejects(verifyFinalizedBaseRecoveryRelay({...receiptInput,second:chain('two',drift)}),error);
+ await assert.rejects(verifyFinalizedBaseRecoveryRelay({...receiptInput,...archive({...seal,signature:await sign(owner)})}),/replacement owner/);
+ const fees=await verifyFinalizedBaseRecoveryRelay(receiptInput);
+ assert.equal(fees.currentOwner,replacement.address.toLowerCase());
+ assert.equal(fees.newRevision,'1');
+ assert.equal(fees.networkWei,String(finalized.totalGasSpent*9n+5n));
+ assert.equal(fees.cost.outcome,'SUCCESS');
+ assert.equal(fees.ledgerPosted,false);
 });

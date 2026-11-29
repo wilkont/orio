@@ -14,7 +14,7 @@ const address=x=>typeof x==='string'&&/^0x[0-9a-f]{40}(?![\s\S])/.test(x)&&x!==z
 const hash=x=>typeof x==='string'&&/^0x[0-9a-f]{64}(?![\s\S])/.test(x);
 const quantity=x=>typeof x==='string'&&/^(0|[1-9][0-9]{0,15})(?![\s\S])/.test(x);
 
-function enrollment(input){
+export function readBaseWalletRecoveryEnrollment(input){
  const {enrollmentBytes,expectedEnrollmentDigest}=input;
  if(!Buffer.isBuffer(enrollmentBytes)||!enrollmentBytes.length||enrollmentBytes.length>8192||
   !digest(expectedEnrollmentDigest)||sha(enrollmentBytes)!==expectedEnrollmentDigest)
@@ -34,7 +34,7 @@ function enrollment(input){
 /** Trusted server-side readback only. The independently retained enrollment
  * must describe the reviewed factory creation, not a web client assertion. */
 export async function observeBaseWalletRecovery(input){
- const e=enrollment(input),now=input.nowSeconds??Math.floor(Date.now()/1000);
+ const e=readBaseWalletRecoveryEnrollment(input),now=input.nowSeconds??Math.floor(Date.now()/1000);
  const {first,second}=input;
  const r=await verifyRuntimeContractEvidence({chainId:'8453',contractSetDigest:e.contractSetDigest},
   input.runtimeManifest,first,second,now);

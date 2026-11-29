@@ -25,7 +25,7 @@ function intentFrom(status,relayer,validUntil){
   status.pending.replacementHasCode!==false||status.relayGuardVersion!=='1'||!account(relayer)||
   [status.account,status.owner,status.pending.nextOwner].includes(relayer))
   throw Error('Recovery relay requires a ready pending proposal, distinct relayer and EOA replacement');
- const action={chainId:'8453',account:status.account,relayer,proposal:status.pending.authorization,
+ const action={chainId:'8453',account:status.account,previousOwner:status.owner,relayer,proposal:status.pending.authorization,
   ownerRevision:status.ownerRevision,recoveryNonce:status.recoveryNonce,readyAt:status.pending.readyAt,
   payer:status.pending.nextOwner,contractSetDigest:status.contractSetDigest,enrollmentDigest:status.enrollmentSha256,
   validUntil,target:status.account,value:'0',data:relayAbi.encodeFunctionData('finalizeRecoveryFor',
@@ -72,14 +72,37 @@ export async function quoteBaseRecoveryRelay({recovery,relayer,fee,rate,now}){
  * Returns a reservation input, not a reservation, relay authorization or transaction. */
 export async function verifyBaseRecoveryRelayConsent({recovery,relayer,quote,signature,now}){
  const intent=intentFrom(await read(recovery,now),relayer,expirySeconds(quote.expiresAt,now));
+ const authorization=verifyRecoveryQuoteSignature(intent,quote,signature,now);
+ return {status:'BASE_RECOVERY_PAYER_CONSENT_VERIFIED',intent,quote,authorization,consentVerifiedAt:now,
+  ledgerReserved:false,relayerFundedVerified:false,submitted:false,financialExecutionEnabled:false};
+}
+
+function verifyRecoveryQuoteSignature(intent,quote,signature,now){
  const message=consent(intent,quote,now);
  if(typeof signature!=='string'||!/^0x[0-9a-fA-F]{130}(?![\s\S])/.test(signature))
   throw Error('Malformed recovery payer signature');
  const canonical=Signature.from(signature).serialized;
  if(verifyTypedData(message.domain,message.types,message.value,canonical).toLowerCase()!==intent.payer)
   throw Error('Recovery quote consent must come from the separately funded replacement owner');
- const authorization={ownerRef:intent.payer,quoteDigest:quote.digest,actionDigest:intent.actionDigest,
+ return {ownerRef:intent.payer,quoteDigest:quote.digest,actionDigest:intent.actionDigest,
   maximumPaymentUnits:quote.maximumPaymentUnits,authorizationDigest:gasDigest(['ORIO-BASE-RECOVERY-CONSENT/v1',message.digest,canonical])};
- return {status:'BASE_RECOVERY_PAYER_CONSENT_VERIFIED',intent,quote,authorization,
-  ledgerReserved:false,relayerFundedVerified:false,submitted:false,financialExecutionEnabled:false};
+}
+
+/** Historical signature validation only; accepts no current-status inference. */
+export function verifyArchivedBaseRecoveryConsent({intent,quote,signature,now}){
+ if(!intent||![intent.account,intent.previousOwner,intent.payer].every(account)||
+  new Set([intent.account,intent.previousOwner,intent.payer]).size!==3||
+  !/^0x[0-9a-f]{64}(?![\s\S])/.test(intent.proposal)||
+  BigInt(intent.proposal)===0n||
+  ![intent.contractSetDigest,intent.enrollmentDigest].every(x=>typeof x==='string'&&/^[0-9a-f]{64}(?![\s\S])/.test(x))||
+  gasUnits(intent.recoveryNonce,true)<=gasUnits(intent.ownerRevision)||gasUnits(intent.readyAt,true)>=1n<<48n||
+  gasUnits(intent.readyAt)*1000n>BigInt(nowValue(now)))
+  throw Error('Invalid archived guarded recovery intent');
+ const reconstructed=intentFrom({state:'READY_AT_CHECKPOINT',oldOwnerExecutionFrozen:true,relayGuardVersion:'1',
+  account:intent.account,owner:intent.previousOwner,ownerRevision:intent.ownerRevision,recoveryNonce:intent.recoveryNonce,
+  contractSetDigest:intent.contractSetDigest,enrollmentSha256:intent.enrollmentDigest,
+  pending:{nextOwner:intent.payer,readyAt:intent.readyAt,authorization:intent.proposal,replacementHasCode:false}},
+  intent.relayer,expirySeconds(quote.expiresAt,now));
+ if(gasDigest(reconstructed)!==gasDigest(intent))throw Error('Archived recovery intent changed');
+ return verifyRecoveryQuoteSignature(reconstructed,quote,signature,now);
 }
