@@ -6,6 +6,7 @@ import { Interface, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak25
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
+import { prepareInactiveBaseDeployment } from '../scripts/prepare-base-inactive-deployment.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -93,6 +94,62 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  assert.equal(draft.gasTreasury.depositWei,String(minimumDepositWei));
  return {draft,runtimeManifest,reader,preflight};
 }
+
+test('offline inactive deployment handoff executes only the seven pinned creations in the disconnected Base VM',async()=>{
+ const f=await createFixture(artifacts,8453,false);
+ const fixtureFile='test/ProductionFeedFixture.sol',feedId=id('disconnected Pyth feed');
+ const pyth=await f.deploy(fixtureFile,'PythCoreFixture',[feedId]);
+ const streams=await f.deploy(fixtureFile,'StreamsVerifierFixture',[]);
+ const sequencer=await fakeFeed(f);
+ const entry=await f.deploy(entrySource,'EntryPoint',[]);
+ const token=await f.deploy('test/AutonomousFixtures.sol','AutonomousTestAsset',[]);
+ const runtime=address=>f.vm.stateManager.getCode(createAddressFromString(address));
+ await f.vm.stateManager.putCode(createAddressFromString(masterAddress),await runtime(token.address));
+ await f.vm.stateManager.putCode(createAddressFromString(entryPoint),await runtime(entry.address));
+ const signer=new Wallet(bytesToHex(f.outsiderKey)).address.toLowerCase();
+ const starting=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
+ const config={schemaVersion:1,chainId:'8453',releaseDigest:'a'.repeat(64),sender:f.sender,startingNonce:String(starting),
+  companyFeeRecipient:'0x'+'2'.repeat(40),entryPointCodeHash:keccak256(await runtime(entryPoint)),admissionSeconds:'60',
+  governance:{delaySeconds:'5',proposers:[signer],executors:[signer]},
+  oracle:{sequencer:sequencer.address,recoverySeconds:'3600',pyth:{source:pyth.address,feedId,precision:'8',confidencePpm:'5000'},
+   streams:{verifier:streams.address,feedId:'0x0003'+'4'.repeat(60),precision:'8'}}};
+ const bytes=Buffer.from(JSON.stringify(config)),load=()=>artifacts;
+ assert.throws(()=>prepareInactiveBaseDeployment(bytes,'0'.repeat(64),load),/independently supplied SHA-256/);
+ for(const changed of [{...config,chainId:'84532'},{...config,startingNonce:'00'},{...config,broadcast:true},
+  {...config,governance:{...config.governance,executors:['0x'+'0'.repeat(40)]}}]){
+  const raw=Buffer.from(JSON.stringify(changed));
+  assert.throws(()=>prepareInactiveBaseDeployment(raw,sha(raw),()=>assert.fail('Invalid input reached compilation')),/Invalid exact/);
+ }
+ const plan=prepareInactiveBaseDeployment(bytes,sha(bytes),load);
+ assert.deepEqual(plan,prepareInactiveBaseDeployment(bytes,sha(bytes),load));
+ assert.equal(plan.authorizationVerified,false);
+ assert.equal(plan.nonceAndExternalDependenciesVerified,false);
+ const deployed=new Map();
+ for(const [index,step] of plan.steps.entries()){
+  assert.equal(step.nonce,String(starting+BigInt(index)));
+  assert.equal(step.value,'0');
+  assert.equal(step.to,null);
+  assert.equal(step.initCodeHash,keccak256(step.data));
+  const result=await f.transact(step.data);
+  ok(result);
+  assert.equal(result.createdAddress.toString(),step.predictedAddress);
+  deployed.set(step.role,child(step.predictedAddress,step.source,step.contract));
+ }
+ assert.equal(plan.steps.length,7);
+ const controller=deployed.get('controller'),authority=deployed.get('launch-authority'),paymaster=deployed.get('paymaster');
+ assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
+ for(const [role,getter] of Object.entries({'reserve-oracle':'oracle',currency:'currency','settlement-locks':'locks',
+  'reserve-vault':'vault','withdrawal-claims':'payouts'})){
+  assert.equal((await f.read(controller,getter))[0].toLowerCase(),plan.children[role]);
+  assert.ok((await runtime(plan.children[role])).length>0);
+ }
+ assert.equal((await f.read(authority,'getRoleMember',[id('EXECUTOR_ROLE'),0]))[0].toLowerCase(),signer);
+ assert.equal((await f.read(paymaster,'executionEnabled'))[0],false);
+ assert.equal((await f.read(paymaster,'revision'))[0],0n);
+ assert.equal((await f.read(paymaster,'getDeposit'))[0],0n);
+ assert.equal((await f.read(paymaster,'owner'))[0].toLowerCase(),authority.address);
+ assert.deepEqual(plan.deferredWalletFactory,{paymaster:paymaster.address,requiresFinalizedPaymasterRuntimeHash:true});
+});
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async t=>{
  const f=await createFixture(artifacts,8453,'base-launch'),owner=new Wallet(bytesToHex(f.key)),outsider=new Wallet(bytesToHex(f.outsiderKey));
