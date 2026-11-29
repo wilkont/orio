@@ -108,10 +108,10 @@ export async function rehearseBaseRotationJournal(pool:Pool,bytes:Buffer,expecte
   const journal=(await client.query('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
    ['rotate:'+controller,ref(proof.checkpointLogIndex),'Reserve replacement with no conversion fee or appreciation',JSON.stringify(postings)])).rows[0];
   await check(after);
-  await client.query('INSERT INTO orio_rotation.rehearsed_rotations VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)',
+  await client.query('INSERT INTO orio_rotation.rehearsed_rotations VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)',
    [controller,expectedDigest,journal.sequence,gasDigest(after),digest,proof.blockNumber,proof.blockHash,proof.checkpointLogIndex,
     proof.oldAsset,proof.newAsset,proof.oldClaims,proof.newClaims,proof.transactionHash,proof.rotationLogIndex,
-    proof.rotationEventDigest,proof.checkpointEventDigest,proof.previousVersion,proof.version]);
+    proof.rotationEventDigest,proof.checkpointEventDigest,proof.previousVersion,proof.version,before.currency]);
   await client.query('COMMIT');
   return {journalSequence:String(journal.sequence),financialExecutionEnabled:false};
  }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
@@ -179,6 +179,52 @@ function rotationCursor(value:unknown){
 const follows=(x:{blockNumber:string;logIndex:string},y:{blockNumber:string;logIndex:string})=>
  BigInt(x.blockNumber)>BigInt(y.blockNumber)||x.blockNumber===y.blockNumber&&BigInt(x.logIndex)>BigInt(y.logIndex);
 
+/** Direct post-rotation wallet transfer, never a mint, burn or gas charge. */
+export async function rehearsePostRotationTransfer(pool:Pool,bytes:Buffer,expectedDigest:string){
+ const db=disposableDatabase(pool),{status,digest,ledgerPosted,financialExecutionEnabled,...proof}=readEvidence(bytes,expectedDigest);
+ const {chainId,controller,currency,rotationDigest,generation,transactionHash,blockHash,blockNumber,logIndex,sender,recipient,units,transferEventDigest}=proof;
+ if(status!=='FINALIZED_BASE_ROTATION_TRANSFER_OBSERVED'||digest!==gasDigest(proof)||ledgerPosted!==false||
+    financialExecutionEnabled!==false||Object.keys(proof).length!==13||chainId!=='8453'||generation!=='1'||
+    ![controller,currency,sender,recipient].every(v=>pinned(v,address)&&BigInt(v)>0n)||
+    !pinned(rotationDigest,sha)||!pinned(transferEventDigest,sha)||!pinned(transactionHash,hash)||!pinned(blockHash,hash)||
+    !numbered(blockNumber)||!numbered(logIndex)||!numbered(units))throw Error('Invalid exact ordinary rotation transfer');
+ const ref='eip155:8453/tx:'+transactionHash+'/log:'+logIndex,neutral=sender===recipient||units==='0';
+ const client=await pool.connect();
+ try{
+  await client.query('BEGIN');
+  const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+  if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected rotation transfer ledger identity');
+  const r=(await client.query('SELECT * FROM orio_rotation.rehearsed_rotations WHERE controller=$1 FOR UPDATE',[controller])).rows[0];
+  if(!r||r.receipt_digest!==rotationDigest||r.currency!==currency)throw Error('Transfer currency or rotation identity differs');
+  if(!follows({blockNumber,logIndex},{blockNumber:r.rotation_block,logIndex:r.rotation_log_index})||
+     blockNumber===r.rotation_block&&blockHash!==r.rotation_block_hash)
+   throw Error('Transfer is not after the committed rotation');
+  const prior=(await client.query('SELECT * FROM orio_rotation.rehearsed_transfers WHERE external_ref=$1',[ref])).rows[0];
+  if(prior){
+   if(prior.evidence_sha256!==expectedDigest)throw Error('Conflicting ordinary transfer replay');
+   await client.query('COMMIT');
+   return {journalSequence:prior.journal_sequence as string|null,neutral,financialExecutionEnabled:false};
+  }
+  await client.query('INSERT INTO orio_settlement.receipt_claims VALUES($1,$2,$3)',[ref,'monetary',ref]);
+  let sequence:string|null=null;
+  const asset='erc20:8453:'+currency,source=rotationAccount(String(controller),asset,'wallet:'+sender);
+  if(!neutral){
+   const target=rotationAccount(String(controller),asset,'wallet:'+recipient);
+   await client.query('SELECT orio_ledger.create_account($1,$2,$3,false)',[target,asset,'credit']);
+   const postings=[{accountId:source,side:'debit',units},{accountId:target,side:'credit',units}];
+   sequence=(await client.query('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
+    ['rotation-transfer:'+gasDigest(ref),ref,'Ordinary ORIO ownership transfer; no monetary or gas fee',JSON.stringify(postings)])).rows[0].sequence;
+  }else if(units!=='0'){
+   const priorBalance=(await client.query('SELECT units::text FROM orio_ledger.balances WHERE id=$1',[source])).rows[0];
+   if(BigInt(priorBalance?.units??'0')<BigInt(units))throw Error('Insufficient backed wallet balance for self-transfer');
+  }
+  await client.query('INSERT INTO orio_rotation.rehearsed_transfers VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+   [ref,controller,expectedDigest,transferEventDigest,blockNumber,blockHash,neutral,sequence]);
+  await client.query('COMMIT');
+  return {journalSequence:sequence,neutral,financialExecutionEnabled:false};
+ }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+}
+
 /** Complete one independently verified window only after each raw event has a
  * matching durable consumer journal. Unsupported event types stop the cursor. */
 export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expectedDigest:string){
@@ -239,6 +285,11 @@ export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expe
     const p=(await client.query('SELECT * FROM orio_rotation.rehearsed_payouts WHERE external_ref=$1',[ref])).rows[0];
     if(!p||p.controller!==controller||p.event_digest!==eventDigest||p.event_block!==blockNumber||p.event_block_hash!==blockHash)
      throw Error('History payout differs from committed journal');
+   }else if(kind==='Transfer'){
+    const t=(await client.query('SELECT * FROM orio_rotation.rehearsed_transfers WHERE external_ref=$1',[ref])).rows[0];
+    if(generation!=='1'||row.generation!=='1'||source!==rotation.currency||consumer.operation_id!==ref||
+       !t||t.controller!==controller||t.event_digest!==eventDigest||t.event_block!==blockNumber||t.event_block_hash!==blockHash)
+     throw Error('History transfer differs from committed ownership evidence');
    }else throw Error('History event has no supported rotation journal adapter');
    last={blockNumber,logIndex,blockHash};
   }

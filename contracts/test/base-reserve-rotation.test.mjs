@@ -9,6 +9,7 @@ import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
+import {observeBaseRotationTransfer} from '../sdk/base-rotation-transfer.mjs';
 
 const artifacts=compileAutonomousContracts(true,true);
 const ok=result=>assert.equal(result.execResult.exceptionError,undefined,bytesToHex(result.execResult.returnValue));
@@ -276,4 +277,22 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.equal(await read(next,'balanceOf',[recipient]),owed);
  ok(await f.call(ctl,'deliverRetiredCompanyFees',[unchanged.fees],f.outsiderKey));
  assert.equal(await read(old,'balanceOf',[holder.address]),unchanged.fees);
+ const move=await f.call(currency,'transfer',[recipient,17n]);ok(move);
+ const readback=await observe(expectedBookHash,{recipient},'0x3');
+ const transferTx=id('actual fixture ordinary ORIO transfer');
+ const [transferAddress,transferTopics,transferData]=move.execResult.logs[0];
+ const scope={transactionHash:transferTx,blockNumber:'0x3',blockHash:readback.runtime.blockHash};
+ const log={...scope,logIndex:'0x1',address:bytesToHex(transferAddress),topics:transferTopics.map(bytesToHex),
+  data:bytesToHex(transferData),removed:false};
+ const rpc=(sourceId,additional=[])=>({sourceId,async request(method){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x3',hash:scope.blockHash};
+  if(method==='eth_getTransactionReceipt')return {...scope,status:'0x1',logs:[log,...additional]};
+  throw Error(method);
+ }});
+ const moved=await observeBaseRotationTransfer({state:readback,rotation:observedReceipt,transactionHash:transferTx,
+  first:rpc('one'),second:rpc('two'),logIndex:'1'});
+ assert.deepEqual([moved.sender,moved.recipient,moved.generation,moved.units],[holder.address.toLowerCase(),recipient,'1','17']);
+ await assert.rejects(observeBaseRotationTransfer({state:readback,rotation:observedReceipt,transactionHash:transferTx,
+  first:rpc('one'),second:rpc('two',[{...log,address:native,logIndex:'0x2'}]),logIndex:'1'}),/Mixed or ambiguous/);
 });
