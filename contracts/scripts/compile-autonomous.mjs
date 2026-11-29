@@ -7,7 +7,8 @@ export function compileAutonomousContracts(fixtures=false,rotationRehearsal=fals
   'src/ORIOPythCorePriceFeed.sol','src/ORIOChainlinkStreamsPriceFeed.sol'];
  files.push('src/ORIOBaseLaunchTimelock.sol','src/ORIOGovernanceTimelock.sol');
  if(fixtures)files.push('test/AutonomousFixtures.sol','test/ProductionFeedFixture.sol');
- if(rotationRehearsal)files.push('src/ORIOFixedReserveExchangeRoute.sol','test/ReserveRotationFixture.sol');
+ if(rotationRehearsal)files.push('src/ORIOFixedReserveExchangeRoute.sol','src/ORIOBaseRotationController.sol');
+ if(fixtures&&rotationRehearsal)files.push('test/ReserveRotationFixture.sol');
  const read=path=>readFileSync(new URL('../'+path,import.meta.url),'utf8').replace(/\r\n?/g,'\n');
  const sources=Object.fromEntries(files.map(file=>[file,{content:read(file)}]));
  const result=JSON.parse(solc.compile(JSON.stringify({language:'Solidity',sources,settings:{optimizer:{enabled:true,runs:1},viaIR:true,evmVersion:'cancun',
