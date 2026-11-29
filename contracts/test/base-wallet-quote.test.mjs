@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Interface, id, keccak256, sha256 } from 'ethers';
+import { Interface, Wallet, id, keccak256, sha256 } from 'ethers';
 import { baseAutonomousWallet } from '../sdk/autonomous-wallet.mjs';
 import { prepareBaseWalletAction,quoteBaseWalletAction,prepareReservedBaseWalletPermit } from '../sdk/base-wallet-quote.mjs';
 import { bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
 import { HttpsBaseWalletSimulationReader } from '../../services/control-foundation/src/chain-rpc.ts';
 import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulation.mjs';
+import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBaseWalletOperation } from '../sdk/base-wallet-signed-operation.mjs';
+import { attachGasConsents } from '../sdk/gas-permit.mjs';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -183,4 +185,41 @@ test('fresh simulation uses the exact authorized wallet call and rejects stale, 
  await assert.rejects(simulateReservedBaseWalletCalls(memory,readers('revert')),/did not return/);
  await assert.rejects(simulateReservedBaseWalletCalls({...memory,
   userOperation:{...userOperation,callData:'0x34fcd5be00'}},()=>assert.fail('contacted provider for unapproved call')),/call differs from quoted digest/i);
+});
+
+test('signed operation verifies separate treasury, gas consent and execution signatures for the exact held quote',()=>{
+ const f=fixture(),{quote,action}=quoteBaseWalletAction(f);
+ const customer=new Wallet('0x'+'5a'.repeat(32)),signer=new Wallet('0x'+'6a'.repeat(32));
+ const authorization={wallet:owner,owner:customer.address.toLowerCase(),ownerRevision:'2',ownerKind:'EOA',
+  treasurySigner:signer.address.toLowerCase(),treasurySignerKind:'EOA',paymasterRevision:'1',recoveryPending:false};
+ const operation={sender:owner,nonce:'9',initCode:'0x',callData:action.callData,
+  accountGasLimits:'0x'+(400000n).toString(16).padStart(32,'0')+(300000n).toString(16).padStart(32,'0'),
+  preVerificationGas:'50000',gasFees:'0x'+(100000n).toString(16).padStart(32,'0')+(1000000n).toString(16).padStart(32,'0'),
+  paymasterAndData:roles.paymaster+'0'.repeat(64),signature:'0x'};
+ const reservation={quote,reserveReceipt:{sequence:'1',requestHash:'b'.repeat(64),eventHash:'c'.repeat(64)}};
+ const material=prepareReservedBaseWalletPermit(f,reservation,operation,authorization.paymasterRevision);
+ const userConsent=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,material.digest)).serialized;
+ const operatorConsent=signer.signingKey.sign(material.digest).serialized;
+ operation.paymasterAndData=attachGasConsents(material,userConsent,operatorConsent);
+ const hash=basePackedUserOperationHash(operation);
+ operation.signature=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,hash)).serialized;
+ const args={quoteInput:f,reservation,operation,authorization};
+ const verify=input=>verifySignedBaseWalletOperation(input,()=>Date.parse(now));
+ const proof=verify(args);
+ assert.equal(proof.quoteDigest,quote.digest);
+ assert.equal(proof.userOperationHash,hash);
+ assert.equal(proof.operationDigest,material.value.operationDigest);
+ assert.equal(proof.entryPointValidationVerified,false);
+ assert.ok(!JSON.stringify(proof).includes(operation.signature));
+ for(const changed of [
+  {operation:{...operation,nonce:'10'}},
+  {operation:{...operation,signature:userConsent}},
+  {operation:{...operation,paymasterAndData:attachGasConsents(material,userConsent,userConsent)}},
+  {operation:{...operation,paymasterAndData:operation.paymasterAndData+'00'}},
+  {authorization:{...authorization,ownerRevision:'3'}},
+  {authorization:{...authorization,paymasterRevision:'2'}},
+  {authorization:{...authorization,recoveryPending:true}},
+  {authorization:{...authorization,ownerKind:'ERC1271'}},
+ ])assert.throws(()=>verify({...args,...changed}),/authority|authorities|permit bytes/);
+ assert.throws(()=>verifySignedBaseWalletOperation(args,()=>Date.parse(quote.expiresAt)),/expired/);
 });

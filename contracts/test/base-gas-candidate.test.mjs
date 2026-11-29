@@ -13,6 +13,7 @@ import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
 import {verifySignedBaseRecoverySubmission} from '../sdk/base-wallet-recovery-submission.mjs';
+import {baseAccountAuthorizationHash,basePackedUserOperationHash} from '../sdk/base-wallet-signed-operation.mjs';
 
 const artifacts=compileContracts(true,undefined,true), file='src/ORIOBaseGasContracts.sol';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol';
@@ -70,6 +71,8 @@ test('Base candidates pin EntryPoint and paymaster, start paused, and process us
   const consent=(await f.read(account,'authorizationHash',[digest]))[0];
   op.paymasterAndData=concat([header,coder.encode([permitType,'bytes','bytes'],[permit,user.signingKey.sign(consent).serialized,operator.signingKey.sign(digest).serialized])]);
   const opHash=(await f.read(entry,'getUserOpHash',[op]))[0];
+  assert.equal(basePackedUserOperationHash(op,entry.address),opHash);
+  assert.equal(baseAccountAuthorizationHash(predicted,String((await f.read(account,'ownerRevision'))[0]),digest),consent);
   op.signature=user.signingKey.sign((await f.read(account,'authorizationHash',[opHash]))[0]).serialized;
   return op;
  };
