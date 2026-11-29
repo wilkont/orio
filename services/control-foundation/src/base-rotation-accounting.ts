@@ -360,10 +360,8 @@ export async function rehearsePostRotationTransfer(pool:Pool,bytes:Buffer,expect
  }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
 }
 
-/** Complete one independently verified window only after each raw event has a
- * matching durable consumer journal. Unsupported event types stop the cursor. */
-export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expectedDigest:string){
- const db=disposableDatabase(pool),{status,digest,cursorPersisted,ledgerPosted,financialExecutionEnabled,...body}=
+function readRotationWindow(bytes:Buffer,expectedDigest:string){
+ const {status,digest,cursorPersisted,ledgerPosted,financialExecutionEnabled,...body}=
   readEvidence(bytes,expectedDigest,512_000);
  const {controller,chainId,rotationDigest,events}=body;
  const cursor=rotationCursor(body.cursor),through=rotationCursor(body.through);
@@ -373,6 +371,13 @@ export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expe
     !follows(through,cursor)||BigInt(through.blockNumber)-BigInt(cursor.blockNumber)>=200n||
     through.logIndex!==String(maxLog)||cursor.blockNumber===through.blockNumber&&cursor.blockHash!==through.blockHash)
   throw Error('Invalid exact rotation history window');
+ return {controller,rotationDigest,cursor,through,events};
+}
+
+/** Complete one independently verified window only after each raw event has a
+ * matching durable consumer journal. Unsupported event types stop the cursor. */
+export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expectedDigest:string){
+ const db=disposableDatabase(pool),{controller,rotationDigest,cursor,through,events}=readRotationWindow(bytes,expectedDigest);
  const client=await pool.connect();
  try{
   await client.query('BEGIN');
@@ -456,4 +461,103 @@ export async function rehearseAdvanceRotationHistory(pool:Pool,bytes:Buffer,expe
   await client.query('COMMIT');
   return result;
  }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+}
+
+type ReplayKind='rotation'|'payout'|'transfer'|'execution';
+type ReplayRequest={kind:ReplayKind;transactionHash:string;logIndex:string;generation:string};
+type PinnedReport={bytes:Buffer;sha256:string};
+
+/** One bounded, resumable local sequence. The application supplies independently
+ * observed reports, not booleans or caller data. Individual journals may commit
+ * before a crash; the frontier never advances over unconsumed evidence. */
+export async function rehearseReplayRotationWindow(pool:Pool,history:PinnedReport,
+ resolve:(request:Readonly<ReplayRequest>)=>Promise<PinnedReport>){
+ const db=disposableDatabase(pool);
+ // Copy bytes once: the same evidence is checked by both the driver and closer.
+ const historyBytes=Buffer.from(history.bytes),historySha=history.sha256;
+ const {controller,rotationDigest,cursor,through,events}=readRotationWindow(historyBytes,historySha);
+ const groups:{tx:string;rows:Record<string,unknown>[]}[]=[];
+ const seenTransactions=new Set<string>();
+ let last=cursor;
+ for(const value of events){
+  const r=chainObject(value),{blockNumber,logIndex,blockHash,transactionHash,address:source,eventDigest}=r;
+  if(!numbered(blockNumber)||!numbered(logIndex)||!pinned(blockHash,hash)||!pinned(transactionHash,hash)||
+     !pinned(source,address)||!pinned(eventDigest,sha)||!follows({blockNumber,logIndex},last)||
+     BigInt(blockNumber)>BigInt(through.blockNumber)||last.blockNumber===blockNumber&&last.blockHash!==blockHash||
+     blockNumber===through.blockNumber&&blockHash!==through.blockHash)
+   throw Error('Replay events are not in the exact admitted window order');
+  last={...last,blockNumber,logIndex,blockHash};
+  if(groups.at(-1)?.tx===transactionHash)groups.at(-1)!.rows.push(r);
+  else{
+   if(seenTransactions.has(transactionHash))throw Error('Noncontiguous rotation replay transaction');
+   seenTransactions.add(transactionHash);groups.push({tx:transactionHash,rows:[r]});
+  }
+ }
+ const jobs=groups.map(({tx,rows})=>{
+  const end=rows.at(-1)!,kind=end.kind;
+  let action:ReplayKind;
+  if(kind==='CHECKPOINT_5'&&rows.length<=2&&rows.slice(0,-1).every(r=>r.kind==='MasterReplaced'))action='rotation';
+  else if(typeof kind==='string'&&/^CHECKPOINT_(?:[0-4]|6)$/.test(kind)&&rows.slice(0,-1).every(r=>r.kind==='Transfer'))action='execution';
+  else if(rows.length===1&&kind==='PayoutClaimed')action='payout';
+  else if(rows.length===1&&kind==='Transfer')action='transfer';
+  else throw Error('No exact isolated importer for the observed transaction');
+  if(end.generation!=='0'&&end.generation!=='1')throw Error('Invalid replay generation');
+  return {request:{kind:action,transactionHash:tx,logIndex:String(end.logIndex),generation:end.generation},rows};
+ });
+ const lock=await pool.connect();
+ // Separate clients run the individual journal transactions under this session lock.
+ if(pool.options.max===1){lock.release();throw Error('Local replay requires a separate journal connection');}
+ let held=false,discard=false;
+ try{
+  const identity=(await lock.query('SELECT current_database() AS db, session_user AS role')).rows[0];
+  if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected local rotation replay database identity');
+  held=(await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1,61835)) AS locked',[controller])).rows[0]?.locked===true;
+  if(!held)throw Error('Another replay is already running for this controller');
+  const startDigest=gasDigest(cursor);
+  const prior=(await lock.query('SELECT evidence_sha256 FROM orio_rotation.history_windows WHERE controller=$1 AND start_digest=$2',
+   [controller,startDigest])).rows[0];
+  if(prior){
+   if(prior.evidence_sha256!==historySha)throw Error('A different replay already closed this cursor window');
+   return {...await rehearseAdvanceRotationHistory(pool,historyBytes,historySha),verifiedReports:0,resumed:true};
+  }
+  const frontier=(await lock.query('SELECT frontier FROM orio_rotation.history_cursors WHERE controller=$1',[controller])).rows[0];
+  if(!frontier||gasDigest(frontier.frontier)!==startDigest)throw Error('Replay does not start at the durable history cursor');
+  let total=0;
+  const staged=[];
+  for(const {request,rows} of jobs){
+   const source=await resolve(Object.freeze({...request}));
+   const report=Buffer.from(source.bytes);
+   const body=readEvidence(report,source.sha256,512_000);
+   total+=report.length;
+   if(total>16_000_000)throw Error('Rotation replay report set exceeds bounded staging');
+   const p=request.kind==='rotation'?chainObject(body.receipt):request.kind==='execution'?chainObject(body.proof):body;
+   if(p.transactionHash!==request.transactionHash||
+      (p.logIndex??p.checkpointLogIndex)!==request.logIndex||
+      (request.kind==='rotation'?p.controller:body.controller)!==controller||
+      (request.kind==='rotation'?p.digest:body.rotationDigest)!==rotationDigest||
+      (request.kind!=='rotation'&&body.generation!==request.generation))
+    throw Error('Resolved report differs from the verified replay transaction');
+   for(const row of rows){
+    let expected:unknown;
+    if(request.kind==='rotation')expected=row.kind==='MasterReplaced'?p.rotationEventDigest:p.checkpointEventDigest;
+    if(request.kind==='payout')expected=p.payoutEventDigest;
+    if(request.kind==='transfer')expected=p.transferEventDigest;
+    if(request.kind==='execution'&&Array.isArray(body.historyEvidence))
+     expected=body.historyEvidence.map(chainObject).find(h=>h.logIndex===row.logIndex&&h.kind===row.kind&&h.address===row.address)?.eventDigest;
+    if(expected!==row.eventDigest||p.blockHash!==row.blockHash||p.blockNumber!==row.blockNumber)
+     throw Error('Resolved report omits the exact replay event witness');
+   }
+   staged.push({kind:request.kind,report,sha:source.sha256});
+  }
+  const writers={rotation:rehearseBaseRotationJournal,payout:rehearsePostRotationPayout,
+   transfer:rehearsePostRotationTransfer,execution:rehearseReplacementExecution};
+  for(const {kind,report,sha} of staged)await writers[kind](pool,report,sha);
+  return {...await rehearseAdvanceRotationHistory(pool,historyBytes,historySha),verifiedReports:staged.length,resumed:false};
+ }finally{
+  if(held){
+   try{discard=(await lock.query('SELECT pg_advisory_unlock(hashtextextended($1,61835)) AS unlocked',[controller])).rows[0]?.unlocked!==true;}
+   catch{discard=true;}
+  }
+  lock.release(discard);
+ }
 }

@@ -5,7 +5,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {readFile,readdir} from 'node:fs/promises';
 import {Pool} from 'pg';
 import {rehearseBaseRotationJournal,rehearsePostRotationPayout,rehearsePostRotationTransfer,
- rehearseAdvanceRotationHistory,rotationAccount} from '../src/base-rotation-accounting.ts';
+ rehearseAdvanceRotationHistory,rehearseReplayRotationWindow,rotationAccount} from '../src/base-rotation-accounting.ts';
 import {rehearseReplacementExecution} from '../src/base-rotation-accounting.ts';
 import {planPurchaseEpoch,planRedemptionEpoch} from '../src/monetary-engine.ts';
 import type {AutonomousAccountingSnapshot} from '../src/autonomous-accounting.ts';
@@ -265,18 +265,42 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
    historyEvidence:[{logIndex:'5',address:key,kind:'CHECKPOINT_6',eventDigest:'b'.repeat(64)}]};
   await assert.rejects(run({...feeBody,retiredFee:{...feeBody.retiredFee,recipient:address(22)}} as typeof feeBody),/identity differs/);
   await assert.rejects(run({...feeBody,retiredFee:{...feeBody.retiredFee,units:'101'}} as typeof feeBody),/Insufficient retired company cash/);
-  const feeResult=await Promise.all([run(feeBody),run(feeBody)]);
-  assert.deepEqual(feeResult,[{version:'10',journalSequence:'8',financialExecutionEnabled:false},
-   {version:'10',journalSequence:'8',financialExecutionEnabled:false}]);
+  const finalCursor={...to,blockNumber:'6',blockHash:feeBody.proof.blockHash,version:'10'};
+  const finalHistory={...history,cursor:to,through:finalCursor,events:[{
+   ...feeBody.historyEvidence[0]!,generation:'1',blockNumber:'6',blockHash:feeBody.proof.blockHash,
+   transactionHash:feeBody.proof.transactionHash}]};
+  const pinned=(value:unknown)=>{const bytes=Buffer.from(JSON.stringify(value));return {bytes,sha256:createHash('sha256').update(bytes).digest('hex')};};
+  const window=pinned({...finalHistory,digest:gasDigest(finalHistory),status:'BOUNDED_BASE_ROTATION_HISTORY_OBSERVED',
+   cursorPersisted:false,ledgerPosted:false,financialExecutionEnabled:false});
+  const settlement=pinned({...feeBody,digest:gasDigest(feeBody),status:'FINALIZED_BASE_REPLACEMENT_EXECUTION_OBSERVED',
+   ledgerPosted:false,financialExecutionEnabled:false});
+  const replay=()=>rehearseReplayRotationWindow(pool!,window,async request=>{
+   assert.deepEqual(request,{kind:'execution',transactionHash:feeBody.proof.transactionHash,logIndex:'5',generation:'1'});
+   await assert.rejects(rehearseReplayRotationWindow(pool!,window,async()=>assert.fail('competing replay ran')),/already running/);
+   return settlement;
+  });
+  const wrong={...feeBody,historyEvidence:[{...feeBody.historyEvidence[0]!,eventDigest:'d'.repeat(64)}]};
+  await assert.rejects(rehearseReplayRotationWindow(pool!,window,async()=>pinned({...wrong,digest:gasDigest(wrong),
+   status:'FINALIZED_BASE_REPLACEMENT_EXECUTION_OBSERVED',ledgerPosted:false,financialExecutionEnabled:false})),/omits the exact replay event/);
+  assert.equal((await ledger.verify()).head.sequence,'7');
+  await pool.query(`CREATE FUNCTION public.stop_rotation_cursor() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'synthetic cursor crash after journal'; END $$;
+    CREATE TRIGGER stop_rotation_cursor BEFORE INSERT ON orio_rotation.history_windows
+    FOR EACH ROW EXECUTE FUNCTION public.stop_rotation_cursor()`);
+  await assert.rejects(replay(),/cursor crash after journal/);
+  assert.deepEqual((await pool.query('SELECT frontier FROM orio_rotation.history_cursors')).rows[0].frontier,to);
+  const postCrashHead=(await ledger.verify()).head;
+  assert.equal(postCrashHead.sequence,'8');
+  await pool.query('DROP TRIGGER stop_rotation_cursor ON orio_rotation.history_windows');
+  assert.deepEqual(await replay(),{through:finalCursor,cursorPersisted:true,financialExecutionEnabled:false,verifiedReports:1,resumed:false});
+  assert.deepEqual(await rehearseReplayRotationWindow(pool!,window,async()=>assert.fail('completed report was fetched again')),
+   {through:finalCursor,cursorPersisted:true,financialExecutionEnabled:false,verifiedReports:0,resumed:true});
+  assert.deepEqual((await ledger.verify()).head,postCrashHead);
   const bookedFee=new Map((await ledger.balances()).map(row=>[row.id,row.units]));
   assert.equal(bookedFee.get(rotationAccount(key,'erc20:8453:'+master,'company_cash')),'58');
   assert.equal(bookedFee.get(rotationAccount(key,'erc20:8453:'+replacement,'reserve_cash')),active.state.reserveMasterUnits);
   assert.equal(bookedFee.get(rotationAccount(key,'erc20:8453:'+replacement,'company_cash')),active.company_units);
   assert.deepEqual(await readSnapshot(),{...active,version:'10'});
-  const finalCursor={...to,blockNumber:'6',blockHash:feeBody.proof.blockHash,version:'10'};
-  await advanceEconomics({...history,cursor:to,through:finalCursor,events:[{
-   ...feeBody.historyEvidence[0]!,generation:'1',blockNumber:'6',blockHash:feeBody.proof.blockHash,
-   transactionHash:feeBody.proof.transactionHash}]});
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool)await pool.end();
