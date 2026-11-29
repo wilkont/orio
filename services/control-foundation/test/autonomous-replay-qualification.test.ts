@@ -41,3 +41,25 @@ test('limits finality delays and checks the deadline before each invoke',async()
  await assert.rejects(observeQualificationReplay({...checks,checkWindow:()=>{throw Error('expired');},invoke:async()=>{calls++;}}),/expired/);
  assert.equal(calls,9);
 });
+
+const resume=(block:string,log:string,count:number,steps:number)=>({ok:true,result:{
+ state:'DURABLE_REPLAY_PREFIX',throughBlock:block,logIndex:log,completedFinancialFacts:count,durableSteps:steps,
+ blockHash:'0x'+'1'.repeat(64),
+}});
+test('explicit durable resume does not repeat committed financial facts or treat transport failure as a retry',async()=>{
+ const start=resume('63541125','12',2,1852);
+ let calls=0;
+ await assert.rejects(observeQualificationReplay({...checks,resume:start,invoke:async()=>{calls++;throw Error('unknown invoke outcome');}}),
+  /unknown invoke outcome/);
+ assert.equal(calls,1);
+ const result=await observeQualificationReplay({...checks,resume:start,invoke:async()=>ok('CLAIM_IMPORTED',63541137)});
+ assert.equal(result.invocations,1);
+ assert.equal(result.resumedDurableSteps,1852);
+ const terminal=await observeQualificationReplay({...checks,resume:resume('63541137','6',3,1853),
+  invoke:async()=>assert.fail('already committed terminal payout')});
+ assert.equal(terminal.invocations,0);
+ assert.equal(terminal.databaseAuditRequired,true);
+ for(const bad of [resume('63541125','13',2,1852),resume('63541125','12',1,1852),resume('63541137','6',3,2)])
+  await assert.rejects(observeQualificationReplay({...checks,resume:bad,invoke:async()=>assert.fail('bad resume')}),
+   /Invalid durable replay/);
+});

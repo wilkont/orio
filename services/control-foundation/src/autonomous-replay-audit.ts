@@ -1,14 +1,10 @@
 import type { PoolClient } from 'pg';
-import { qualificationSettlement as settlement } from './autonomous-replay-fixture.ts';
+import { qualificationFacts,qualificationSettlement as settlement } from './autonomous-replay-fixture.ts';
 import { gasDigest } from './gas-policy.ts';
 import { ControlLedger } from './ledger.ts';
 import type { Checkpoint } from './ledger.ts';
 
-const facts = [
-  ['0xdf85b8a7245fcb236cd357988357eb66944146b51bf3ba7dadb47a0b373fa88b','60','b8aa3613a35efa15359b8c356991cf37bd435b87e8895f3098159fb4d5604740'],
-  ['0xf14b6e883e0b2ceee6dc0667f4ac909c7c4400d5e04f34b88a5d3e83880c4877','12','5fc5babe0ce5172ea42c7c041b9e5d9b89b2eb69972745babae04e9d3a68d5dc'],
-  [settlement.payout.transactionHash,settlement.payout.logIndex,'d4121600d3881bdfb9548bdcabaf081d4590b5232cdc15d04cac526e4759bb7a'],
-] as const;
+const facts=qualificationFacts.map(f=>[f.transactionHash,f.logIndex,f.proofDigest] as const);
 const expectedBalances = { reserve:'8908000', company:'102000', claims:'0' };
 const asset = `erc20:84532:${settlement.deployment.master}`;
 const account = (label:string) => 'aut_'+gasDigest([settlement.deployment.id,asset,label]);

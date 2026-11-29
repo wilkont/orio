@@ -1,11 +1,25 @@
 import {chainObject} from './chain-evidence.ts';
+import {qualificationFacts,qualificationSettlement} from './autonomous-replay-fixture.ts';
 
-const deploymentBlock=63172720n;
-const expected=[
- {state:'EXECUTION_IMPORTED',block:63540790n},
- {state:'EXECUTION_IMPORTED',block:63541125n},
- {state:'CLAIM_IMPORTED',block:63541137n},
-] as const;
+const deploymentBlock=BigInt(qualificationSettlement.deployment.deploymentBlock);
+const expected=qualificationFacts.map(f=>({...f,block:BigInt(f.blockNumber)}));
+
+export function readQualificationResume(value:unknown){
+ const reply=chainObject(value),result=chainObject(reply.result);
+ const count=result.completedFinancialFacts,steps=result.durableSteps;
+ if(reply.ok!==true||result.state!=='DURABLE_REPLAY_PREFIX'||typeof count!=='number'||!Number.isInteger(count)||count<0||
+  count>expected.length||typeof steps!=='number'||!Number.isInteger(steps)||steps<count||steps>2200||
+  typeof result.throughBlock!=='string'||!/^[1-9][0-9]{0,9}(?![\s\S])/.test(result.throughBlock))
+  throw Error('Invalid durable replay progress');
+ const cursor=BigInt(result.throughBlock),last=expected[count-1],next=expected[count];
+ if(cursor<deploymentBlock||last&&cursor<last.block||next&&cursor>=next.block||
+  count===expected.length&&cursor!==last?.block||
+  steps===0&&(result.blockHash!==null||result.logIndex!=='-1'||cursor!==deploymentBlock)||
+  steps>0&&(typeof result.blockHash!=='string'||!/^0x[0-9a-f]{64}(?![\s\S])/.test(result.blockHash)||
+   result.logIndex!==(last&&last.block===cursor?last.logIndex:((1n<<256n)-1n).toString())))
+  throw Error('Invalid durable replay checkpoint');
+ return {cursor,position:count,durableSteps:steps};
+}
 
 /** Drives one private testnet importer. The database audit independently
  * matches transaction hashes, journals and balances after this observation. */
@@ -14,9 +28,15 @@ export async function observeQualificationReplay(dependencies:{
  wait:()=>Promise<void>;
  checkWindow:()=>void;
  onImported?:(event:{state:string;block:string})=>void;
+ resume?:unknown;
 }){
- let cursor=deploymentBlock-1n,position=0,waiting=0;
- for(let calls=1;calls<=2200;calls++){
+ const initial=dependencies.resume===undefined?{cursor:deploymentBlock-1n,position:0,durableSteps:0}:
+  readQualificationResume(dependencies.resume);
+ let {cursor,position}=initial,waiting=0;
+ const report=(invocations:number)=>({status:'OBSERVED_EXPECTED_IMPORTS',invocations,resumedDurableSteps:initial.durableSteps,
+  throughBlock:String(cursor),databaseAuditRequired:true});
+ if(position===expected.length){dependencies.checkWindow();return report(0);}
+ for(let calls=1;calls<=2200-initial.durableSteps;calls++){
   dependencies.checkWindow();
   const reply=chainObject(await dependencies.invoke());
   if(reply.ok===false){
@@ -36,7 +56,7 @@ export async function observeQualificationReplay(dependencies:{
      if(result.state!==next.state||height!==next.block)throw Error('Unexpected qualification event');
      dependencies.onImported?.({state:next.state,block:String(height)});
      position++;
-     if(position===expected.length)return {status:'OBSERVED_EXPECTED_IMPORTS',invocations:calls,throughBlock:String(height),databaseAuditRequired:true};
+     if(position===expected.length){cursor=height;return report(calls);}
     }
     cursor=height;waiting=0;continue;
    }

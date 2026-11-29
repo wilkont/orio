@@ -4,18 +4,20 @@ import {Pool} from 'pg';
 import {AutonomousImportWorker} from './autonomous-import-worker.ts';
 import {AutonomousSettlement} from './autonomous-settlement.ts';
 import {HttpsAutonomousReader} from './chain-rpc.ts';
-import {ChainFinalityPending} from './chain-evidence.ts';
+import {chainHash,chainObject,chainQuantity,ChainFinalityPending} from './chain-evidence.ts';
 import {autonomousConfiguration} from './finalized-autonomous.ts';
 import type {AutonomousDeployment} from './finalized-autonomous.ts';
 import {metadataCaSha256,metadataHost} from './metadata-iam.ts';
 import {isQualificationSettlementDeployment,qualificationSettlement} from './autonomous-replay-fixture.ts';
+import {readAutonomousReplayPrefix} from './autonomous-replay-prefix.ts';
 
 export const autonomousWorkerLogin='orio_autonomous_worker';
 const database='orio_control_qualification';
 const region='us-east-1';
 
 /** Private, fixed commands only; callers cannot supply any execution parameters. */
-export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker,'step'>,verifyCommittedPayout?:()=>Promise<unknown>){
+export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker,'step'>,verifyCommittedPayout?:()=>Promise<unknown>,
+ readProgress?:()=>Promise<unknown>){
  return async (event:unknown)=>{
   try {
    if(event===null||typeof event!=='object'||Object.getPrototypeOf(event)!==Object.prototype||
@@ -24,6 +26,7 @@ export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker
    const action=Reflect.get(event,'action');
    if(action==='step')return {ok:true,result:await worker.step()};
    if(action==='verify-committed-payout'&&verifyCommittedPayout)return {ok:true,result:await verifyCommittedPayout()};
+   if(action==='read-replay-progress'&&readProgress)return {ok:true,result:await readProgress()};
    throw Error('Invalid importer invocation');
   } catch (error) {
    if(error instanceof ChainFinalityPending)
@@ -73,5 +76,23 @@ export function createQualificationAutonomousImporter(env:Readonly<Record<string
   const sequence=await target.importClaim(payout.transactionHash,payout.logIndex,true);
   if(sequence!==payout.journalSequence)throw Error('Unexpected committed payout journal');
   return {state:'COMMITTED_PAYOUT_REPLAYED',journalSequence:sequence};
+ },async()=>{
+  const client=await pool.connect();
+  let progress;
+  try{progress=await readAutonomousReplayPrefix(client);}finally{client.release();}
+  if(progress.blockHash!==null){
+   const height=BigInt(progress.throughBlock),hash=chainHash(progress.blockHash);
+   await Promise.all([first,second].map(async source=>{
+    const [chain,head,anchor]=await Promise.all([source.request('eth_chainId',[]),
+     source.request('eth_getBlockByNumber',['finalized',false]),
+     source.request('eth_getBlockByNumber',['0x'+height.toString(16),false])]);
+    const finalized=chainObject(head),block=chainObject(anchor);
+    if(chainQuantity(chain)!==84532n||chainQuantity(finalized.number)<height||
+     chainQuantity(block.number)!==height||chainHash(block.hash)!==hash||
+     chainQuantity(finalized.number)===height&&chainHash(finalized.hash)!==hash)
+     throw Error('Durable replay checkpoint is not the agreed finalized block');
+   }));
+  }
+  return progress;
  });
 }

@@ -66,7 +66,10 @@ try {
  let audit;
  try{audit=await auditAutonomousQualificationReplay(client);}
  finally{client.release();}
- if(!Number.isInteger(replay.invocations)||replay.invocations<audit.financialFacts+audit.quietRanges||replay.invocations>2200)
+ const resumedDurableSteps=replay.resumedDurableSteps??0;
+ if(!Number.isInteger(replay.invocations)||replay.invocations<0||!Number.isInteger(resumedDurableSteps)||resumedDurableSteps<0||
+  resumedDurableSteps>audit.financialFacts+audit.quietRanges||
+  replay.invocations+resumedDurableSteps<audit.financialFacts+audit.quietRanges||replay.invocations+resumedDurableSteps>2200)
   throw Error('Replay invocation count does not cover persisted scan history');
  checkPaused(); checkWindow();
  await writeFile(report,JSON.stringify({...audit,replaySha256:replaySha,codeSha256:replay.codeSha256,

@@ -20,7 +20,7 @@ const aws=(...args:string[])=>{
  }catch{throw Error('AWS request failed or its outcome is unknown. Inspect the isolated replay before retrying.');}
 };
 
-if(mode!=='--approved-private-replay'||process.argv.length!==7||fn!=='orio-autonomous-import-q2'||
+if(!['--approved-private-replay','--approved-private-replay-resume'].includes(mode??'')||process.argv.length!==7||fn!=='orio-autonomous-import-q2'||
  !code||!/^[A-Za-z0-9+/]{43}=$/.test(code)||!out?.endsWith('.json')||!Number.isFinite(deadline)||deadline-Date.now()>86_400_000){
  throw Error('Supply approved function, code hash, deadline and new evidence path');
 }
@@ -52,15 +52,18 @@ await writeFile(out,JSON.stringify({status:'STARTED',functionName:fn,codeSha256:
 const dir=await mkdtemp(join(tmpdir(),'orio-replay-response-'));
 const receipt=join(dir,'reply.json');
 try{
- const invoke=async(action:'step'|'verify-committed-payout')=>{
+ const invoke=async(action:'step'|'verify-committed-payout'|'read-replay-progress')=>{
   const meta=aws('lambda','invoke','--function-name',fn,'--cli-read-timeout','100','--cli-binary-format','raw-in-base64-out',
    '--payload',JSON.stringify({action}),receipt);
   if(meta.StatusCode!==200||meta.FunctionError)throw Error('Private Lambda invocation failed');
   return JSON.parse(await readFile(receipt,'utf8'));
  };
+ checkWindow();
+ const resume=mode==='--approved-private-replay-resume'?await invoke('read-replay-progress'):undefined;
  const result=await observeQualificationReplay({checkWindow,wait:()=>pause(15_000),
   invoke:()=>invoke('step'),
   onImported:event=>console.log(JSON.stringify(event)),
+  ...(resume===undefined?{}:{resume}),
  });
  checkWindow();
  const replay=await invoke('verify-committed-payout');

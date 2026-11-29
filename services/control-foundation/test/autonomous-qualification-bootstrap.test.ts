@@ -7,6 +7,7 @@ import {bootstrapAutonomousQualification} from '../src/autonomous-qualification-
 import type {AutonomousDeployment,AutonomousProof} from '../src/finalized-autonomous.ts';
 import {qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
 import {auditAutonomousQualificationReplay} from '../src/autonomous-replay-audit.ts';
+import {readAutonomousReplayPrefix} from '../src/autonomous-replay-prefix.ts';
 import {applyAutonomousExecution,applyAutonomousPayout} from '../src/autonomous-accounting.ts';
 import type {AutonomousAccountingSnapshot,AutonomousJournalSink} from '../src/autonomous-accounting.ts';
 import {initialMonetaryState} from '../src/monetary-engine.ts';
@@ -78,6 +79,14 @@ test('single-snapshot replay audit checks actual saved Sepolia proofs, quiet ran
   pool=new Pool({connectionString:db.href});
   const ledger=new ControlLedger(pool),client=await pool.connect();
   try{
+   const prefix=async()=>{
+    await client.query('SET SESSION AUTHORIZATION orio_autonomous_worker');
+    try{return await readAutonomousReplayPrefix(client);}
+    finally{await client.query('RESET SESSION AUTHORIZATION');}
+   };
+   await assert.rejects(readAutonomousReplayPrefix(client),/Wrong test replay scope/);
+   assert.deepEqual(await prefix(),{state:'DURABLE_REPLAY_PREFIX',throughBlock:c.deploymentBlock,logIndex:'-1',
+    completedFinancialFacts:0,durableSteps:0,blockHash:null});
    await assert.rejects(ControlLedger.verifySnapshot(client),/read-only repeatable snapshot/);
    await assert.rejects(auditAutonomousQualificationReplay(client),/checkpoint/);
    const proofs=JSON.parse(await readFile(new URL('./fixtures/sepolia-replay-facts.json',import.meta.url),'utf8'));
@@ -124,6 +133,14 @@ test('single-snapshot replay audit checks actual saved Sepolia proofs, quiet ran
    assert.equal(audit.quietRanges,rows.length-3);
    assert.ok(audit.quietRanges>1800);
    assert.deepEqual(audit.balances,{reserve:'8908000',company:'102000',claims:'0'});
+   const completed=await prefix();
+   assert.equal(completed.completedFinancialFacts,3);
+   assert.equal(completed.durableSteps,rows.length);
+   assert.equal(completed.logIndex,qualificationSettlement.payout.logIndex);
+   assert.equal(completed.blockHash,proofs.at(-1).proof.blockHash);
+   await client.query("UPDATE orio_autonomous.deployments SET log_index=7");
+   await assert.rejects(prefix(),/cursor differs/);
+   await client.query("UPDATE orio_autonomous.deployments SET log_index=6");
    assert.equal((await auditAutonomousQualificationReplay(client,audit.ledgerHead)).priorCheckpointVerified,true);
    await assert.rejects(auditAutonomousQualificationReplay(client,{...audit.ledgerHead,eventHash:'f'.repeat(64)}),/checkpoint verification failed/);
    await client.query(`UPDATE orio_autonomous.deployments SET state=jsonb_set(state,'{supplyAtoms}','"1"')`);

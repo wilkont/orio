@@ -37,6 +37,15 @@ test('qualification payout probe cannot accept caller-selected claims and is den
  assert.equal(isQualificationSettlementDeployment(qualificationSettlement.deployment),true);
  assert.equal(isQualificationSettlementDeployment({...qualificationSettlement.deployment,controller:c.controller}),false);
 });
+test('durable replay probe rejects caller cursors and is unavailable without a fixed progress reader',async()=>{
+ const command={action:'read-replay-progress'},denied={ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};
+ const worker={step:async()=>assert.fail('Read-only probe must not run importer')};
+ assert.deepEqual(await createAutonomousImportHandler(worker)(command),denied);
+ const status={state:'DURABLE_REPLAY_PREFIX',completedFinancialFacts:0};
+ const probe=createAutonomousImportHandler(worker,undefined,async()=>status);
+ assert.deepEqual(await probe({...command,cursor:'63541125'}),denied);
+ assert.deepEqual(await probe(command),{ok:true,result:status});
+});
 function fixture(logs:unknown[]=[],mutate?:(source:string,method:string,params:unknown[],value:unknown)=>unknown){
  const calls:unknown[][]=[];
  const target:AutonomousImportTarget={cursor:async()=>({blockNumber:'1',logIndex:'-1'}),
