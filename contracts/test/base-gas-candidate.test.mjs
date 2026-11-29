@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import { AbiCoder, Interface, Wallet, ZeroAddress, ZeroHash, concat, id, keccak256, toBeHex } from 'ethers';
 import { bytesToHex, createAddressFromString } from '@ethereumjs/util';
 import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
+import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 
 const artifacts=compileContracts(true,undefined,true), file='src/ORIOBaseGasContracts.sol';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol';
@@ -86,4 +88,71 @@ test('Base candidates pin EntryPoint and paymaster, start paused, and process us
 test('Base-only gas candidate rejects Sepolia even at the pinned EntryPoint address',async()=>{
  const f=await createFixture(artifacts,84532),entryHash=await localEntry(f);
  await assert.rejects(f.deploy(file,'ORIOBaseTreasuryPaymaster',[entryHash,f.authority.address]),/deployment/);
+});
+
+test('two-source Base recovery status follows actual factory-enrolled account freeze, delay and replacement',async()=>{
+ const f=await createFixture(artifacts,8453),entryHash=await localEntry(f);
+ const runtime=target=>f.vm.stateManager.getCode(createAddressFromString(target));
+ const pm=await f.deploy(file,'ORIOBaseTreasuryPaymaster',[entryHash,f.authority.address]);
+ const pmHash=keccak256(await runtime(pm.address));
+ const factory=await f.deploy(file,'ORIOBaseRecoverableGasAccountFactory',[entryHash,pm.address,pmHash]);
+ const owner=new Wallet(bytesToHex(f.outsiderKey)),replacement=new Wallet('0x'+'55'.repeat(32));
+ const guardians=['33','44'].map(k=>new Wallet('0x'+k.repeat(32))).sort((a,b)=>BigInt(a.address)<BigInt(b.address)?-1:1);
+ const addresses=guardians.map(g=>g.address.toLowerCase()),salt=id('synthetic recovery salt');
+ const args=[owner.address,addresses,2,172800,salt];
+ const predicted=(await f.read(factory,'getAddress',args))[0].toLowerCase();
+ ok(await f.call(factory,'createAccount',args));
+ const artifact=artifacts[file].ORIOBaseRecoverableGasAccount;
+ const account={address:predicted,api:new Interface(artifact.abi)};
+ const initCodeHash=keccak256('0x'+artifact.evm.bytecode.object+
+  account.api.encodeDeploy([entryHash,pm.address,pmHash,owner.address,addresses,2,172800]).slice(2));
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+ const roles=[['entry-point',entry],['paymaster',pm],['wallet-factory',factory]];
+ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(roles.map(async ([role,c])=>
+  ({role,address:c.address,runtimeSha256:sha(await runtime(c.address))})))}));
+ const enrollment={schemaVersion:1,chainId:'8453',account:predicted,contractSetDigest:sha(runtimeManifest),
+  walletRuntimeSha256:sha(await runtime(predicted)),initCodeHash,salt,guardians:addresses,threshold:'2',delaySeconds:'172800'};
+ const pack=e=>{const enrollmentBytes=Buffer.from(JSON.stringify(e));return {enrollmentBytes,expectedEnrollmentDigest:sha(enrollmentBytes)};};
+ const blockHash=id('disconnected recovery checkpoint'),pin={blockHash,requireCanonical:true};
+ let queue=Promise.resolve();
+ const reader=(sourceId,alternateOwner=false)=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:'0x'+f.time().toString(16)};
+  assert.deepEqual(params[1],pin);
+  if(method==='eth_getCode')return bytesToHex(await runtime(params[0]));
+  assert.equal(method,'eth_call');
+  const {to,data}=params[0],contract=[factory,pm,account].find(x=>x.address===to);
+  assert.ok(contract);
+  const fn=contract.api.getFunction(data.slice(0,10)),args=contract.api.decodeFunctionData(fn,data);
+  const job=queue.then(async()=>{
+   if(alternateOwner&&fn.name==='owner')return contract.api.encodeFunctionResult(fn,[replacement.address]);
+   return contract.api.encodeFunctionResult(fn,await f.read(contract,fn.name,[...args]));
+  });
+  queue=job.then(()=>{},()=>{});
+  return job;
+ }});
+ const get=extra=>observeBaseWalletRecovery({...pack(enrollment),runtimeManifest,first:reader('one'),second:reader('two'),
+  nowSeconds:Number(f.time()),...extra});
+ assert.equal((await get()).state,'NO_PENDING_RECOVERY');
+ await assert.rejects(get({second:reader('two',true)}),/providers disagree/);
+ await assert.rejects(get(pack({...enrollment,salt:id('different factory salt')})),/not bound/);
+ await assert.rejects(get(pack({...enrollment,walletRuntimeSha256:'a'.repeat(64)})),/runtime code changed/);
+ const expiry=f.time()+60n,digest=(await f.read(account,'recoveryHash',[replacement.address,expiry]))[0];
+ const approvals=guardians.map(g=>[g.address,g.signingKey.sign(digest).serialized]);
+ ok(await f.call(account,'proposeRecovery',[replacement.address,expiry,approvals]));
+ const pending=await get();
+ assert.equal(pending.state,'WAITING_DELAY');
+ assert.equal(pending.oldOwnerExecutionFrozen,true);
+ assert.equal(pending.pending.readyAt,String(f.time()+172800n));
+ assert.equal(pending.pending.authorization,digest);
+ assert.equal(pending.gasRelayerQualified,false);
+ f.advance(172800);
+ assert.equal((await get()).state,'READY_AT_CHECKPOINT');
+ ok(await f.call(account,'finalizeRecovery',[],f.outsiderKey));
+ const recovered=await get();
+ assert.equal(recovered.owner,replacement.address.toLowerCase());
+ assert.equal(recovered.ownerRevision,'1');
+ assert.equal(recovered.recoveryNonce,'1');
+ assert.equal(recovered.oldOwnerExecutionFrozen,false);
+ assert.equal(recovered.submitted,false);
 });
