@@ -13,6 +13,9 @@ import type { Deployment } from '../src/release.ts';
 import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
 import { ControlLedger } from '../src/ledger.ts';
 import { reconcileLocalBaseGasTreasuryOpening } from '../src/base-gas-treasury-opening.ts';
+import { classifyBaseGasLiquidity,observeLocalBaseGasLiquidity } from '../src/base-gas-treasury-liquidity.ts';
+import { GasControls,gasAccounts } from '../src/gas-controls.ts';
+import { quoteGas } from '../src/gas-policy.ts';
 
 const keys=generateKeyPairSync('ed25519');
 const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
@@ -110,6 +113,20 @@ test('treasury transport only reads the bound sender nonce and exact receipt/tra
  await assert.rejects(r.request('eth_getTransactionReceipt',[word(8n)]),/Unsupported/);
  await assert.rejects(r.request('eth_sendRawTransaction' as never,['0x01']),/Unsupported/);
  assert.equal(reads,2);
+});
+test('liquidity recommendations are capped and suppressed if held ETH alone explains low availability or outcomes are uncertain',()=>{
+ const low={availableWei:'50',heldWei:'100',depositWei:'150',uncertainReservations:0,
+  lowWaterAvailableWei:'75',targetDepositWei:'150',maxAdvisoryTopUpWei:'20'};
+ assert.equal(classifyBaseGasLiquidity(low).status,'LOW_AVAILABLE_NO_TOP_UP');
+ const offer=classifyBaseGasLiquidity({...low,targetDepositWei:'200'});
+ assert.equal(offer.advisoryTopUpWei,'20');
+ assert.equal(offer.transferAuthorized,false);
+ for(const state of [{uncertainReservations:1},{depositWei:'130'},{depositWei:'151'}]){
+  const bad=classifyBaseGasLiquidity({...low,...state});
+  assert.equal(bad.status,'RECONCILIATION_REQUIRED');
+  assert.equal(bad.advisoryTopUpWei,null);
+ }
+ assert.throws(()=>classifyBaseGasLiquidity({...low,availableWei:'0.01'}),/Invalid treasury ETH amount/);
 });
 
 test('scoped company ETH credit records deposit and fee once, and does not touch prepayments or reserves',
@@ -213,7 +230,46 @@ test('scoped company ETH credit records deposit and fee once, and does not touch
     description:'Compensating fixture journal',postings:[{accountId:available,side:'credit',units:'1'},
      {accountId:capital,side:'debit',units:'1'}]});
    assert.equal((await reconcile({currentDeposit:1100})).availableWei,'1100');
-   await admin.query(`INSERT INTO orio_gas.reservations VALUES('simulated-post-opening-reservation','{"chainId":"8453"}',repeat('a',64),1)`);
+   const f=fixture({currentDeposit:1100});
+   const policy=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contractSetDigest:deployment.contractSetDigest,
+    paymaster,lowWaterAvailableWei:'1080',targetDepositWei:'1250',maxAdvisoryTopUpWei:'100',maximumFinalizedAgeSeconds:30}));
+   const observe=(currentDeposit=1100,expectedPolicySha256=sha(policy),time=now)=>{
+    const source=fixture({currentDeposit});
+    return observeLocalBaseGasLiquidity(owner,{contractSetDigest:deployment.contractSetDigest,runtimeManifest,
+     policyBytes:policy,expectedPolicySha256,first:source.first,second:source.second,clock:()=>time});
+   };
+   assert.equal((await observe()).status,'ABOVE_LOW_WATER');
+   await assert.rejects(observe(1100,'f'.repeat(64)),/independently pinned/);
+   await assert.rejects(observe(1100,sha(policy),now+31000),/observation expired/);
+   const heldAt=Date.now(),evidence='e'.repeat(64),t=(ms:number)=>new Date(ms).toISOString();
+   const quote=quoteGas({transactionId:'fixture-held-gas',ownerRef:'fixture-user',chainId:'8453',action:'TRANSFER',
+    actionDigest:evidence,paymentAsset:'USDC_FIXTURE',paymentKind:'STABLECOIN',paymentMethod:'PREPAID',
+    rate:{unitsNumerator:'1',weiDenominator:'1',evidenceDigest:evidence},estimatedAt:t(heldAt-1000),expiresAt:t(heldAt+120000),
+    operations:[{operationId:'transfer',callDigest:evidence,executionGasLimit:'20',maxFeePerGasWei:'2',
+     l1DataFeeCapWei:'3',otherNetworkFeeCapWei:'1'}]},t(heldAt));
+   const accounts=gasAccounts(quote);
+   await ledger.createAccount({id:accounts.prepaid,asset:quote.paymentAsset,normalSide:'credit',allowNegative:false});
+   await ledger.createAccount({id:'fixture_usdc_cash',asset:quote.paymentAsset,normalSide:'debit',allowNegative:false});
+   await ledger.post({idempotencyKey:'simulated-user-gas-prepayment',externalRef:'simulated-user-gas-prepayment',
+    description:'Isolated test prepayment',postings:[{accountId:'fixture_usdc_cash',side:'debit',units:'100'},
+     {accountId:accounts.prepaid,side:'credit',units:'100'}]});
+   const controls=new GasControls(admin);
+   await controls.reserve(quote,{ownerRef:quote.ownerRef,quoteDigest:quote.digest,actionDigest:quote.actionDigest,
+    maximumPaymentUnits:quote.maximumPaymentUnits,authorizationDigest:evidence});
+   const availableReport=await observe();
+   assert.equal(availableReport.status,'LOW_WATER_REPLENISHMENT_REVIEW');
+   assert.equal(availableReport.bookAvailableWei,'1056');
+   assert.equal(availableReport.heldWei,'44');
+   assert.equal(availableReport.advisoryTopUpWei,'100');
+   assert.equal(availableReport.fundingEvidenceDigest,c.evidenceDigest);
+   assert.equal(availableReport.productionEvidence,false);
+   assert.equal(availableReport.transferAuthorized,false);
+   await controls.prepare(quote.transactionId,'transfer','eip155:8453:reservation:'+'a'.repeat(64),evidence);
+   const blocked=await observe();
+   assert.equal(blocked.status,'RECONCILIATION_REQUIRED');
+   assert.equal(blocked.uncertainReservations,1);
+   assert.equal(blocked.advisoryTopUpWei,null);
+   assert.equal((await observe(1099)).netUnreconciledWei,'-1');
    await assert.rejects(reconcile({currentDeposit:1100}),/reservations prevent opening certification/);
   }finally{owner.release();}
  }finally{
