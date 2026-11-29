@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash,generateKeyPairSync,sign } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { readFile,readdir } from 'node:fs/promises';
 import test from 'node:test';
+import { setTimeout } from 'node:timers/promises';
+import { Pool } from 'pg';
 import { HttpsBaseTreasuryReader } from '../src/chain-rpc.ts';
 import type { BaseTreasuryReader } from '../src/chain-rpc.ts';
 import { baseGasFundingApprovalBytes,draftBaseGasTreasuryDeposit,verifyBaseGasTreasuryDeposit } from '../src/base-gas-treasury-funding.ts';
 import type { BaseGasFundingPermit } from '../src/base-gas-treasury-funding.ts';
 import type { Deployment } from '../src/release.ts';
+import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
+import { ControlLedger } from '../src/ledger.ts';
 
 const keys=generateKeyPairSync('ed25519');
 const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
@@ -101,4 +107,99 @@ test('treasury transport only reads the bound sender nonce and exact receipt/tra
  await assert.rejects(r.request('eth_getTransactionReceipt',[word(8n)]),/Unsupported/);
  await assert.rejects(r.request('eth_sendRawTransaction' as never,['0x01']),/Unsupported/);
  assert.equal(reads,2);
+});
+
+test('scoped company ETH credit records deposit and fee once, and does not touch prepayments or reserves',
+ {skip:!process.env.ORIO_TEST_CONTAINER},async()=>{
+ const url=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank'),container=process.env.ORIO_TEST_CONTAINER??'';
+ const docker=(...args:string[])=>execFileSync('docker',args,{encoding:'utf8'}).trim();
+ const db='orio_base_treasury_qualification',login='orio_base_treasury_credit_worker',runtime='orio_local_treasury_test_runtime';
+ if(!/^orio-control-test-[a-f0-9-]{36}$/.test(container)||url.hostname!=='127.0.0.1'||url.pathname!=='/orio_test'||
+    docker('port',container,'5432')!==url.host||
+    docker('inspect','--format','{{range .Mounts}}{{.Type}} {{.Destination}}{{end}}',container)!=='tmpfs /var/lib/postgresql/data')
+  throw Error('Use isolated PostgreSQL container');
+ const root=new Pool({connectionString:url.href});
+ let made=false,admin:Pool|undefined,worker:Pool|undefined;
+ try{
+  const sql=await readFile(new URL('../pending-migrations/027_base_company_treasury_local_credit.sql',import.meta.url),'utf8');
+  const rejected=await root.connect();
+  try{await assert.rejects(rejected.query(sql),/disposable qualification database/);}
+  finally{try{await rejected.query('ROLLBACK');}finally{rejected.release();}}
+  await root.query('CREATE DATABASE '+db);made=true;
+  const local=new URL(url);local.pathname='/'+db;
+  admin=new Pool({connectionString:local.href});
+  const migrations=new URL('../migrations/',import.meta.url);
+  for(const f of(await readdir(migrations)).filter(f=>/^\d{3}_.+\.sql$/.test(f)).sort())
+   await admin.query((await readFile(new URL(f,migrations),'utf8')).replaceAll('orio_ledger_runtime',runtime));
+  await admin.query(sql);
+  await admin.query(`CREATE ROLE ${login} LOGIN PASSWORD 'disposable-company-gas-credit-fixture';
+   GRANT orio_base_treasury_credit TO ${login};
+   REVOKE CONNECT,TEMPORARY ON DATABASE ${db} FROM PUBLIC;
+   GRANT CONNECT ON DATABASE ${db} TO ${login}`);
+  const scoped=new URL(local);scoped.username=login;scoped.password='disposable-company-gas-credit-fixture';
+  worker=new Pool({connectionString:scoped.href,max:2});
+  const invoke='SELECT orio_gas.apply_bound_base_company_credit() AS receipt';
+  await assert.rejects(worker.query(invoke),/No staged/);
+  const prepared=await prepareBaseCompanyGasAccounting({...fixture(),transactionHash:txHash,logIndex:'4'});
+  assert.equal(prepared.ledgerPosted,false);
+  const c=prepared.command;
+  await admin.query('INSERT INTO orio_gas.base_company_credit_commands VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+   [c.login,c.authorizationId,c.authorizationDigest,c.receiptRef,c.evidenceDigest,c.depositWei,c.depositBeforeWei,
+    c.depositAfterWei,c.executionFeeWei,c.l1FeeWei,c.operatorFeeWei]);
+  for(const q of ["SELECT orio_gas.apply_bound_base_company_credit('arbitrary')",
+    'SELECT * FROM orio_gas.base_company_credit_commands','SELECT * FROM orio_ledger.balances',
+    "SELECT orio_ledger.post_journal('foreign','foreign','foreign','[]')"])
+   await assert.rejects(worker.query(q),/permission denied|does not exist/);
+  await assert.rejects(worker.query(invoke),/opening balance changed/);
+  const ledger=new ControlLedger(admin),asset='native:8453:ETH',available='gas_eth_available_8453',
+   capital='gas_company_contributed_capital_8453', expense='gas_company_setup_expense_8453';
+  await ledger.createAccount({id:available,asset,normalSide:'debit',allowNegative:false});
+  await ledger.createAccount({id:capital,asset,normalSide:'credit',allowNegative:false});
+  await ledger.post({idempotencyKey:'synthetic-opening',externalRef:'synthetic-opening',description:'Prior isolated company gas account only',
+   postings:[{accountId:available,side:'debit',units:'100'},{accountId:capital,side:'credit',units:'100'}]});
+  const initial=await ledger.verify();
+  for(const setup of [
+   {sql:"INSERT INTO orio_settlement.receipt_claims VALUES($1,'conversion','unrelated-previous-claim')",
+    args:[c.receiptRef],error:/duplicate key/},
+   {sql:`INSERT INTO orio_gas.reservations VALUES('simulated-existing-use','{"chainId":"8453"}',repeat('d',64),1)`,
+    args:[],error:/after Base gas reservations/},
+  ]){
+   const probe=await admin.connect();
+   try{
+    await probe.query('BEGIN');
+    await probe.query(setup.sql,setup.args);
+    await probe.query('SET LOCAL SESSION AUTHORIZATION '+login);
+    await assert.rejects(probe.query(invoke),setup.error);
+   }finally{try{await probe.query('ROLLBACK');}finally{probe.release();}}
+  }
+  await admin.query(`CREATE FUNCTION public.reject_company_gas_credit() RETURNS trigger LANGUAGE plpgsql
+   AS $$ BEGIN RAISE EXCEPTION 'injected credit receipt failure'; END $$;
+   CREATE TRIGGER reject_company_gas_credit BEFORE INSERT ON orio_gas.base_company_credit_receipts
+   FOR EACH ROW EXECUTE FUNCTION public.reject_company_gas_credit()`);
+  await assert.rejects(worker.query(invoke),/injected credit receipt failure/);
+  assert.deepEqual(await ledger.verify(initial.head),initial);
+  assert.equal((await admin.query('SELECT 1 FROM orio_settlement.receipt_claims WHERE external_ref=$1',[c.receiptRef])).rowCount,0);
+  await admin.query(`DROP TRIGGER reject_company_gas_credit ON orio_gas.base_company_credit_receipts;
+   DROP FUNCTION public.reject_company_gas_credit()`);
+  const [a,b]=await Promise.all([worker.query(invoke),worker.query(invoke)]),receipt=a.rows[0].receipt;
+  assert.deepEqual(b.rows[0].receipt,receipt);
+  assert.equal(receipt.journalSequence,'2');
+  assert.equal(receipt.companyNetworkFeeWei,'60610');
+  assert.equal(receipt.financialExecutionEnabled,false);
+  assert.equal((await admin.query('SELECT * FROM orio_gas.base_company_credit_receipts')).rowCount,1);
+  assert.deepEqual(Object.fromEntries((await ledger.balances()).map(x=>[x.id,x.units])),
+   {[available]:'1100',[capital]:'61710',[expense]:'60610'});
+  assert.equal((await ledger.verify(initial.head)).ok,true);
+ }finally{
+  await Promise.all([worker?.end(),admin?.end()]);
+  try{
+   if(made){
+    for(let i=0;;i++){
+     try{await root.query('DROP DATABASE '+db);break;}
+     catch(error){if((error as {code?:string}).code!=='55006'||i===9)throw error;await setTimeout(100);}
+    }
+    await root.query('DROP ROLE IF EXISTS '+login+',orio_base_treasury_credit,'+runtime);
+   }
+  }finally{await root.end();}
+ }
 });

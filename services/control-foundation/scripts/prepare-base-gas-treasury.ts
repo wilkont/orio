@@ -2,7 +2,8 @@ import { constants } from 'node:fs';
 import { open,writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HttpsBaseTreasuryReader,parseRpcHeaders } from '../src/chain-rpc.ts';
-import { draftBaseGasTreasuryDeposit,readBaseGasFundingApproval,verifyBaseGasTreasuryDeposit } from '../src/base-gas-treasury-funding.ts';
+import { draftBaseGasTreasuryDeposit,readBaseGasFundingApproval } from '../src/base-gas-treasury-funding.ts';
+import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
 
 const [bundle,expectedTrustDigest,out,mode,transactionHash,logIndex]=process.argv.slice(2);
 const checking=mode==='--verify-receipt';
@@ -39,7 +40,7 @@ if(!bundle||!expectedTrustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(expectedTrustD
    {sender:permit.sender,...(checking&&transactionHash?{transactionHash}:{})});
  };
  const evidence={approval,trust,expectedTrustDigest,deployment,runtimeManifest,first:reader('FIRST'),second:reader('SECOND')};
- const result=checking&&transactionHash&&logIndex?await verifyBaseGasTreasuryDeposit({...evidence,transactionHash,logIndex}):
+ const result=checking&&transactionHash&&logIndex?await prepareBaseCompanyGasAccounting({...evidence,transactionHash,logIndex}):
   await draftBaseGasTreasuryDeposit(evidence);
  await writeFile(out,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
  console.log(checking?'Finalized Base Gas Treasury evidence matched; no ledger or funds were touched.':

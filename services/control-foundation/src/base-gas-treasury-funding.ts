@@ -156,7 +156,7 @@ export async function verifyBaseGasTreasuryDeposit(input:Input&{transactionHash:
   return {blockHash:receipt.blockHash,blockNumber:receipt.blockNumber,includedAtMs:String(time),
    networkFees:{executionWei:String(used*price),l1Wei:String(l1),operatorWei:String(operator),totalWei:String(networkFee)}};
  }));
- if(JSON.stringify(a)!==JSON.stringify(b))throw Error('Funding outcome providers disagree');
+ if(!a||!b||JSON.stringify(a)!==JSON.stringify(b))throw Error('Funding outcome providers disagree');
  return {status:'FINALIZED_BASE_COMPANY_GAS_DEPOSIT_OBSERVED' as const,authorizationId:p.authorizationId,authorizationDigest,
   transactionHash,logIndex:input.logIndex,paymaster:p.paymaster,depositWei:p.depositWei,entryPointDepositWei:String(expected),
   ...a,ledgerPosted:false,financialExecutionEnabled:false};
