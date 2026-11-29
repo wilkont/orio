@@ -160,6 +160,10 @@ test('dedicated native recovery receipt books and refunds atomically without reu
  };
  await fund(ledger,q);
  await controls.reserve(q,a);
+ const loadedHold=await controls.signingReservation(q.transactionId);
+ assert.equal(loadedHold.authorizationDigest,a.authorizationDigest);
+ assert.equal(loadedHold.quote.digest,q.digest);
+ assert.ok(BigInt(loadedHold.reserveReceipt.sequence)>0n);
  await assert.rejects(close(recovered,'f'.repeat(64)),/Untrusted verified recovery/);
  await assert.rejects(close(),/exact separate relay/);
  await controls.prepare(q.transactionId,'finalize-recovery',executionRef,evidence);

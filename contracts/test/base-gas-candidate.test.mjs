@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import { AbiCoder, Interface, Wallet, ZeroAddress, ZeroHash, concat, id, keccak256, toBeHex } from 'ethers';
+import { AbiCoder, Interface, Transaction, Wallet, ZeroAddress, ZeroHash, concat, id, keccak256, toBeHex } from 'ethers';
 import { bytesToHex, createAddressFromString,hexToBytes } from '@ethereumjs/util';
 import {createTxFromRLP} from '@ethereumjs/tx';
 import {createBlock} from '@ethereumjs/block';
@@ -11,6 +11,7 @@ import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
+import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
 
 const artifacts=compileContracts(true,undefined,true), file='src/ORIOBaseGasContracts.sol';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol';
@@ -196,9 +197,51 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const renewedVerified=await verifyBaseRecoveryRelayConsent(renewedInput);
  assert.equal(renewedVerified.intent.data,renewed.intent.data);
  const nonce=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
+ const draftPeers=(sourceId,drift)=>{
+  const original=reader(sourceId);
+  return {state:{...original,async request(method,params){
+   if(drift==='proposal'&&method==='eth_call'&&params[0].data===id('pendingRecovery()').slice(0,10))return '0x'+'0'.repeat(192);
+   return original.request(method,params);
+  }},
+   fees:{sourceId,async request(method,params){
+    if(method==='eth_getBlockByNumber')return {...await original.request(method,params),baseFeePerGas:'0x7'};
+    if(method==='eth_call')return '0x'+(drift==='fees'?'ff':'2').padStart(64,'0');
+    return original.request(method,params);
+   }},
+   balance:{sourceId,async request(method,params){
+    assert.equal(method,'eth_getBalance');
+    assert.deepEqual(params,[f.sender,pin]);
+    return drift==='balance'?'0x1':'0x1000000';
+   }},
+   nonce:{sourceId,async request(method,params){
+    assert.equal(method,'eth_getTransactionCount');
+    assert.deepEqual(params,[f.sender,'pending']);
+    return '0x'+(drift==='nonce'?nonce+1n:nonce).toString(16);
+   }}};
+ };
+ const reserveReceipt={sequence:'1',requestHash:'a'.repeat(64),eventHash:'b'.repeat(64)};
+ const held={quote:renewed.quote,reserveReceipt,authorizationDigest:renewedVerified.authorization.authorizationDigest};
+ const preparation={...renewedInput,clock:nowString,relayerNonce:String(nonce),maxPriorityFeePerGasWei:'2',
+  first:draftPeers('relay-one'),second:draftPeers('relay-two'),loadHeldReservation:async id=>{
+   assert.equal(id,renewed.quote.transactionId);
+   return held;
+  }};
+ for(const [drift,error] of [['nonce',/balance or pending nonce/],['balance',/balance or pending nonce/],['proposal',/Pending recovery changed/]])
+  await assert.rejects(prepareBaseRecoverySigningDraft({...preparation,second:draftPeers('relay-two',drift)}),error);
+ await assert.rejects(prepareBaseRecoverySigningDraft({...preparation,first:draftPeers('relay-one','fees'),
+  second:draftPeers('relay-two','fees')}),/prices exceed/);
+ await assert.rejects(prepareBaseRecoverySigningDraft({...preparation,loadHeldReservation:async()=>({...held,authorizationDigest:'c'.repeat(64)})}),
+  /committed recovery gas reservation/);
+ const prepared=await prepareBaseRecoverySigningDraft(preparation);
+ assert.equal(prepared.persistedForSigning,false);
+ assert.equal(prepared.signed,false);
+ assert.equal(prepared.nonceLocked,false);
+ assert.deepEqual(prepared.reserveReceipt,reserveReceipt);
  const operator=new Wallet(bytesToHex(f.key));
  const raw=await operator.signTransaction({type:2,chainId:8453,to:account.address,nonce,gasLimit:100000n,
   maxFeePerGas:10n,maxPriorityFeePerGas:2n,data:renewed.intent.data,value:0n,accessList:[]});
+ assert.equal(Transaction.from(raw).unsignedSerialized,prepared.unsignedType2);
+ assert.equal(Transaction.from(raw).unsignedHash,prepared.signingDigest);
  const typed=createTxFromRLP(hexToBytes(raw),{common:f.vm.common});
  const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const finalized=await runTx(f.vm,{tx:typed,block});

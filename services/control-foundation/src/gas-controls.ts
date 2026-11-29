@@ -137,7 +137,7 @@ export class GasControls {
 
   /** Trusted signing coordinator only. Load committed monetary inputs; never accept
    * a caller-supplied quote or a fabricated journal receipt at the signer boundary. */
-  async signingReservation(transactionId:string):Promise<{quote:GasQuote;reserveReceipt:Receipt}> {
+  async signingReservation(transactionId:string):Promise<{quote:GasQuote;reserveReceipt:Receipt;authorizationDigest:string}> {
     return this.transaction(async client=>{
       const reservation=await this.locked(client,transactionId);
       if(await this.closure(client,transactionId))throw new Error('Gas reservation is closed');
@@ -145,7 +145,8 @@ export class GasControls {
       const row=(await client.query<{sequence:string;request_hash:string;event_hash:string}>(
         'SELECT sequence::text,request_hash,event_hash FROM orio_ledger.journals WHERE sequence=$1',[reservation.reserve_sequence])).rows[0];
       if(!row)throw new Error('Missing committed gas reservation journal');
-      return {quote:structuredClone(reservation.quote),reserveReceipt:{sequence:row.sequence,requestHash:row.request_hash,eventHash:row.event_hash}};
+      return {quote:structuredClone(reservation.quote),authorizationDigest:reservation.authorization_digest,
+        reserveReceipt:{sequence:row.sequence,requestHash:row.request_hash,eventHash:row.event_hash}};
     });
   }
 
