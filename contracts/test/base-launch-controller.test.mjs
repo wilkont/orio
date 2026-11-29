@@ -4,7 +4,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createBlock } from '@ethereumjs/block';
 import { createTxFromRLP } from '@ethereumjs/tx';
 import { runTx } from '@ethereumjs/vm';
-import { AbiCoder, Interface, Transaction, TypedDataEncoder, Wallet, ZeroHash, getAddress, id, keccak256 } from 'ethers';
+import { AbiCoder, Interface, Transaction, TypedDataEncoder, Wallet, ZeroHash, concat, getAddress, id, keccak256, toBeHex } from 'ethers';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { compileAutonomousContracts } from '../scripts/compile-autonomous.mjs';
 import { compileContracts } from '../scripts/compile.mjs';
@@ -16,6 +16,10 @@ import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees
 import { verifyBaseReserveOracle } from '../scripts/verify-base-reserve-oracle.mjs';
 import { verifyBaseGovernanceTransaction } from '../scripts/verify-base-governance-transaction.mjs';
 import { observeBasePurchaseState,previewBasePurchase } from '../sdk/base-wallet-purchase-state.mjs';
+import { prepareBaseWalletAction,prepareReservedBaseWalletPermit,quoteBaseWalletAction } from '../sdk/base-wallet-quote.mjs';
+import { baseAccountAuthorizationHash,basePackedUserOperationHash } from '../sdk/base-wallet-signed-operation.mjs';
+import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
+import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { syntheticLegalBundle } from '../../services/control-foundation/test/fixtures/base-launch-legal.ts';
@@ -104,7 +108,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  ok(await f.call(pm,'deposit',[],f.key,minimumDepositWei));
  const draft=await preflight({stage:'schedule'});
  assert.equal(draft.gasTreasury.depositWei,String(minimumDepositWei));
- return {draft,runtimeManifest,reader,preflight};
+ return {draft,runtimeManifest,reader,preflight,pm,wallet};
 }
 
 test('inactive deployment and finalized-code-bound factory handoffs deploy at predicted addresses in a disconnected Base VM',async()=>{
@@ -386,7 +390,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
  ok(await f.call(a,'set',[100_000_000,f.time()]));
  ok(await f.call(b,'set',[100_000_000,f.time()]));
- const {draft,runtimeManifest,reader,preflight}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
+ const {draft,runtimeManifest,reader,preflight,pm,wallet:walletFactory}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
  ok(await f.govern(f.authority,'grantRole',[id('CANCELLER_ROLE'),outsider.address]));
  await assert.rejects(preflight({stage:'schedule'}),/governance role count/);
  ok(await f.govern(f.authority,'revokeRole',[id('CANCELLER_ROLE'),outsider.address]));
@@ -546,6 +550,82 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  if(process.env.ORIO_TEST_CONTAINER)await t.test('scoped PostgreSQL mainnet-shaped rehearsal imports finalized events without skipping or replaying money',async()=>{
   const {verifyBaseLedgerFixture}=await import('./helpers/base-ledger-fixture.mjs');
   await verifyBaseLedgerFixture(scope,{payout},(change,height=4)=>{disputedCursor=change?height:0;});
+ });
+ await t.test('one exact purchase passes wallet preflight and runs through real EntryPoint sponsored validation',async()=>{
+  ok(await f.call(controller,'reconcileZeroSupply',[],f.outsiderKey));
+  const guardians=['0x'+'22'.repeat(20),'0x'+'33'.repeat(20)];
+  const walletArgs=[outsider.address,guardians,2,172800,ZeroHash];
+  const sender=(await f.read(walletFactory,'getAddress',walletArgs))[0].toLowerCase();
+  ok(await f.call(walletFactory,'createAccount',walletArgs));
+  ok(await f.call(master,'mintFixture',[sender,1000000n]));
+  const runtimeHash=keccak256(await f.vm.stateManager.getCode(createAddressFromString(sender)));
+  const reopened=await verifyActivatedBaseDeployment(scope),pState=await observeBasePurchaseState(reopened,scope);
+  const input={requestId:id('full wallet funded purchase'),version:pState.stateVersion,grossMasterUnits:'1000000',minimumAtoms:'1'};
+  const action=prepareBaseWalletAction(reopened,sender,'PURCHASE',input);
+  const estimate={...action,operationId:'base-test-vm-purchase',estimatedAt:now,
+   expiresAt:new Date(Number(f.time()+60n)*1000).toISOString(),feeObservation:{
+    status:'UNFINALIZED_PRICE_ESTIMATE_ONLY',chainId:'8453',oracle:'0x420000000000000000000000000000000000000f',
+    blockNumber:'8',blockHash:blockHash(8),blockTimestamp:String(f.time()),baseFeeWei:'7',l1FeeWei:'1000',
+    operatorFeeWei:'0',unsignedBundleBytes:'4096',outerGasLimit:'2000000',sources:['fixture-one','fixture-two']},
+   feePolicy:{bundleOperationCount:1,executionGasLimit:'1900000',preVerificationGas:'100000',maxFeePerGasWei:'100000000',
+    maxPriorityFeePerGasWei:'1000000',bufferBps:10000,policyDigest:'1'.repeat(64),coverageDigest:'2'.repeat(64),attribution:{mode:'SEPARATE'}}};
+  const quoteInput={verified:reopened,account:sender,phase:'PURCHASE',input,purchaseState:pState,estimate,now,
+   charge:{transactionId:'disconnected-funded-wallet-purchase',paymentAsset:'prepaid:USDC',paymentKind:'STABLECOIN',
+    paymentMethod:'PREPAID',rate:{unitsNumerator:'1',weiDenominator:'1000000000',evidenceDigest:'3'.repeat(64)}}};
+  const {quote,purchase:mint}=quoteBaseWalletAction(quoteInput);
+  const reservation={quote,authorizationDigest:'4'.repeat(64),reserveReceipt:{sequence:'10',requestHash:'5'.repeat(64),eventHash:'6'.repeat(64)}};
+  const ep=child(entryPoint,entrySource,'EntryPoint');
+  const operation={sender,nonce:String((await f.read(ep,'getNonce',[sender,0]))[0]),initCode:'0x',callData:action.callData,
+   accountGasLimits:concat([toBeHex(450000,16),toBeHex(450000,16)]),preVerificationGas:'100000',
+   gasFees:concat([toBeHex(1000000,16),toBeHex(100000000,16)]),
+   paymasterAndData:concat([pm.address,toBeHex(650000,16),toBeHex(150000,16)]),signature:'0x'};
+  const material=prepareReservedBaseWalletPermit(quoteInput,reservation,operation,'1');
+  const authorizes=hash=>outsider.signingKey.sign(baseAccountAuthorizationHash(sender,'0',hash)).serialized;
+  operation.paymasterAndData=attachGasConsents(material,authorizes(material.digest),owner.signingKey.sign(material.digest).serialized);
+  operation.signature=authorizes(basePackedUserOperationHash(operation));
+  const options={quoteInput,reservation,operation,expectedWalletRuntimeHash:runtimeHash,clock:()=>Number(f.time())*1000,
+   authorization:{wallet:sender,owner:outsider.address.toLowerCase(),ownerRevision:'0',ownerKind:'EOA',
+    treasurySigner:owner.address.toLowerCase(),treasurySignerKind:'EOA',paymasterRevision:'1',recoveryPending:false},
+   first:{sourceId:'vm-one',endpoint:'https://one.example/'},second:{sourceId:'vm-two',endpoint:'https://two.example/'}};
+  let serial=Promise.resolve();
+  const transport={
+   makeStateReader(config){return observedReader(config.sourceId);},
+   makeSimulationReader(config,exact){
+    const r=observedReader(config.sourceId);
+    const anchor={number:'0x8',hash:blockHash(8),timestamp:hex(f.time())};
+    return {chain:()=>r.request('eth_chainId',[]),block:async()=>anchor,
+     walletCode:hash=>r.request('eth_getCode',[sender,{blockHash:hash,requireCanonical:true}]),
+     simulate(hash){
+      assert.equal(hash,anchor.hash);
+      const run=serial.then(async()=>{
+       await f.vm.stateManager.checkpoint();
+       try {
+        const common=f.vm.common,block=createBlock({header:{number:8n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common});
+        const outcome=await f.vm.evm.runCall({to:createAddressFromString(exact.sender),caller:createAddressFromString(entryPoint),
+         data:hexToBytes(exact.callData),gasLimit:BigInt(exact.gasLimit),block,skipNonceIncrement:true});
+        ok(outcome);return bytesToHex(outcome.execResult.returnValue);
+       }finally{await f.vm.stateManager.revert();}
+      });serial=run.then(()=>{},()=>{});return run;
+     }};
+   }};
+  await assert.rejects(verifyBaseWalletReadyForBundlerCheck(options,transport),/outside its validity/);
+  const tooEarly=await f.call(ep,'handleOps',[[operation],f.sender]);rejected(tooEarly);
+  assert.equal(ep.api.parseError(bytesToHex(tooEarly.execResult.returnValue)).args[1],'AA32 paymaster expired or not due');
+  f.advance(1);
+  const before=(await f.read(ep,'balanceOf',[pm.address]))[0];
+  const gate=await verifyBaseWalletReadyForBundlerCheck(options,transport);
+  assert.equal(gate.userOperationHash,(await f.read(ep,'getUserOpHash',[operation]))[0]);
+  assert.equal(await f.balance(sender),0n);
+  assert.equal((await f.read(currency,'balanceOf',[sender]))[0],0n);
+  const submitted=await f.call(ep,'handleOps',[[operation],f.sender]);ok(submitted);
+  const event=f.logs(submitted,ep).find(item=>item.name==='UserOperationEvent').args;
+  assert.equal(event.success,true);
+  assert.equal(event.userOpHash,gate.userOperationHash);
+  assert.equal((await f.read(currency,'balanceOf',[sender]))[0],BigInt(mint.expectedMintAtoms));
+  assert.equal((await f.read(ep,'balanceOf',[pm.address]))[0],before-event.actualGasCost);
+  assert.equal(await f.balance(sender),0n);
+  assert.equal((await f.read(pm,'usedReservations',[material.permit.reservationId]))[0],true);
+  rejected(await f.call(ep,'handleOps',[[operation],f.sender]));
  });
 });
 

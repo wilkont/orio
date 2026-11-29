@@ -33,7 +33,9 @@ async function observeBaseWalletAdmission(input,simulation,proof,readers){
   throw Error('Base wallet admission evidence scope differs');
  const {blockHash,blockNumber,blockTimestamp}=simulation;
  const asOf=BigInt(blockTimestamp);
- if(asOf<BigInt(proof.validAfter)||asOf>=BigInt(proof.validUntil))
+ // The pinned v0.8 EntryPoint rejects timestamp <= validAfter. The
+ // application additionally stops at its own exclusive quote expiry.
+ if(asOf<=BigInt(proof.validAfter)||asOf>=BigInt(proof.validUntil))
   throw Error('Base wallet permit is outside its validity at the canonical simulation anchor');
  const nonce=BigInt(op.nonce),[verifyGas,callGas]=ceilings(op.accountGasLimits),[,fee]=ceilings(op.gasFees);
  const [pmVerify,postOp]=ceilings('0x'+op.paymasterAndData.slice(42,106));
