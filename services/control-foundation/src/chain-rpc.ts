@@ -5,6 +5,7 @@ type Method = Parameters<ChainReader['request']>[0];
 type BundlerMethod = 'eth_chainId' | 'eth_supportedEntryPoints';
 type ReserveMethod='eth_chainId'|'eth_getBlockByNumber'|'eth_getCode'|'eth_call';
 type AutonomousMethod=Parameters<AutonomousReader['request']>[0];
+type TreasuryMethod=ReserveMethod|Method|'eth_getTransactionCount'|'eth_getTransactionByHash';
 export interface ReserveReader {
  readonly sourceId:string;
  request(method:ReserveMethod,params:unknown[]):Promise<unknown>;
@@ -49,8 +50,8 @@ class ReadOnlyHttpsRpc {
     this.fetch = fetchImplementation;
   }
 
-  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod, params: unknown[], feeObservation=false,
-    pythFeeTarget?:string, baseLaunchObservation=false): Promise<unknown> {
+  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod, params: unknown[], feeObservation=false,
+    pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string}): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -65,6 +66,9 @@ class ReadOnlyHttpsRpc {
       /^0x[0-9a-f]{64}(?![\s\S])/.test((value as Record<string,unknown>).blockHash as string);
     const target=(value:unknown)=>typeof value==='string'&&/^0x[0-9a-f]{40}(?![\s\S])/.test(value);
     const code=method==='eth_getCode'&&params.length===2&&target(params[0])&&pinned(params[1]);
+    const nonce=method==='eth_getTransactionCount'&&treasury&&params.length===2&&params[0]===treasury.sender&&
+      (pinned(params[1])||params[1]==='pending');
+    const transaction=method==='eth_getTransactionByHash'&&treasury?.transactionHash&&params.length===1&&params[0]===treasury.transactionHash;
     const call=method==='eth_call'&&params.length===2&&params[0]!==null&&typeof params[0]==='object'&&!Array.isArray(params[0])&&
       Object.keys(params[0]).sort().join(',')==='data,to'&&target((params[0] as Record<string,unknown>).to)&&
       typeof (params[0] as Record<string,unknown>).data==='string'&&
@@ -80,7 +84,8 @@ class ReadOnlyHttpsRpc {
       Array.isArray(filter.address)&&filter.address.length===3&&filter.address.every(target)&&new Set(filter.address).size===3&&
       Array.isArray(filter.topics)&&filter.topics.length===1&&Array.isArray(filter.topics[0])&&filter.topics[0].length===3&&
       filter.topics[0].every((t:unknown)=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t));
-    if (!chainId && !receipt && !block && !supported && !code && !call && !logs) throw new Error('Unsupported read-only chain RPC request');
+    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction)
+      throw new Error('Unsupported read-only chain RPC request');
     try {
       const response = await this.fetch(this.endpoint, {
         method: 'POST', headers: this.headers, redirect: 'error',
@@ -200,6 +205,30 @@ export class HttpsBaseLaunchReader implements ReserveReader {
   async request(method:ReserveMethod,params:unknown[]):Promise<unknown>{
     if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call'].includes(method))throw Error('Unsupported read-only launch request');
     return this.transport.request(method,params,false,undefined,true);
+  }
+}
+
+export interface BaseTreasuryReader extends ReserveReader,ChainReader {
+  request(method:TreasuryMethod,params:unknown[]):Promise<unknown>;
+}
+/** Read-only funding checks. Nonce and transaction reads are pinned to one
+ * approved sender and the exact supplied deposit transaction hash. */
+export class HttpsBaseTreasuryReader implements BaseTreasuryReader {
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  private readonly scope:{sender:string;transactionHash?:string};
+  constructor(configuration:ChainRpcConfiguration,scope:{sender:string;transactionHash?:string},fetchImplementation:typeof fetch=fetch){
+    if(!/^0x[0-9a-f]{40}(?![\s\S])/.test(scope.sender)||scope.transactionHash!==undefined&&
+      !/^0x[0-9a-f]{64}(?![\s\S])/.test(scope.transactionHash))throw Error('Invalid exact treasury read scope');
+    this.scope=structuredClone(scope);
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.transport.sourceId;
+  }
+  async request(method:TreasuryMethod,params:unknown[]):Promise<unknown>{
+    if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call','eth_getTransactionCount',
+       'eth_getTransactionByHash','eth_getTransactionReceipt'].includes(method)||
+       method==='eth_getTransactionReceipt'&&(!this.scope.transactionHash||params[0]!==this.scope.transactionHash))
+      throw Error('Unsupported read-only treasury request');
+    return this.transport.request(method,params,false,undefined,false,this.scope);
   }
 }
 

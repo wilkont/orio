@@ -65,7 +65,11 @@ test('Base candidates pin EntryPoint and paymaster, start paused, and process us
   return op;
  };
  const submit=async()=>f.call(entry,'handleOps',[[await makeOperation()],f.sender]);
- ok(await f.call(pm,'deposit',[],f.key,10n**18n));
+ const funded=await f.call(pm,'deposit',[],f.key,10n**18n);ok(funded);
+ const deposited=f.logs(funded,entry).filter(l=>l.name==='Deposited');
+ assert.equal(deposited.length,1);
+ assert.equal(deposited[0].args.account.toLowerCase(),pm.address.toLowerCase());
+ assert.equal(deposited[0].args.totalDeposit,10n**18n);
  rejected(await submit());
  assert.equal((await f.read(pm,'usedReservations',[reservationId]))[0],false);
  ok(await f.govern(pm,'configure',[operator.address,true,0]));
