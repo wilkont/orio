@@ -11,11 +11,24 @@ export function compileAutonomousContracts(fixtures=false,rotationRehearsal=fals
  if(fixtures&&rotationRehearsal)files.push('test/ReserveRotationFixture.sol');
  const read=path=>readFileSync(new URL('../'+path,import.meta.url),'utf8').replace(/\r\n?/g,'\n');
  const sources=Object.fromEntries(files.map(file=>[file,{content:read(file)}]));
+ const outputs=['abi','evm.bytecode.object','evm.deployedBytecode.object'];
+ const outputSelection={'*':{'*':outputs},...(rotationRehearsal?{'src/ORIOWithdrawalClaims.sol':{
+  'ORIOWithdrawalClaims':['evm.deployedBytecode.immutableReferences'],'':['ast']}}:{})};
  const result=JSON.parse(solc.compile(JSON.stringify({language:'Solidity',sources,settings:{optimizer:{enabled:true,runs:1},viaIR:true,evmVersion:'cancun',
-  outputSelection:{'*':{'*':['abi','evm.bytecode.object','evm.deployedBytecode.object']}}}}),{import:path=>
+  outputSelection}}),{import:path=>
   path.startsWith('@openzeppelin/contracts/')?{contents:read('node_modules/'+path)}:{error:'Unexpected autonomous import'}}));
  const errors=(result.errors??[]).filter(e=>e.severity==='error');if(errors.length)throw Error(errors.map(e=>e.formattedMessage).join('\n'));
  for(const [file,items] of Object.entries(result.contracts))for(const [name,a] of Object.entries(items))if(file.startsWith('src/')&&
   (a.evm.bytecode.object.length/2>49152||a.evm.deployedBytecode.object.length/2>24576))throw Error(name+' exceeds deployment limits');
+ if(rotationRehearsal){
+  const file='src/ORIOWithdrawalClaims.sol',name='ORIOWithdrawalClaims',artifact=result.contracts[file][name];
+  const contract=result.sources[file].ast.nodes.find(node=>node.nodeType==='ContractDefinition'&&node.name===name);
+  const references=artifact.evm.deployedBytecode.immutableReferences;
+  const entries=contract.nodes.filter(node=>node.nodeType==='VariableDeclaration'&&node.mutability==='immutable');
+  if(entries.length!==2||Object.keys(references).length!==2||!['asset','controller'].every(key=>
+   entries.some(node=>node.name===key&&Array.isArray(references[node.id])&&references[node.id].length)))
+   throw Error('Unexpected claim book compiler immutable layout');
+  artifact.immutableSlotsByName=Object.fromEntries(entries.map(node=>[node.name,references[node.id]]));
+ }
  return result.contracts;
 }

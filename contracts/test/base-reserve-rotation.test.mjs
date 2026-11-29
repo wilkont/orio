@@ -4,6 +4,7 @@ import {Interface,Wallet,getCreateAddress,id,sha256} from 'ethers';
 import {bytesToHex,createAddressFromString,hexToBytes} from '@ethereumjs/util';
 import {createBlock} from '@ethereumjs/block';
 import {compileAutonomousContracts} from '../scripts/compile-autonomous.mjs';
+import {prepareBaseRotationController} from '../scripts/prepare-base-rotation-controller.mjs';
 import {createFixture} from './helpers/vm.mjs';
 import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
@@ -96,9 +97,26 @@ test('rotation controller conserves price, supply and funded old claims through 
  const old=reference(native,tokenFile,token),next=await f.deploy(tokenFile,token,[]);
  const feed=()=>f.deploy(tokenFile,'AutonomousTestFeed',[]);
  const [a,b,c,d]=[await feed(),await feed(),await feed(),await feed()];
- const ctl=await f.deploy('src/ORIOBaseRotationController.sol','ORIOBaseRotationController',
-  [a.address,b.address,holder.address,60,f.authority.address,
-   [next.address,c.address,d.address,maker.address,1n,1n,1000_000_000n,f.time()+300n,25]]);
+ const nonce=String((await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce);
+ const config={schemaVersion:1,chainId:'8453',releaseDigest:'a'.repeat(64),externalContractSetDigest:'b'.repeat(64),
+  deployer:f.sender,deployerNonce:nonce,companyRecipient:holder.address.toLowerCase(),launchAuthority:f.authority.address,
+  initialSources:[a.address,b.address],admissionSeconds:'60',replacement:{asset:next.address,sources:[c.address,d.address],
+   maker:maker.address.toLowerCase(),numerator:'1',denominator:'1',maximumInput:'1000000000',deadline:String(f.time()+300n),
+   maximumLossBps:'25'}};
+ const bytesOf=value=>Buffer.from(JSON.stringify(value));
+ const pinOf=bytes=>sha256(bytes).slice(2);
+ const prepared=bytes=>prepareBaseRotationController(bytes,pinOf(bytes),()=>artifacts);
+ const bytes=bytesOf(config),handoff=prepared(bytes);
+ assert.deepEqual(handoff,prepared(bytes));
+ assert.throws(()=>prepareBaseRotationController(bytes,'c'.repeat(64),()=>assert.fail('untrusted config compiled')),/SHA-256/);
+ assert.throws(()=>prepared(bytesOf({...config,chainId:'84532'})),/rotation configuration/);
+ assert.throws(()=>prepared(bytesOf({...config,replacement:{...config.replacement,sources:[a.address,d.address]}})),/rotation configuration/);
+ assert.throws(()=>prepared(bytesOf({...config,replacement:{...config.replacement,maximumInput:String(1n<<256n)}})),/rotation configuration/);
+ assert.throws(()=>prepared(bytesOf({...config,replacement:{...config.replacement,maximumLossBps:'10001'}})),/rotation configuration/);
+ assert.equal(handoff.signed,false);assert.equal(handoff.submitted,false);assert.equal(handoff.financialExecutionEnabled,false);
+ const deployment=await f.transact(handoff.initCode);ok(deployment);
+ const ctl=reference(deployment.createdAddress.toString(),'src/ORIOBaseRotationController.sol','ORIOBaseRotationController');
+ assert.equal(handoff.controller,ctl.address);
  const read=async(contract,method,args=[])=>(await f.read(contract,method,args))[0];
  const vault=reference(await read(ctl,'vault'),'src/ORIOReserveVault.sol','ORIOReserveVault');
  const currency=reference(await read(ctl,'currency'),'src/ORIOCurrency.sol','ORIOCurrency');
@@ -108,6 +126,13 @@ test('rotation controller conserves price, supply and funded old claims through 
  const archivedLogs=[];
  const replacementClaimsAddress=getCreateAddress({from:ctl.address,nonce:8}).toLowerCase();
  const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
+ assert.deepEqual(handoff.originalClaims,{address:oldClaims.address.toLowerCase(),runtimeSha256:pinOf(await code(oldClaims.address))});
+ assert.equal(handoff.newClaims.address,replacementClaimsAddress);
+ const expectedBookHash=handoff.newClaims.runtimeSha256;
+ for(const [role,method] of Object.entries({originalOracle:'oracle',currency:'currency',locks:'locks',reserveVault:'vault',
+  originalClaims:'originalClaims',replacementOracle:'replacementOracle',replacementRoute:'replacementRoute'}))
+  assert.equal(handoff.children[role],(await read(ctl,method)).toLowerCase());
+ assert.equal(await code(replacementClaimsAddress),'0x');
  const staticRoles={'rotation-controller':ctl.address,currency:currency.address,'reserve-vault':vault.address,
   'original-master':native,'original-claims':oldClaims.address,'original-oracle':await read(ctl,'oracle'),
   'replacement-master':next.address,'replacement-oracle':await read(ctl,'replacementOracle'),'replacement-route':route};
@@ -141,7 +166,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  ok(await f.call(old,'mintFixture',[holder.address,1000_000_000n]));
  ok(await f.call(old,'approve',[vault.address,1000_000_000n]));
  ok(await f.call(ctl,'purchase',[id('first rotation fixture purchase'),0,1000_000_000n,1]));
- const firstObserved=await observe('1'.repeat(64));
+ const firstObserved=await observe(expectedBookHash);
  assert.equal(firstObserved.generation,'0');
  assert.equal(firstObserved.activeMaster,native);
  assert.equal(firstObserved.books[0].address,oldClaims.address.toLowerCase());
@@ -226,7 +251,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  rejected(await f.call(ctl,'enqueue',[oldConsent.r,oldConsent.sig],f.outsiderKey));
  rejected(await rotate());
  await assert.rejects(observe('1'.repeat(64)),/claim-book runtime differs/);
- const expectedBookHash=sha256(await code(replacementClaimsAddress)).slice(2);
+ assert.equal(expectedBookHash,pinOf(await code(replacementClaimsAddress)));
  const observed=await observe(expectedBookHash,{recipient});
  const newWallet=baseRotationWallet(observed);
  assert.equal(observed.generation,'1');
