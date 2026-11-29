@@ -60,6 +60,22 @@ export async function verifyRotationExternalRuntime(h,externalManifest,first,sec
  return {external,rolesByName};
 }
 
+export async function readExactRotationCreation(reader,h,tx){
+ if(tx===zero)throw Error('Missing rotation deployment transaction');
+ const proof=await finalizedReceipt(reader,h.chainId,tx),height=BigInt(proof.blockNumber),receipt=proof.receipt;
+ if(height===0n||receipt.to!==null||chainAddress(receipt.from)!==h.deployer||chainAddress(receipt.contractAddress)!==h.controller||
+    !Array.isArray(receipt.logs)||receipt.logs.length)throw Error('Receipt is not the exact inactive rotation deployment');
+ const transaction=chainObject(await reader.request('eth_getTransactionByHash',[tx]));
+ if(chainHash(transaction.hash)!==tx||transaction.to!==null||chainAddress(transaction.from)!==h.deployer||
+    chainHash(transaction.blockHash)!==proof.blockHash||chainQuantity(transaction.blockNumber)!==height||
+    chainQuantity(transaction.transactionIndex)!==chainQuantity(receipt.transactionIndex)||
+    chainQuantity(transaction.nonce)!==BigInt(h.nonce)||chainQuantity(transaction.value)!==0n||transaction.input!==h.initCode)
+  throw Error('Rotation deployment transaction differs from pinned creation bytes');
+ const block=chainObject(await reader.request('eth_getBlockByNumber',[hex(height),false]));
+ if(chainHash(block.hash)!==proof.blockHash||chainQuantity(block.number)!==height)throw Error('Rotation deployment block identity changed');
+ return {proof,height,receipt,transaction,block,origin:chainQuantity(block.timestamp)};
+}
+
 /** Finalized direct creation and inactive state, not funding, launch or legal approval. */
 export async function observeInactiveBaseRotationDeployment({handoff,handoffSha256,externalManifest,transactionHash,first,second,nowSeconds}){
  const h=readPinnedRotationHandoff(handoff,handoffSha256),tx=chainHash(transactionHash),r=h.replacement;
@@ -67,19 +83,9 @@ export async function observeInactiveBaseRotationDeployment({handoff,handoffSha2
  const {external,rolesByName}=await verifyRotationExternalRuntime(h,externalManifest,first,second,nowSeconds);
  const child=h.children,head={blockHash:external.blockHash,requireCanonical:true};
  const read=async reader=>{
-  const proof=await finalizedReceipt(reader,h.chainId,tx),height=BigInt(proof.blockNumber),receipt=proof.receipt;
+  const {proof,height,origin}=await readExactRotationCreation(reader,h,tx);
   if(height===0n||height>BigInt(external.blockNumber)||height===BigInt(external.blockNumber)&&proof.blockHash!==external.blockHash||
-    receipt.to!==null||chainAddress(receipt.from)!==h.deployer||chainAddress(receipt.contractAddress)!==h.controller||
-    !Array.isArray(receipt.logs)||receipt.logs.length)throw Error('Receipt is not the exact inactive rotation deployment');
-  const transaction=chainObject(await reader.request('eth_getTransactionByHash',[tx]));
-  if(chainHash(transaction.hash)!==tx||transaction.to!==null||chainAddress(transaction.from)!==h.deployer||
-    chainHash(transaction.blockHash)!==proof.blockHash||chainQuantity(transaction.blockNumber)!==height||
-    chainQuantity(transaction.transactionIndex)!==chainQuantity(receipt.transactionIndex)||
-    chainQuantity(transaction.nonce)!==BigInt(h.nonce)||chainQuantity(transaction.value)!==0n||transaction.input!==h.initCode)
-   throw Error('Rotation deployment transaction differs from pinned creation bytes');
-  const block=chainObject(await reader.request('eth_getBlockByNumber',[hex(height),false]));
-  const origin=chainQuantity(block.timestamp);
-  if(chainHash(block.hash)!==proof.blockHash||chainQuantity(block.number)!==height||origin>BigInt(external.blockTimestamp)||
+    origin>BigInt(external.blockTimestamp)||
     BigInt(r.deadline)<=BigInt(external.blockTimestamp))throw Error('Deployment block or route deadline invalid');
   const deploymentPin={blockHash:proof.blockHash,requireCanonical:true};
   const code=async (address,pin)=>{

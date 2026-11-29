@@ -51,6 +51,13 @@ export function verifyRotationSpendPermit({handoff,handoffSha256,permit,trustByt
  return {h,p,ceiling,authorizationDigest:sha(Buffer.concat([message,sig]))};
 }
 
+export function exactUnsignedRotationCreation(h,p){
+ const nonce=Number(h.nonce);
+ if(!Number.isSafeInteger(nonce))throw Error('Rotation deployer nonce cannot be serialized exactly');
+ return Transaction.from({type:2,chainId:8453,nonce,gasLimit:p.gasLimit,maxFeePerGas:p.maxFeePerGasWei,
+  maxPriorityFeePerGas:p.maxPriorityFeePerGasWei,to:null,value:0,data:h.initCode,accessList:[]});
+}
+
 /** Validate an expiring fee authorization. Only unbroadcast, unsigned type-2 bytes can leave this boundary. */
 export async function prepareAuthorizedBaseRotation(input){
  const clock=input.clock??Date.now,now=clock(),{h,p,ceiling,authorizationDigest}=verifyRotationSpendPermit(input,now);
@@ -61,10 +68,7 @@ export async function prepareAuthorizedBaseRotation(input){
  const pin={blockHash:state.checkpoint.blockHash,requireCanonical:true};
  const balances=await Promise.all(providers.map(z=>z.balance.request('eth_getBalance',[h.deployer,pin]).then(chainQuantity)));
  if(balances[0]!==balances[1]||balances[0]<ceiling)throw Error('Finalized rotation deployer balance disagrees or is below the authorized fee envelope');
- const nonce=Number(h.nonce);
- if(!Number.isSafeInteger(nonce))throw Error('Rotation deployer nonce cannot be serialized exactly');
- const tx=Transaction.from({type:2,chainId:8453,nonce,gasLimit:p.gasLimit,maxFeePerGas:p.maxFeePerGasWei,
-  maxPriorityFeePerGas:p.maxPriorityFeePerGasWei,to:null,value:0,data:h.initCode,accessList:[]});
+ const tx=exactUnsignedRotationCreation(h,p);
  const budgetBytes=String((tx.unsignedSerialized.length-2)/2+80);
  const estimate=await observeBaseFeeOracle(first.fees,second.fees,budgetBytes,p.gasLimit,()=>Math.floor(clock()/1000));
  if(state.feeOracle?.address!==estimate.oracle)throw Error('Rotation fee oracle is missing from the pinned external manifest');
@@ -97,7 +101,8 @@ export async function prepareAuthorizedBaseRotation(input){
   initCodeKeccak256:h.initCodeKeccak256,checkpoint:state.checkpoint,simulation:state.observations.creation,
   feeEnvelope:{gasLimit:p.gasLimit,maxFeePerGasWei:p.maxFeePerGasWei,maxPriorityFeePerGasWei:p.maxPriorityFeePerGasWei,
    maximumL1FeeWei:p.maximumL1FeeWei,maximumOperatorFeeWei:p.maximumOperatorFeeWei,maximumTotalFeeWei:p.maximumTotalFeeWei,
-   componentCeilingsWei:String(ceiling),finalizedBalanceCoversCeilings:true,onchainAllInFeeCap:false,estimate},
+   componentCeilingsWei:String(ceiling),finalizedBalanceCoversCeilings:true,onchainAllInFeeCap:false,
+   oracleRuntimeSha256:state.feeOracle.runtimeSha256,estimate},
   unsignedType2:tx.unsignedSerialized,signingDigest:tx.unsignedHash,signed:false,submitted:false,financialExecutionEnabled:false};
 }
 

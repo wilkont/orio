@@ -4,6 +4,8 @@ import {generateKeyPairSync,sign} from 'node:crypto';
 import {Interface,Transaction,Wallet,getCreateAddress,id,sha256} from 'ethers';
 import {bytesToHex,createAddressFromString,hexToBytes} from '@ethereumjs/util';
 import {createBlock} from '@ethereumjs/block';
+import {createTxFromRLP} from '@ethereumjs/tx';
+import {runTx} from '@ethereumjs/vm';
 import {compileAutonomousContracts} from '../scripts/compile-autonomous.mjs';
 import {prepareBaseRotationController} from '../scripts/prepare-base-rotation-controller.mjs';
 import {createFixture} from './helpers/vm.mjs';
@@ -13,6 +15,7 @@ import {baseRotationDeploymentReader} from '../scripts/verify-base-rotation-depl
 import {rotationPreflightReader,verifyBaseRotationPreflight} from '../scripts/verify-base-rotation-preflight.mjs';
 import {prepareAuthorizedBaseRotation,rotationSpendPermitBytes,verifyRotationSpendPermit}
  from '../scripts/prepare-base-rotation-authorization.mjs';
+import {verifyBaseRotationFees} from '../scripts/verify-base-rotation-fees.mjs';
 import {circleImplementationSlot,HttpsBaseDeploymentBalanceReader,HttpsBaseFeeReader}
  from '../../services/control-foundation/src/chain-rpc.ts';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
@@ -280,8 +283,12 @@ test('rotation controller conserves price, supply and funded old claims through 
  let clockReads=0;
  await assert.rejects(authorize({},()=>quotedNow+(++clockReads>2?60_000:0)),/evidence expired/);
  await requests;
- f.advance(1n);
- const deployment=await f.transact(handoff.initCode);ok(deployment);
+ f.advance(2n);
+ const signed=approvedTx.clone();
+ signed.signature=holder.signingKey.sign(signed.unsignedHash);
+ const vmTx=createTxFromRLP(hexToBytes(signed.serialized),{common:f.vm.common});
+ const deployment=await runTx(f.vm,{tx:vmTx,block:createBlock({header:{number:3n,timestamp:f.time(),gasLimit:30_000_000n,
+  baseFeePerGas:7n}},{common:f.vm.common})});ok(deployment);
  const ctl=reference(deployment.createdAddress.toString(),'src/ORIOBaseRotationController.sol','ORIOBaseRotationController');
  assert.equal(handoff.controller,ctl.address);
  const read=async(contract,method,args=[])=>(await f.read(contract,method,args))[0];
@@ -299,22 +306,34 @@ test('rotation controller conserves price, supply and funded old claims through 
   originalClaims:'originalClaims',replacementOracle:'replacementOracle',replacementRoute:'replacementRoute'}))
   assert.equal(handoff.children[role],(await read(ctl,method)).toLowerCase());
  assert.equal(await code(replacementClaimsAddress),'0x');
- const creationTx=id('rotation creation VM transaction'),deploymentTime=f.time(),creationBlock=id('rotation creation block');
+ const creationTx=signed.hash,deploymentTime=f.time(),creationBlock=id('rotation creation block');
  const laterBlock=id('later inactive rotation block'),creationHashArg={blockHash:creationBlock,requireCanonical:true},
   laterHashArg={blockHash:laterBlock,requireCanonical:true};
  const deployingReader=(sourceId,mutate={})=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return params[0]==='0x1'?{number:'0x1',hash:creationBlock,timestamp:'0x'+deploymentTime.toString(16)}:
-   {number:'0x2',hash:laterBlock,timestamp:'0x'+(deploymentTime+1n).toString(16)};
-  const tx={hash:creationTx,to:null,from:f.sender,blockHash:creationBlock,blockNumber:'0x1',transactionIndex:'0x0'};
-  if(method==='eth_getTransactionByHash')return {...tx,nonce:'0x'+BigInt(nonce).toString(16),value:'0x0',input:handoff.initCode,...mutate.tx};
+  if(method==='eth_getBlockByNumber'){
+   if(params[0]==='0x2')return {number:'0x2',hash:mutate.pricingHash??pricingBlockHash,timestamp:asHex(openingTime+1n),baseFeePerGas:'0x5'};
+   if(params[0]==='0x3')return {number:'0x3',hash:creationBlock,timestamp:asHex(deploymentTime),baseFeePerGas:'0x7'};
+   return {number:'0x4',hash:laterBlock,timestamp:asHex(deploymentTime+1n),baseFeePerGas:'0x7'};
+  }
+  const tx={hash:creationTx,to:null,from:f.sender,blockHash:creationBlock,blockNumber:'0x3',transactionIndex:'0x0',type:'0x2'};
+  if(method==='eth_getTransactionByHash')return {...tx,nonce:asHex(nonce),value:'0x0',input:handoff.initCode,
+   chainId:'0x2105',gas:asHex(signed.gasLimit),maxFeePerGas:asHex(signed.maxFeePerGas),maxPriorityFeePerGas:asHex(signed.maxPriorityFeePerGas),
+   accessList:[],r:signed.signature.r,s:signed.signature.s,v:asHex(signed.signature.yParity),
+   yParity:asHex(signed.signature.yParity),...mutate.tx};
   if(method==='eth_getTransactionReceipt')return {...tx,transactionHash:creationTx,status:'0x1',contractAddress:ctl.address,
-   logs:deployment.execResult.logs??[],...mutate.receipt};
+   logs:deployment.execResult.logs??[],gasUsed:asHex(deployment.totalGasSpent),effectiveGasPrice:'0x9',l1Fee:'0xa',operatorFee:'0x8',...mutate.receipt};
   if(method==='eth_getCode'){
    assert.deepEqual(params[1],params[1].blockHash===creationBlock?creationHashArg:laterHashArg);
    return mutate.code?.(params[0],params[1])??code(params[0]);
   }
-  assert.equal(method,'eth_call');assert.deepEqual(params[1],laterHashArg);
+  assert.equal(method,'eth_call');
+  if(params[0].to===feeOracle){
+   assert.deepEqual(params[1],creationHashArg);
+   assert.equal(params[0].data,'0x275aedd2'+word(asHex(deployment.totalGasSpent)).slice(2));
+   return word(asHex(mutate.operator??8));
+  }
+  assert.deepEqual(params[1],laterHashArg);
   return vmCall(params);
  }});
  const deploymentScope=baseRotationDeploymentReadScope(handoffBytes,pinOf(handoffBytes),creationTx);
@@ -328,6 +347,25 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.throws(()=>transportReader('read-only').request('eth_sendRawTransaction',['0x01']),/Unsupported read-only/);
  assert.throws(()=>transportReader('read-only').request('eth_getTransactionCount',[f.sender,'pending']),/Unsupported read-only/);
  await assert.rejects(transportReader('read-only').request('eth_getTransactionByHash',[id('off-scope transaction')]),/Unsupported read-only/);
+ const draftBytes=bytesOf(approved),audit=(mutate,overrides={})=>verifyBaseRotationFees({...permitArgs,draftBytes,
+  draftSha256:pinOf(draftBytes),transactionHash:creationTx,first:transportReader('first deployment fee fixture'),
+  second:transportReader('second deployment fee fixture',mutate),...overrides});
+ const audited=await audit();
+ assert.equal(audited.status,'FINALIZED_BASE_ROTATION_FEES_WITHIN_PERMIT');
+ assert.equal(audited.fees.totalWei,String(deployment.totalGasSpent*9n+18n));
+ assert.equal(audited.ledgerPosted,false);assert.equal(audited.financialExecutionEnabled,false);
+ assert.equal(audited.signingDigest,approved.signingDigest);
+ const alternateV=asHex(1-signed.signature.yParity);
+ await assert.rejects(audit({tx:{yParity:alternateV,v:alternateV}}),/hash or signature sender/);
+ await assert.rejects(audit({tx:{maxFeePerGas:'0x65'}}),/signed fee parameters/);
+ await assert.rejects(audit({receipt:{effectiveGasPrice:'0xa'}}),/execution price or L1 fees/);
+ await assert.rejects(audit({receipt:{l1Fee:'0x33'}}),/execution price or L1 fees/);
+ await assert.rejects(audit({receipt:{l1Fee:'0xb'}}),/disagrees across providers/);
+ await assert.rejects(audit({operator:9}),/operator fee or total/);
+ await assert.rejects(audit({pricingHash:id('detached pricing block')}),/pricing block is not canonical/);
+ await assert.rejects(audit(undefined,{draftSha256:'b'.repeat(64)}),/independent pin/);
+ const expiredDraft=bytesOf({...approved,validUntilMs:Number(deploymentTime)*1000});
+ await assert.rejects(audit(undefined,{draftBytes:expiredDraft,draftSha256:pinOf(expiredDraft)}),/outside the approved draft window/);
  const observeDeployment=(mutate,overrides={})=>observeInactiveBaseRotationDeployment({
   handoff:handoffBytes,handoffSha256:pinOf(handoffBytes),externalManifest,transactionHash:creationTx,
   first:transportReader('first deployment fixture'),second:transportReader('second deployment fixture',mutate),
