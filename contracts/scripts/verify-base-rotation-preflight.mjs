@@ -98,6 +98,7 @@ export async function verifyBaseRotationPreflight({handoff,handoffSha256,externa
  }
  return {status:'READ_ONLY_BASE_ROTATION_PREFLIGHT_MATCHED',chainId:h.chainId,handoffSha256,releaseDigest:h.releaseDigest,
   externalContractSetDigest:h.externalContractSetDigest,deployer:sender,nonce:h.nonce,nativeUsdcImplementation:pointer,
+  ...(rolesByName.has('base-fee-oracle')?{feeOracle:rolesByName.get('base-fee-oracle')}:{}),
   predictedVacantAddresses:[h.controller,...Object.values(h.children)],observations:a,
   checkpoint:{blockHash:external.blockHash,blockNumber:external.blockNumber,blockTimestamp:external.blockTimestamp},
   sources:external.sources,authorizationVerified:false,productionProvidersQualified:false,signed:false,submitted:false,financialExecutionEnabled:false};

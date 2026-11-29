@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Interface,Wallet,getCreateAddress,id,sha256} from 'ethers';
+import {generateKeyPairSync,sign} from 'node:crypto';
+import {Interface,Transaction,Wallet,getCreateAddress,id,sha256} from 'ethers';
 import {bytesToHex,createAddressFromString,hexToBytes} from '@ethereumjs/util';
 import {createBlock} from '@ethereumjs/block';
 import {compileAutonomousContracts} from '../scripts/compile-autonomous.mjs';
@@ -10,7 +11,10 @@ import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
 import {baseRotationDeploymentReadScope,observeInactiveBaseRotationDeployment} from '../sdk/base-rotation-deployment.mjs';
 import {baseRotationDeploymentReader} from '../scripts/verify-base-rotation-deployment.mjs';
 import {rotationPreflightReader,verifyBaseRotationPreflight} from '../scripts/verify-base-rotation-preflight.mjs';
-import {circleImplementationSlot} from '../../services/control-foundation/src/chain-rpc.ts';
+import {prepareAuthorizedBaseRotation,rotationSpendPermitBytes,verifyRotationSpendPermit}
+ from '../scripts/prepare-base-rotation-authorization.mjs';
+import {circleImplementationSlot,HttpsBaseDeploymentBalanceReader,HttpsBaseFeeReader}
+ from '../../services/control-foundation/src/chain-rpc.ts';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
@@ -102,11 +106,14 @@ test('rotation controller conserves price, supply and funded old claims through 
  const feed=()=>f.deploy(tokenFile,'AutonomousTestFeed',[]);
  const [a,b,c,d]=[await feed(),await feed(),await feed(),await feed()];
  const implementation=await f.deploy(tokenFile,token,[]);
+ const feeOracle='0x420000000000000000000000000000000000000f';
+ await f.vm.stateManager.putCode(createAddressFromString(feeOracle),
+  hexToBytes('0x'+artifacts[tokenFile][token].evm.deployedBytecode.object));
  for(const item of [a,b,c,d])ok(await f.call(item,'set',[100_000_000n,f.time()]));
  const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
  const externalRoles={'original-master':native,'replacement-master':next.address,'launch-authority':f.authority.address,
   'original-source-first':a.address,'original-source-second':b.address,'replacement-source-first':c.address,'replacement-source-second':d.address,
-  'master-implementation':implementation.address};
+  'master-implementation':implementation.address,'base-fee-oracle':feeOracle};
  const externalManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(
   Object.entries(externalRoles).map(async ([role,address])=>({role,address,runtimeSha256:sha256(await code(address)).slice(2)})))}));
  const nonce=String((await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce);
@@ -139,6 +146,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  const handoffBytes=bytesOf(handoff),handoffSha256=pinOf(handoffBytes);
  const openingBlockHash=id('pre-rotation deployment block'),openingTime=f.time();
  const openingPin={blockHash:openingBlockHash,requireCanonical:true};
+ const pricingBlockHash=id('rotation price observation'),pricingPin={blockHash:pricingBlockHash,requireCanonical:true};
  const asHex=n=>'0x'+BigInt(n).toString(16);
  const gasLimit='16000000';
  const word=address=>'0x'+address.slice(2).padStart(64,'0');
@@ -151,7 +159,11 @@ test('rotation controller conserves price, supply and funded old claims through 
    if(method==='eth_chainId')return body('0x2105');
    if(method==='eth_getBlockByNumber')return body({number:'0x1',hash:openingBlockHash,timestamp:asHex(openingTime)});
    if(method==='eth_getTransactionCount'&&params[1]==='pending'){
-    assert.equal(params[0],f.sender);return body(asHex(drift.pendingDrift&&++pending>1?BigInt(nonce)+1n:nonce));
+    assert.equal(params[0],f.sender);pending++;
+    return body(asHex(drift.pendingDrift&&pending>1||drift.lateNonce&&pending>2?BigInt(nonce)+1n:nonce));
+   }
+   if(method==='eth_getCode'&&params[0]===feeOracle&&params[1]?.blockHash===pricingBlockHash){
+    assert.deepEqual(params[1],pricingPin);return body(drift.oracleDrift?'0x01':await code(feeOracle));
    }
    assert.deepEqual(params.at(-1),openingPin);
    if(method==='eth_getCode')return body(await code(params[0]));
@@ -214,6 +226,59 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.throws(()=>preReader('read-only preflight').request('eth_getTransactionCount',[next.address,openingPin]),/outside rotation preflight scope/);
  assert.throws(()=>preReader('read-only preflight').simulateCreation(openingBlockHash,'15000000'),/gas ceiling differs/);
  await assert.rejects(preReader('read-only preflight').request('eth_sendRawTransaction',['0x01']),/Unsupported read-only/);
+ const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+ const trustBytes=bytesOf([{id:'sandbox-finance',roles:['financial'],revoked:false,
+  publicKeyPem:publicKey.export({type:'spki',format:'pem'})}]),expectedTrustDigest=pinOf(trustBytes);
+ const quotedNow=Number(openingTime+2n)*1000;
+ const payload={schemaVersion:1,purpose:'BASE_INACTIVE_ROTATION_CREATION',chainId:'8453',handoffSha256,
+  releaseDigest:handoff.releaseDigest,externalContractSetDigest:handoff.externalContractSetDigest,trustDigest:expectedTrustDigest,
+  authorizationId:'e'.repeat(64),signerId:'sandbox-finance',issuedAtMs:quotedNow-1000,expiresAtMs:quotedNow+100_000,
+  gasLimit,maxFeePerGasWei:'100',maxPriorityFeePerGasWei:'2',maximumL1FeeWei:'50',maximumOperatorFeeWei:'15',maximumTotalFeeWei:'1600000065'};
+ const signPermit=x=>({payload:x,signature:sign(null,rotationSpendPermitBytes(x),privateKey).toString('base64')});
+ const permit=signPermit(payload),permitArgs={handoff:handoffBytes,handoffSha256,permit,trustBytes,expectedTrustDigest};
+ assert.throws(()=>verifyRotationSpendPermit({...permitArgs,permit:{...permit,payload:{...payload,maxFeePerGasWei:'99'}}},quotedNow),/signature/);
+ assert.throws(()=>verifyRotationSpendPermit({...permitArgs,permit:signPermit({...payload,maximumTotalFeeWei:'1600000064'})},quotedNow),/aggregate/);
+ assert.throws(()=>verifyRotationSpendPermit(permitArgs,payload.expiresAtMs),/spend authorization/);
+ assert.throws(()=>verifyRotationSpendPermit({...permitArgs,trustBytes:Buffer.from('[]')},quotedNow),/Untrusted rotation finance signer/);
+ const authorize=(drift={},clock=()=>quotedNow)=>{
+  const provider=(sourceId,change)=>{
+   const cfg={sourceId,endpoint:'https://qualification.invalid'};
+   const wrap=handler=>async (_url,opt)=>Response.json({jsonrpc:'2.0',id:1,result:await handler(JSON.parse(opt.body))});
+   return {state:preReader(sourceId,change),balance:new HttpsBaseDeploymentBalanceReader(cfg,f.sender,wrap(({method,params})=>{
+    assert.equal(method,'eth_getBalance');assert.deepEqual(params,[f.sender,openingPin]);
+    return asHex(change.balance??1_600_000_065n);
+   })),fees:new HttpsBaseFeeReader(cfg,wrap(({method,params})=>{
+    if(method==='eth_chainId')return '0x2105';
+    if(method==='eth_getBlockByNumber'){
+     assert.ok(['latest','0x2'].includes(params[0]));
+     return {number:'0x2',hash:pricingBlockHash,timestamp:asHex(openingTime+1n),baseFeePerGas:'0x5'};
+    }
+    assert.equal(method,'eth_call');assert.deepEqual(params[1],pricingPin);assert.equal(params[0].to,feeOracle);
+    if(params[0].data.startsWith('0xf1c7a58b')){
+     assert.ok(BigInt('0x'+params[0].data.slice(10))>BigInt((handoff.initCode.length-2)/2));
+     return word(asHex(drift.highPrice?51:10));
+    }
+    assert.equal(params[0].data,'0x275aedd2'+word(asHex(gasLimit)).slice(2));
+    return word('0xf');
+   }))};
+  };
+  return prepareAuthorizedBaseRotation({...permitArgs,externalManifest,first:provider('first spend fixture',{}),
+   second:provider('second spend fixture',drift),clock});
+ };
+ const approved=await authorize();
+ assert.equal(approved.status,'UNSIGNED_SPEND_APPROVED_INACTIVE_BASE_ROTATION_CREATION');
+ assert.equal(approved.feeEnvelope.onchainAllInFeeCap,false);assert.equal(approved.feeEnvelope.finalizedBalanceCoversCeilings,true);
+ assert.equal(approved.validUntilMs,Number(openingTime+61n)*1000);
+ const approvedTx=Transaction.from(approved.unsignedType2);
+ assert.equal(approvedTx.isSigned(),false);assert.equal(approvedTx.unsignedHash,approved.signingDigest);
+ assert.equal(approvedTx.data,handoff.initCode);assert.equal(approvedTx.to,null);assert.equal(approvedTx.value,0n);
+ assert.equal(approvedTx.gasLimit,BigInt(payload.gasLimit));assert.equal(approvedTx.maxFeePerGas,100n);
+ await assert.rejects(authorize({balance:1_600_000_064n}),/deployer balance disagrees or is below/);
+ await assert.rejects(authorize({highPrice:true}),/exceed the signed rotation deployment ceilings/);
+ await assert.rejects(authorize({oracleDrift:true}),/oracle runtime drifted/);
+ await assert.rejects(authorize({lateNonce:true}),/nonce changed after fee observation/);
+ let clockReads=0;
+ await assert.rejects(authorize({},()=>quotedNow+(++clockReads>2?60_000:0)),/evidence expired/);
  await requests;
  f.advance(1n);
  const deployment=await f.transact(handoff.initCode);ok(deployment);
