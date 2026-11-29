@@ -84,6 +84,8 @@ export async function observeFinalizedBaseRotation({state,first,second,transacti
    throw Error('Rotation receipt anchor changed');
   return {chainId:'8453',controller,transactionHash:tx,blockNumber,blockHash,startLogIndex:String(tally[0].at),
    rotationLogIndex,checkpointLogIndex:String(tally[2].at),
+   rotationEventDigest:gasDigest([tally[1].log.topics,tally[1].log.data]),
+   checkpointEventDigest:gasDigest([tally[2].log.topics,tally[2].log.data]),
    previousVersion:String(previousVersion),version:String(checkpoint.version),outgoing:String(outgoing),received:String(received),
    priorValueUsd54:String(priorValue),replacementValueUsd54:String(replacementValue),supplyAtoms:String(supply),
    referencePriceUsd36:String(price),roundingUsd54:String(rounding),activeCompanyUnits:String(activeCompany),

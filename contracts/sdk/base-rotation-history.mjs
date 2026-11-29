@@ -124,6 +124,7 @@ export async function observeBaseRotationHistory({state,rotation,cursor,endBlock
  };
  const [a,b]=await Promise.all([read(makeReader(first,groups)),read(makeReader(second,groups))]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Rotation history providers disagree');
- return {...a,status:'BOUNDED_BASE_ROTATION_HISTORY_OBSERVED',rotationDigest:digest,
-  digest:gasDigest({cursor,rotationDigest:digest,...a}),cursorPersisted:false,ledgerPosted:false,financialExecutionEnabled:false};
+ const facts={chainId:'8453',controller:state.controller,cursor,rotationDigest:digest,...a};
+ return {...facts,status:'BOUNDED_BASE_ROTATION_HISTORY_OBSERVED',
+  digest:gasDigest(facts),cursorPersisted:false,ledgerPosted:false,financialExecutionEnabled:false};
 }

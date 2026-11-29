@@ -19,13 +19,33 @@ CREATE TABLE orio_rotation.rehearsed_rotations (
     old_asset text NOT NULL,
     new_asset text NOT NULL,
     old_book text NOT NULL,
-    new_book text NOT NULL
+    new_book text NOT NULL,
+    rotation_transaction text NOT NULL,
+    activation_event_index text NOT NULL,
+    rotation_event_digest text NOT NULL CHECK(rotation_event_digest ~ '^[0-9a-f]{64}$'),
+    checkpoint_event_digest text NOT NULL CHECK(checkpoint_event_digest ~ '^[0-9a-f]{64}$'),
+    prior_version text NOT NULL,
+    next_version text NOT NULL
 );
 CREATE TABLE orio_rotation.rehearsed_payouts (
     external_ref text PRIMARY KEY REFERENCES orio_settlement.receipt_claims,
     controller text NOT NULL REFERENCES orio_rotation.rehearsed_rotations,
     evidence_sha256 text NOT NULL CHECK(evidence_sha256 ~ '^[0-9a-f]{64}$'),
-    journal_sequence bigint NOT NULL UNIQUE REFERENCES orio_ledger.journals(sequence)
+    journal_sequence bigint NOT NULL UNIQUE REFERENCES orio_ledger.journals(sequence),
+    event_digest text NOT NULL CHECK(event_digest ~ '^[0-9a-f]{64}$'),
+    event_block text NOT NULL,
+    event_block_hash text NOT NULL
+);
+CREATE TABLE orio_rotation.history_cursors (
+    controller text PRIMARY KEY REFERENCES orio_rotation.prior_checkpoints,
+    frontier jsonb NOT NULL
+);
+CREATE TABLE orio_rotation.history_windows (
+    controller text NOT NULL REFERENCES orio_rotation.history_cursors,
+    start_digest text NOT NULL,
+    evidence_sha256 text NOT NULL CHECK(evidence_sha256 ~ '^[0-9a-f]{64}$'),
+    endpoint jsonb NOT NULL,
+    PRIMARY KEY(controller,start_digest)
 );
 CREATE TRIGGER prior_snapshot_append_only BEFORE UPDATE OR DELETE ON orio_rotation.prior_checkpoints
 FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
@@ -38,5 +58,9 @@ FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER payout_append_only BEFORE UPDATE OR DELETE ON orio_rotation.rehearsed_payouts
 FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER payout_no_truncate BEFORE TRUNCATE ON orio_rotation.rehearsed_payouts
+FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER history_append_only BEFORE UPDATE OR DELETE ON orio_rotation.history_windows
+FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER history_no_truncate BEFORE TRUNCATE ON orio_rotation.history_windows
 FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 COMMIT;

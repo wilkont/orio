@@ -4,7 +4,7 @@ import {assessAutonomousReserveReplacement} from '../src/autonomous-reserve-repl
 import {createHash,randomUUID} from 'node:crypto';
 import {readFile,readdir} from 'node:fs/promises';
 import {Pool} from 'pg';
-import {rehearseBaseRotationJournal,rehearsePostRotationPayout,rotationAccount} from '../src/base-rotation-accounting.ts';
+import {rehearseBaseRotationJournal,rehearsePostRotationPayout,rehearseAdvanceRotationHistory,rotationAccount} from '../src/base-rotation-accounting.ts';
 import {ControlLedger} from '../src/ledger.ts';
 import type {Posting,Side} from '../src/ledger.ts';
 import {gasDigest} from '../src/gas-policy.ts';
@@ -92,6 +92,7 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   await pool.query('INSERT INTO orio_rotation.prior_checkpoints VALUES($1,$2,$3)',[key,gasDigest(before),head.eventHash]);
   const facts={chainId:'8453',controller:key,transactionHash:input.receiptHash,blockNumber:'3',blockHash:'0x'+'a'.repeat(64),
    startLogIndex:'1',transferLogIndices:['2','3','4'],
+   rotationEventDigest:'b'.repeat(64),checkpointEventDigest:'c'.repeat(64),
    routeLogIndex:'5',rotationLogIndex:'6',checkpointLogIndex:'7',oldAsset:master,newAsset:replacement,
    previousVersion:before.version,version:after.version,supplyAtoms:after.supplyAtoms,referencePriceUsd36:after.priceUsd36,
    roundingUsd54:after.roundingUsd54,cycle:after.cycle,phase:after.phase,outgoing:before.reserves[0]!.reserveUnits,
@@ -125,7 +126,7 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   await assert.rejects(apply({...facts,checkpointLogIndex:'8'}),/Conflicting rotation receipt replay/);
   const oldDelivery={chainId:'8453',controller:key,rotationDigest:gasDigest(facts),generation:'0',asset:master,
    payoutBook:facts.oldClaims,transactionHash:'0x'+'9'.repeat(64),blockNumber:'3',blockHash:facts.blockHash,
-   logIndex:'9',transferLogIndex:'8',recipient,units:'420'};
+   logIndex:'9',transferLogIndex:'8',recipient,units:'420',payoutEventDigest:'e'.repeat(64)};
   const pay=async(p=oldDelivery)=>{
    const bytes=Buffer.from(JSON.stringify({...p,digest:gasDigest(p),status:'FINALIZED_BASE_POST_ROTATION_PAYOUT_OBSERVED',
     ledgerPosted:false,financialExecutionEnabled:false}));
@@ -135,6 +136,22 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   await assert.rejects(pay({...oldDelivery,logIndex:'7',transferLogIndex:'6'}),/not after/);
   await assert.rejects(pay({...oldDelivery,units:'421'}),/Insufficient/);
   assert.equal((await pool.query('SELECT count(*) FROM orio_settlement.receipt_claims')).rows[0].count,'7');
+  const cursor={blockNumber:'3',blockHash:facts.blockHash,logIndex:'0',generation:'0',version:before.version};
+  const through={...cursor,logIndex:String((1n<<256n)-1n),generation:'1',version:after.version};
+  const event=(kind:string,generation:string,address:string,logIndex:string,eventDigest:string,transactionHash= facts.transactionHash)=>
+   ({kind,generation,address,logIndex,eventDigest,transactionHash,blockNumber:'3',blockHash:facts.blockHash});
+  const events=[event('MasterReplaced','0',key,'6',facts.rotationEventDigest),
+   event('CHECKPOINT_5','1',key,'7',facts.checkpointEventDigest),
+   event('PayoutClaimed','0',facts.oldClaims,'9',oldDelivery.payoutEventDigest,oldDelivery.transactionHash)];
+  await pool.query('INSERT INTO orio_rotation.history_cursors VALUES($1,$2::jsonb)',[key,JSON.stringify(cursor)]);
+  const advance=async(rows=events)=>{
+   const history={chainId:'8453',controller:key,cursor,through,rotationDigest:gasDigest(facts),events:rows};
+   const bytes=Buffer.from(JSON.stringify({...history,digest:gasDigest(history),status:'BOUNDED_BASE_ROTATION_HISTORY_OBSERVED',
+    cursorPersisted:false,ledgerPosted:false,financialExecutionEnabled:false}));
+   return rehearseAdvanceRotationHistory(pool!,bytes,createHash('sha256').update(bytes).digest('hex'));
+  };
+  await assert.rejects(advance(),/no committed monetary receipt consumer/);
+  assert.deepEqual((await pool.query('SELECT frontier FROM orio_rotation.history_cursors')).rows[0].frontier,cursor);
   const closes=await Promise.all([pay(),pay()]);
   assert.deepEqual(closes,[{journalSequence:'3',asset:master,financialExecutionEnabled:false},
    {journalSequence:'3',asset:master,financialExecutionEnabled:false}]);
@@ -143,6 +160,14 @@ test('atomic local rotation records exact reserve legs, memo loss, and seven con
   assert.equal(final.get(rotationAccount(key,'erc20:8453:'+master,'claim_cash')),'0');
   assert.equal(final.get(rotationAccount(key,'erc20:8453:'+replacement,'reserve_cash')),after.reserves[1]!.reserveUnits);
   assert.equal((await pool.query('SELECT count(*) FROM orio_settlement.receipt_claims')).rows[0].count,'9');
+  await assert.rejects(advance([events[0]!,events[1]!,{...events[2]!,eventDigest:'a'.repeat(64)}]),/differs from committed journal/);
+  await assert.rejects(advance([events[0]!,events[1]!,{...events[2]!,kind:'Transfer'}]),/no supported rotation journal adapter/);
+  const advanced=await Promise.all([advance(),advance()]);
+  assert.deepEqual(advanced,[{through,cursorPersisted:true,financialExecutionEnabled:false},
+   {through,cursorPersisted:true,financialExecutionEnabled:false}]);
+  assert.deepEqual((await pool.query('SELECT frontier FROM orio_rotation.history_cursors')).rows[0].frontier,through);
+  assert.equal((await pool.query('SELECT count(*) FROM orio_rotation.history_windows')).rows[0].count,'1');
+  await assert.rejects(advance(events.slice(0,2)),/Conflicting exact rotation window replay/);
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool)await pool.end();

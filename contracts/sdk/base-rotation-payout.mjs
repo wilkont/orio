@@ -52,7 +52,8 @@ export async function observePostRotationPayout({state,rotation,first,second,gen
      !later(BigInt(s.blockNumber),BigInt(transferLogIndex),BigInt(rotation.blockNumber),BigInt(rotation.checkpointLogIndex)))
    throw Error('Rotation payout movement differs from the claim');
   return {chainId:'8453',controller:state.controller,rotationDigest,generation,asset:book.asset,payoutBook:book.address,
-   transactionHash:tx,blockHash:s.blockHash,blockNumber:s.blockNumber,logIndex,transferLogIndex,recipient,units:String(amount)};
+   transactionHash:tx,blockHash:s.blockHash,blockNumber:s.blockNumber,logIndex,transferLogIndex,recipient,units:String(amount),
+   payoutEventDigest:gasDigest([payout.topics,payout.data])};
  };
  const [a,b]=await Promise.all([read(first),read(second)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Post-rotation payout providers disagree');
