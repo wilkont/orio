@@ -65,7 +65,29 @@ export function readBaseGasFundingApproval(input:unknown,trust:Buffer,expectedTr
  return {permit,authorizationDigest:sha(Buffer.concat([message,signature]))};
 }
 type Input={approval:unknown;trust:Buffer;expectedTrustDigest:string;deployment:Deployment;runtimeManifest:Buffer;
- first:BaseTreasuryReader;second:BaseTreasuryReader;clock?:()=>number};
+ first:BaseTreasuryReader;second:BaseTreasuryReader;clock?:()=>number;
+ rotationOpening?:{bytes:Buffer;sha256:string}};
+
+function readRotationGasScope(input:Input,role:Map<string,string>,runtime:{blockNumber:string;blockHash:string},permit:BaseGasFundingPermit){
+ const rotation=role.get('rotation-controller'),fixed=role.get('controller');
+ if(rotation&&fixed)throw Error('Ambiguous controller profile for Base gas funding');
+ if(!rotation){
+  if(input.rotationOpening)throw Error('Rotation opening evidence is not allowed for a fixed-master release');
+  return null;
+ }
+ const opening=input.rotationOpening;
+ if(!opening||!Buffer.isBuffer(opening.bytes)||!opening.bytes.length||opening.bytes.length>65_536||
+    !is(opening.sha256,digest)||sha(opening.bytes)!==opening.sha256)throw Error('Pinned rotation opening evidence is required for gas funding');
+ const data=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(opening.bytes))),c=chainObject(data.checkpoint);
+ const walletFactory=role.get('wallet-factory');
+ if(data.status!=='BASE_ROTATION_OPENING_EVIDENCE_ONLY'||data.chainId!==permit.chainId||data.releaseDigest!==permit.releaseDigest||
+    data.contractSetDigest!==permit.contractSetDigest||data.controller!==rotation||data.launchApprovalsVerified!==false||
+    data.financialExecutionEnabled!==false||data.treasuryFunded!==false||!addr(walletFactory)||!unsigned(c.blockNumber,64)||!unsigned(c.timestamp,64)||
+    c.blockNumber==='0'||BigInt(runtime.blockNumber)<BigInt(c.blockNumber)||
+    runtime.blockNumber===c.blockNumber&&runtime.blockHash!==chainHash(c.blockHash)||permit.expectedDepositBeforeWei!=='0')
+  throw Error('Rotation gas funding does not match the empty opening release and factory');
+ return {controller:rotation,walletFactory,openingSha256:opening.sha256,blockNumber:c.blockNumber,blockHash:chainHash(c.blockHash),timestamp:c.timestamp};
+}
 
 async function observe(input:Input,permit:BaseGasFundingPermit,now:number){
  if(!Number.isSafeInteger(now)||now<0)throw Error('Invalid treasury observation clock');
@@ -76,10 +98,54 @@ async function observe(input:Input,permit:BaseGasFundingPermit,now:number){
  const runtime=await verifyRuntimeContractEvidence({chainId:permit.chainId,contractSetDigest:permit.contractSetDigest},
   input.runtimeManifest,input.first,input.second,Math.floor(now/1000));
  const roles=new Map(runtime.contracts.map(x=>[x.role,x.address]));
- const controller=roles.get('controller'),authority=roles.get('launch-authority');
+ const rotation=readRotationGasScope(input,roles,runtime,permit);
+ const controller=rotation?.controller??roles.get('controller'),authority=roles.get('launch-authority');
  if(roles.get('entry-point')!==entry||roles.get('paymaster')!==permit.paymaster||!controller||!authority||
     [...roles.values()].includes(permit.sender))throw Error('Funding permit differs from the approved deployment or company sender');
- return {runtime,controller,authority};
+ return {runtime,controller,authority,rotation};
+}
+
+async function verifyPausedRotationGasState(input:Input,p:BaseGasFundingPermit,scope:Awaited<ReturnType<typeof observe>>,expectedDeposit:string){
+ const {runtime,controller,authority,rotation}=scope;
+ if(!rotation)return null;
+ const pin={blockHash:runtime.blockHash,requireCanonical:true};
+ const checks=await Promise.allSettled([input.first,input.second].map(async reader=>{
+  const call=async(to:string,data:string)=>{
+   const raw=await reader.request('eth_call',[{to,data},pin]);
+   if(!is(raw,/^0x[0-9a-f]{64}(?![\s\S])/))throw Error('Incomplete canonical rotation gas response');
+   return raw;
+  };
+  const [launched,generation,authorityBinding,owner,enabled,revision,signer,point,factoryPoint,factoryMaster,pointHash,factoryPointHash,
+   factoryPaymasterHash,entryDeposit,paymasterDeposit]=await Promise.all([
+   call(controller,'0x3c2b3f54'),call(controller,'0xf4759746'),call(controller,'0x4b178bd3'),call(p.paymaster,'0x8da5cb5b'),
+   call(p.paymaster,'0xc7dee18f'),call(p.paymaster,'0x7cc96380'),call(p.paymaster,'0x011a423c'),
+   call(p.paymaster,'0xb0d691fe'),call(rotation.walletFactory,'0xb0d691fe'),
+   call(rotation.walletFactory,'0x16e4cbf9'),call(p.paymaster,'0xbc98cdec'),call(rotation.walletFactory,'0xbc98cdec'),
+   call(rotation.walletFactory,'0xd47f3d3e'),call(entry,'0x70a08231'+word(p.paymaster)),call(p.paymaster,'0xc399ec88'),
+  ]);
+  if([launched,generation,enabled].some(n=>BigInt(n)!==0n)||authorityBinding!=='0x'+word(authority)||owner!==authorityBinding)
+   throw Error('Rotation controller and governance-owned paymaster must stay paused');
+  if(BigInt(revision)!==0n||BigInt(signer)!==0n)throw Error('Rotation opening paymaster was previously configured');
+  if(point!=='0x'+word(entry)||factoryPoint!==point||factoryMaster!=='0x'+word(p.paymaster)||pointHash!==factoryPointHash||
+     BigInt(pointHash)===0n||BigInt(factoryPaymasterHash)===0n)throw Error('Rotation paymaster and wallet factory bindings differ');
+  if(entryDeposit!=='0x'+word(expectedDeposit)||paymasterDeposit!==entryDeposit)
+   throw Error('Rotation EntryPoint and paymaster deposits do not match the exact opening amount');
+  for(const [height,hash,time] of [[rotation.blockNumber,rotation.blockHash,rotation.timestamp],
+   [runtime.blockNumber,runtime.blockHash,runtime.blockTimestamp]] as const){
+   const anchor=chainObject(await reader.request('eth_getBlockByNumber',['0x'+BigInt(height).toString(16),false]));
+   if(chainHash(anchor.hash)!==hash||chainQuantity(anchor.number)!==BigInt(height)||chainQuantity(anchor.timestamp)!==BigInt(time))
+    throw Error('Rotation funding checkpoint changed');
+  }
+  return {entryPointCodeHash:pointHash,paymasterCodeHash:factoryPaymasterHash};
+ }));
+ for(const r of checks)if(r.status==='rejected')throw r.reason;
+ const a=checks[0],b=checks[1];
+ if(a?.status!=='fulfilled'||b?.status!=='fulfilled'||JSON.stringify(a.value)!==JSON.stringify(b.value))
+  throw Error('Rotation funding binding providers disagree');
+ return {openingSha256:rotation.openingSha256,contractSetDigest:runtime.contractSetDigest,
+  controller,walletFactory:rotation.walletFactory,entryPoint:entry,depositWei:expectedDeposit,...a.value,
+  checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash},controllerInactive:true,paymasterPaused:true,
+  runtimeCodeHashesProvenByManifest:true,constructorGetterHashesObservedOnly:true,hostedLedgerReconciled:false};
 }
 
 /** Prepare only one unsigned transaction; never sign or submit it. */
@@ -87,7 +153,7 @@ export async function draftBaseGasTreasuryDeposit(input:Input){
  const clock=input.clock??Date.now,now=clock();
  const {permit:p,authorizationDigest}=readBaseGasFundingApproval(input.approval,input.trust,input.expectedTrustDigest);
  if(now<p.issuedAt||now>=p.expiresAt)throw Error('Company treasury approval is outside its window');
- const {runtime,controller,authority}=await observe(input,p,now);
+ const scope=await observe(input,p,now),{runtime,controller,authority}=scope;
  const pin={blockHash:runtime.blockHash,requireCanonical:true};
  await Promise.all([input.first,input.second].map(async r=>{
   const call=(to:string,data:string)=>r.request('eth_call',[{to,data},pin]);
@@ -105,6 +171,7 @@ export async function draftBaseGasTreasuryDeposit(input:Input){
    throw Error('Company funding nonce is already used, pending, or disagrees with approval');
   if(senderCode!=='0x')throw Error('This funding draft requires a company EOA without delegated code');
  }));
+ const rotationGasOpening=await verifyPausedRotationGasState(input,p,scope,p.expectedDepositBeforeWei);
  const finished=clock();
  if(!Number.isSafeInteger(finished)||finished<now||finished>=p.expiresAt)throw Error('Company treasury approval expired during observation');
  return {status:'UNSIGNED_BASE_COMPANY_GAS_DEPOSIT' as const,chainId:p.chainId,authorizationId:p.authorizationId,
@@ -113,6 +180,7 @@ export async function draftBaseGasTreasuryDeposit(input:Input){
    gasLimit:p.gasLimit,maxFeePerGasWei:p.maxFeePerGasWei,maxPriorityFeePerGasWei:p.maxPriorityFeePerGasWei},
   maximumNetworkFeeWei:p.maximumNetworkFeeWei,networkFeeCapEnforcedOnChain:false,
   expectedDepositAfterWei:String(BigInt(p.expectedDepositBeforeWei)+BigInt(p.depositWei)),
+  ...(rotationGasOpening?{rotationGasOpening}:{}),
   checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash},signed:false,submitted:false,financialExecutionEnabled:false};
 }
 
@@ -122,7 +190,7 @@ export async function verifyBaseGasTreasuryDeposit(input:Input&{transactionHash:
  const transactionHash=chainHash(input.transactionHash);
  if(!unsigned(input.logIndex,256))throw Error('Invalid gas deposit log index');
  const expected=BigInt(p.expectedDepositBeforeWei)+BigInt(p.depositWei);
- const {runtime}=await observe(input,p,(input.clock??Date.now)());
+ const scope=await observe(input,p,(input.clock??Date.now)()),{runtime}=scope;
  const [a,b]=await Promise.all([input.first,input.second].map(async r=>{
   const receipt=await finalizedReceipt(r,p.chainId,transactionHash);
   const tx=chainObject(await r.request('eth_getTransactionByHash',[transactionHash]));
@@ -143,7 +211,8 @@ export async function verifyBaseGasTreasuryDeposit(input:Input&{transactionHash:
   const time=chainQuantity(block.timestamp)*1000n;
   if(chainHash(block.hash)!==receipt.blockHash||chainQuantity(block.number)!==BigInt(receipt.blockNumber)||
     time<BigInt(p.issuedAt)||time>=BigInt(p.expiresAt)||BigInt(runtime.blockNumber)<BigInt(receipt.blockNumber)||
-    BigInt(runtime.blockNumber)===BigInt(receipt.blockNumber)&&runtime.blockHash!==receipt.blockHash)
+    BigInt(runtime.blockNumber)===BigInt(receipt.blockNumber)&&runtime.blockHash!==receipt.blockHash||
+    scope.rotation&&BigInt(receipt.blockNumber)<=BigInt(scope.rotation.blockNumber))
    throw Error('Finalized gas deposit is outside the authorized time or checkpoint');
   const used=chainQuantity(receipt.receipt.gasUsed),price=chainQuantity(receipt.receipt.effectiveGasPrice),
    l1=chainQuantity(receipt.receipt.l1Fee);
@@ -157,7 +226,8 @@ export async function verifyBaseGasTreasuryDeposit(input:Input&{transactionHash:
    networkFees:{executionWei:String(used*price),l1Wei:String(l1),operatorWei:String(operator),totalWei:String(networkFee)}};
  }));
  if(!a||!b||JSON.stringify(a)!==JSON.stringify(b))throw Error('Funding outcome providers disagree');
+ const rotationGasOpening=await verifyPausedRotationGasState(input,p,scope,String(expected));
  return {status:'FINALIZED_BASE_COMPANY_GAS_DEPOSIT_OBSERVED' as const,authorizationId:p.authorizationId,authorizationDigest,
   transactionHash,logIndex:input.logIndex,paymaster:p.paymaster,depositWei:p.depositWei,entryPointDepositWei:String(expected),
-  ...a,ledgerPosted:false,financialExecutionEnabled:false};
+  ...a,...(rotationGasOpening?{rotationGasOpening}:{}),ledgerPosted:false,financialExecutionEnabled:false};
 }
