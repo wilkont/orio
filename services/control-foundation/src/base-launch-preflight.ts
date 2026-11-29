@@ -7,6 +7,8 @@ import { readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance } from './bas
 import { chainObject } from './chain-evidence.ts';
 import { verifyBaseLaunchLegal } from './base-launch-legal.ts';
 import type { BaseLaunchLegalDocuments } from './base-launch-legal.ts';
+import {verifyBaseLaunchProviders} from './base-launch-providers.ts';
+import type {BaseProviderDocuments} from './base-launch-providers.ts';
 
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
@@ -43,7 +45,7 @@ function readyGasPolicy(operations:Buffer) {
  * result is an expiring draft, not a signature or a scheduling authorization. */
 export async function prepareBaseActivation(input:{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
-  legalDocuments:BaseLaunchLegalDocuments;
+  legalDocuments:BaseLaunchLegalDocuments; providerDocuments:BaseProviderDocuments;
   expectedTrustDigest:string; runtimeManifest:Buffer; first:BaseCustodyReader; second:BaseCustodyReader; clock?:()=>number;
   timelock?:BaseTimelockDraftRequest;
 }) {
@@ -61,6 +63,7 @@ export async function prepareBaseActivation(input:{
   const legalEvidence=verifyBaseLaunchLegal(deployment,legal,input.legalDocuments);
   const gasPolicy=readyGasPolicy(operations);
   const governancePolicy=readBaseLaunchGovernancePolicy(operations);
+  const providerEvidence=verifyBaseLaunchProviders(deployment,operations,input.providerDocuments,now,earliestExpiry);
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
   const {runtime,reserve}=await verifyBaseRuntimeAndReserve({contractSetDigest:deployment.contractSetDigest,
@@ -72,6 +75,9 @@ export async function prepareBaseActivation(input:{
     return value;
   };
   const controller=address('controller'),authority=address('launch-authority'),oracle=address('reserve-oracle');
+  const guardRoles=['price-feed-first','price-feed-second'] as const;
+  if(providerEvidence.feeds.some((source,i)=>source.guard!==address(guardRoles[i]!)))
+    throw Error('Signed price provider evidence differs from deployed guards');
   for (const role of operationalRoles) address(role);
   if (address('entry-point')!==baseEntryPoint) throw Error('Manifest must pin Base EntryPoint v0.8');
   const pin={blockHash:runtime.blockHash,requireCanonical:true};
@@ -85,6 +91,16 @@ export async function prepareBaseActivation(input:{
     if (await call(controller,selector)!==slot(address(role))) throw Error(`Controller binding mismatch: ${role}`);
   for (const [role,selector] of [['price-feed-first','0x3df4ddf4'],['price-feed-second','0x5a8ac02d']] as const)
     if (await call(oracle,selector)!==slot(address(role))) throw Error(`Oracle binding mismatch: ${role}`);
+  // The finalized runtime manifest verifies the adapter bytecode as well as its
+  // guard; compare the immutable backing component and feed ID at that block.
+  const adapterRoles=['pyth-source-adapter','streams-source-adapter'] as const;
+  const idGetters=['0x31189334','0x4a643499'] as const; // priceId(), feedId()
+  await Promise.all(providerEvidence.feeds.map(async (source,i)=>{
+    const adapter=address(adapterRoles[i]!);
+    if(await call(source.guard,'0x741bef1a')!==slot(adapter)||
+      await call(adapter,idGetters[i]!)!==source.feedId.slice(2))
+      throw Error('Signed price provider evidence differs from the finalized adapter or feed identifier');
+  }));
   const paymaster=address('paymaster'),walletFactory=address('wallet-factory');
   const gasBindings=[
     [paymaster,'0xb0d691fe',slot(baseEntryPoint)],
@@ -160,7 +176,7 @@ export async function prepareBaseActivation(input:{
       minimumDepositWei:gasPolicy.minimumDepositWei,revision:gasPolicy.revision},
     reserveCheck:{status:reserve.status,master:reserve.master,implementation:reserve.implementation,
       legalCustodyVerified:false},
-    governance:governancePolicy,legalEvidence,
+    governance:governancePolicy,legalEvidence,providerEvidence,
     blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
     ...(timelockDraft?{timelock:timelockDraft}:{})};
 }

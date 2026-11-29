@@ -23,6 +23,7 @@ import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { syntheticLegalBundle } from '../../services/control-foundation/test/fixtures/base-launch-legal.ts';
+import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from '../../services/control-foundation/test/fixtures/base-launch-providers.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
 import { verifyActivatedBaseDeployment,verifyObservedBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
 import { rehearseBaseAccounting } from '../../services/control-foundation/src/base-shadow-accounting.ts';
@@ -42,7 +43,7 @@ const launchArgs=(a,b,company,authority)=>[a.address,b.address,company,60,author
 const fakeFeed=vm=>vm.deploy('test/AutonomousFixtures.sol','AutonomousTestFeed',[]);
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 
-async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
+async function preflightForFixture(f,controller,a,b,currency,vault,payouts,[pythAdapter,streamsAdapter]){
  const runtime=address=>f.vm.stateManager.getCode(createAddressFromString(address));
  const entry=await f.deploy(entrySource,'EntryPoint',[]);
  const entryCode=await runtime(entry.address);
@@ -59,6 +60,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   'currency':currency.address,'reserve-vault':vault,'withdrawal-claims':payouts.address,
   'reserve-oracle':(await f.read(controller,'oracle'))[0],'settlement-locks':(await f.read(controller,'locks'))[0],
   'price-feed-first':a.address,'price-feed-second':b.address,'entry-point':entryPoint,'master-implementation':mockCircleImplementation,
+  'pyth-source-adapter':pythAdapter.address,'streams-source-adapter':streamsAdapter.address,
   paymaster:pm.address,'wallet-factory':wallet.address};
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
   await Promise.all(Object.entries(roles).map(async([role,address])=>({role,address:address.toLowerCase(),
@@ -69,8 +71,9 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false}]));
  const gateEvidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from('synthetic '+gate)]));
  const {legal,legalDocuments}=syntheticLegalBundle(deployment);
+ const {providerDocuments,basePriceProviders}=syntheticProviderBundle(deployment,now,[a.address.toLowerCase(),b.address.toLowerCase()]);
  gateEvidence.legal=legal;
- gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
+ gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,basePriceProviders,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
   minimumDepositWei:String(minimumDepositWei),entryPointCodeHash,paymasterCodeHash},
   baseGovernance:{delaySeconds:'5',minimumDelayFloorSeconds:'5',proposers:[f.sender],executors:[f.sender],cancellers:[f.sender]}}));
  const approvals=gates.map(gate=>{
@@ -102,7 +105,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   queue=call.then(()=>{},()=>{});
   return call;
  }});
- const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,legalDocuments,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,legalDocuments,providerDocuments,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>Number(f.time())*1000,timelock});
  await assert.rejects(preflight(),/Gas Treasury deposit/);
  ok(await f.call(pm,'deposit',[],f.key,minimumDepositWei));
@@ -356,7 +359,14 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  const f=await createFixture(artifacts,8453,'base-launch'),owner=new Wallet(bytesToHex(f.key)),outsider=new Wallet(bytesToHex(f.outsiderKey));
  assert.equal((await f.read(f.authority,'getRoleMemberCount',[id('PROPOSER_ROLE')]))[0],1n);
  await assert.rejects(f.deploy('src/ORIOBaseLaunchTimelock.sol','ORIOBaseLaunchTimelock',[5,[f.sender],['0x'+'0'.repeat(40)]]),/deployment/);
- const [a,b]=[await fakeFeed(f),await fakeFeed(f)];
+ const sequencer=await fakeFeed(f);
+ ok(await f.call(sequencer,'set',[0n,f.time()-120n]));
+ const [pythAdapter,streamsAdapter]=[
+  await f.deploy('test/AutonomousFixtures.sol','AutonomousTestNamedFeed',[syntheticPythId]),
+  await f.deploy('test/AutonomousFixtures.sol','AutonomousTestNamedFeed',[syntheticStreamsId]),
+ ];
+ const guarded=adapter=>f.deploy('src/ORIOBaseSequencerPriceFeed.sol','ORIOBaseSequencerPriceFeed',[adapter.address,sequencer.address,60]);
+ const [a,b]=[await guarded(pythAdapter),await guarded(streamsAdapter)];
  const args=launchArgs(a,b,owner.address,f.authority.address);
  await assert.rejects(f.deploy(factoryFile,factoryName,args),/deployment/); // no native asset in disconnected state
  const tokenFile='test/AutonomousFixtures.sol',tokenName='AutonomousTestAsset';
@@ -384,13 +394,13 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  rejected(await f.call(controller,'activateIssuance',argsFor(record),f.key));
  rejected(await f.govern(controller,'activateIssuance',[record,f.time()+5n])); // expires at execution
  rejected(await f.govern(controller,'activateIssuance',argsFor(ZeroHash)));
- ok(await f.call(a,'set',[99_000_000,f.time()]));
- ok(await f.call(b,'set',[99_000_000,f.time()]));
+ ok(await f.call(pythAdapter,'set',[99_000_000,f.time()]));
+ ok(await f.call(streamsAdapter,'set',[99_000_000,f.time()]));
  rejected(await f.govern(controller,'activateIssuance',argsFor(record)));
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
- ok(await f.call(a,'set',[100_000_000,f.time()]));
- ok(await f.call(b,'set',[100_000_000,f.time()]));
- const {draft,runtimeManifest,reader,preflight,pm,wallet:walletFactory}=await preflightForFixture(f,controller,a,b,currency,vault,payouts);
+ ok(await f.call(pythAdapter,'set',[100_000_000,f.time()]));
+ ok(await f.call(streamsAdapter,'set',[100_000_000,f.time()]));
+ const {draft,runtimeManifest,reader,preflight,pm,wallet:walletFactory}=await preflightForFixture(f,controller,a,b,currency,vault,payouts,[pythAdapter,streamsAdapter]);
  ok(await f.govern(f.authority,'grantRole',[id('CANCELLER_ROLE'),outsider.address]));
  await assert.rejects(preflight({stage:'schedule'}),/governance role count/);
  ok(await f.govern(f.authority,'revokeRole',[id('CANCELLER_ROLE'),outsider.address]));

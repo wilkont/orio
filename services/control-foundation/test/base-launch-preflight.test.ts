@@ -7,6 +7,7 @@ import type { BaseCustodyReader } from '../src/chain-rpc.ts';
 import { approvalBytes,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { syntheticLegalBundle } from './fixtures/base-launch-legal.ts';
+import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
 
 const sha=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
 const now=1_800_000_000_000,time=BigInt(Math.floor(now/1000));
@@ -15,7 +16,8 @@ const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0');
 const master='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const roles=['controller','launch-authority','master','currency','reserve-vault','reserve-oracle','withdrawal-claims',
- 'settlement-locks','price-feed-first','price-feed-second','entry-point','paymaster','wallet-factory','master-implementation'];
+ 'settlement-locks','price-feed-first','price-feed-second','entry-point','paymaster','wallet-factory','master-implementation',
+ 'pyth-source-adapter','streams-source-adapter'];
 const expected=new Map(roles.map((role,i)=>[role,role==='master'?master:role==='entry-point'?entryPoint:address(i+1)]));
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
 const key=generateKeyPairSync('ed25519');
@@ -30,6 +32,7 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  operations?:unknown; wrongEntryPoint?:boolean; paused?:boolean; deposit?:bigint; mismatchedDeposit?:boolean;
  wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims';
  legal?:Parameters<typeof syntheticLegalBundle>[1];
+ provider?:Parameters<typeof syntheticProviderBundle>[3]; wrongProviderGuard?:boolean;
  governanceDrift?:'count'|'member'|'admin'|'open'|'delay'|'membership'}={}){
  const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
@@ -38,8 +41,10 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
   contractSetDigest:sha(runtimeManifest),releaseDigest:'a'.repeat(64)};
  const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('disconnected fixture '+g)]));
  const {legal,legalDocuments}=syntheticLegalBundle(deployment,opts.legal);
+ const {providerDocuments,basePriceProviders}=syntheticProviderBundle(deployment,now,
+  [expected.get('price-feed-first')!,opts.wrongProviderGuard?address(45):expected.get('price-feed-second')!],opts.provider);
  gateEvidence.legal=legal;
- gateEvidence.operations=Buffer.from(JSON.stringify(opts.operations??operations()));
+ gateEvidence.operations=Buffer.from(JSON.stringify({...((opts.operations??operations()) as object),basePriceProviders}));
  const approvals=gates.map((gate,i)=>{
   const data={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]!),signerId:issuer.id,issuedAt:now-1,
    expiresAt:now+(opts.window??80000)+i*1000};
@@ -64,6 +69,9 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
   const {data,to}=params[0] as {data:string;to:string};
   const role=selectors.get(data);
   if((opts.change===data)||(opts.split===data&&sourceId==='second'))return '0x'+word(9n);
+  if(data==='0x741bef1a')return '0x'+word(BigInt(expected.get(to===expected.get('price-feed-first')?'pyth-source-adapter':'streams-source-adapter')!));
+  if(data==='0x31189334'&&to===expected.get('pyth-source-adapter'))return syntheticPythId;
+  if(data==='0x4a643499'&&to===expected.get('streams-source-adapter'))return syntheticStreamsId;
   if(role)return '0x'+word(BigInt(expected.get(role)!));
   if(data==='0xf77c4791')return '0x'+word(BigInt(expected.get('controller')!));
   if(data==='0xd2541e44'||data==='0x38d52e0f')return '0x'+word(BigInt(master));
@@ -105,7 +113,7 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
    data.startsWith('0x70a08231')||data==='0x26210df7'+word(BigInt(master)));
   return '0x'+word(0n);
  }});
- return {deployment,approvals,gateEvidence,legalDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ return {deployment,approvals,gateEvidence,legalDocuments,providerDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   first:reader('first'),second:reader('second'),clock:()=>now};
 }
 
@@ -121,6 +129,21 @@ test('launch drafts require signed adopted terms and explicit eligibility before
  assert.equal(legalEvidence.marketCount,1);
  assert.equal(legalEvidence.documentDigests.terms,sha(fixture().legalDocuments.terms));
  assert.ok(!JSON.stringify(legalEvidence).includes('Disconnected test text'));
+});
+
+test('refuses public snapshots, expired entitlement and changed provider attachments before chain reads',async()=>{
+ const noRead={sourceId:'test',async request(){throw Error('unexpected chain read');}};
+ for(const provider of [{deliveryStatus:'READ_ONLY_PUBLIC_CANDIDATE_OBSERVATION'},{expires:now+10_000},{age:301}]){
+  await assert.rejects(prepareBaseActivation({...fixture({provider}),first:noRead,second:noRead}),/qualified production price provider/);
+ }
+ const f=fixture();
+ await assert.rejects(prepareBaseActivation({...f,providerDocuments:{...f.providerDocuments,pythEntitlement:Buffer.from('changed')},
+  first:noRead,second:noRead}),/qualified production price provider/);
+ await assert.rejects(prepareBaseActivation(fixture({wrongProviderGuard:true})),/differs from deployed guards/);
+ for(const change of ['0x741bef1a','0x31189334','0x4a643499'])
+  await assert.rejects(prepareBaseActivation(fixture({change})),/differs from the finalized adapter or feed identifier/);
+ await assert.rejects(prepareBaseActivation(fixture({split:'0x4a643499'})),/inconsistent finalized activation state/);
+ await assert.rejects(prepareBaseActivation(fixture({missing:'streams-source-adapter'})),/Missing required runtime role/);
 });
 
 test('launch drafts require the pinned native USDC implementation and unrestricted vault and claims',async()=>{
@@ -141,6 +164,10 @@ test('launch rejects missing, open, malformed or changed finalized timelock role
 
 test('draft pins the approval set, controller, chain and earliest expiry without enabling finance',async()=>{
  const f=fixture(),result=await prepareBaseActivation(f);
+ assert.deepEqual(result.providerEvidence.feeds,[
+  {guard:expected.get('price-feed-first'),feedId:syntheticPythId},
+  {guard:expected.get('price-feed-second'),feedId:syntheticStreamsId},
+ ]);
  assert.equal(result.target,expected.get('controller'));
  assert.equal(result.authority,expected.get('launch-authority'));
  assert.equal(result.financialExecutionEnabled,false);

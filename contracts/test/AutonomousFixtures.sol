@@ -10,6 +10,12 @@ contract AutonomousTestFeed {
     function set(int256 value, uint256 timestamp) external { answer=value; updatedAt=timestamp; }
     function latestRoundData() external view returns (uint80,int256,uint256,uint256,uint80) { return (1,answer,updatedAt,updatedAt,1); }
 }
+/// @dev Disconnected stand-in for a signed feed adapter carried by the actual sequencer guard.
+contract AutonomousTestNamedFeed is AutonomousTestFeed {
+    bytes32 public immutable priceId;
+    bytes32 public immutable feedId;
+    constructor(bytes32 identifier) { priceId = identifier; feedId = identifier; }
+}
 contract AutonomousTestAsset is ERC20 {
     mapping(address=>bool) public blocked;
     constructor() ERC20("Synthetic autonomous reserve","TEST") {}
