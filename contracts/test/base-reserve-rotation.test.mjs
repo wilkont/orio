@@ -12,6 +12,8 @@ import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
 import {observeBaseRotationTransfer} from '../sdk/base-rotation-transfer.mjs';
 import {observeBaseReplacementExecution} from '../sdk/base-rotation-execution.mjs';
 import {observeRetiredBaseCompanyDelivery} from '../sdk/base-rotation-retired-fees.mjs';
+import {observeBaseRotationHistory} from '../sdk/base-rotation-history.mjs';
+import {gasDigest} from '../../services/control-foundation/src/gas-policy.ts';
 import {autonomousConfiguration} from '../../services/control-foundation/src/finalized-autonomous.ts';
 
 const artifacts=compileAutonomousContracts(true,true);
@@ -84,7 +86,7 @@ test('fixed rotation route preserves old funded claims and rolls back an underfu
  assert.equal(await read(route,'used'),true);
 });
 
-test('rotation controller conserves price, supply and funded old claims through rule-triggered replacement',async()=>{
+test('rotation controller conserves price, supply and funded old claims through rule-triggered replacement',async t=>{
  const f=await createFixture(artifacts,8453);
  const holder=new Wallet(bytesToHex(f.key)),maker=new Wallet(bytesToHex(f.outsiderKey));
  const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -103,6 +105,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  const claims=address=>reference(address,'src/ORIOWithdrawalClaims.sol','ORIOWithdrawalClaims');
  const oldClaims=claims(await read(ctl,'payouts'));
  const route=await read(ctl,'replacementRoute');
+ const archivedLogs=[];
  const replacementClaimsAddress=getCreateAddress({from:ctl.address,nonce:8}).toLowerCase();
  const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
  const staticRoles={'rotation-controller':ctl.address,currency:currency.address,'reserve-vault':vault.address,
@@ -112,7 +115,7 @@ test('rotation controller conserves price, supply and funded old claims through 
   Object.entries(staticRoles).map(async ([role,address])=>({role,address:address.toLowerCase(),runtimeSha256:sha256(await code(address)).slice(2)})))}));
  let requests=Promise.resolve();
  const observe=async(runtimeSha256,extra={},height='0x1')=>{
-  const hash=id('rotation fixture '+f.time()),pin={blockHash:hash,requireCanonical:true};
+  const hash=id('rotation fixture '+height+' at '+f.time()),pin={blockHash:hash,requireCanonical:true};
   const reader=sourceId=>({sourceId,async request(method,params){
    if(method==='eth_chainId')return '0x2105';
    if(method==='eth_getBlockByNumber')return {number:height,hash,timestamp:'0x'+f.time().toString(16)};
@@ -180,7 +183,36 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.equal(await read(oldClaims,'totalOwed'),99_000_000n);
  assert.equal(await read(next,'allowance',[maker.address,route]),unchanged.reserve);
  await sync([c,d],100_000_000n);
+ const oldValuation=String((await f.read(reference(await read(ctl,'oracle'),'src/ORIORuleReserveOracle.sol','ORIORuleReserveOracle'),'read'))[0]);
+ const newValuation=String((await f.read(reference(await read(ctl,'replacementOracle'),'src/ORIORuleReserveOracle.sol','ORIORuleReserveOracle'),'read'))[0]);
+ const capture=async(isReplaced)=>{
+  const owner=holder.address.toLowerCase(),supply=await read(currency,'totalSupply'),held=await read(currency,'balanceOf',[owner]);
+  assert.equal(supply,held);
+  const activeMaster=(await read(ctl,'master')).toLowerCase();
+  const leg=async(asset,value)=>{
+   const address=asset.address.toLowerCase();
+   return {asset:address,decimals:Number(await read(asset,'decimals')),
+    reserveUnits:address===activeMaster?String(await read(vault,'reserveUnits')):'0',
+    companyUnits:String(await read(vault,'companyFees',[address])),vaultUnits:String(await read(asset,'balanceOf',[vault.address])),
+    lowerUsd36:value,valuationDigest:gasDigest([address,value])};
+  };
+  const book=async(book,asset)=>{
+   const payable=await read(book,'totalOwed'),recipientBalance=await read(book,'claimable',[recipient]);
+   assert.equal(payable,recipientBalance);
+   return {payoutContract:book.address.toLowerCase(),asset:asset.address.toLowerCase(),payableUnits:String(payable),
+    custodyUnits:String(await read(asset,'balanceOf',[book.address])),obligationsDigest:gasDigest([recipient,String(payable)])};
+  };
+  const books=[await book(oldClaims,old)];
+  if(isReplaced)books.push(await book(claims(await read(ctl,'payouts')),next));
+  return {chainId:'8453',controller:ctl.address.toLowerCase(),currency:currency.address.toLowerCase(),activeMaster,
+   version:String(await version()),supplyAtoms:String(supply),priceUsd36:String(await read(ctl,'referencePriceUsd36')),
+   roundingUsd54:String(await read(ctl,'roundingUsd54')),cycle:String(await read(ctl,'cycle')),phase:String(await read(ctl,'phase')),
+   holderBalancesDigest:gasDigest([owner,String(held)]),activeEpoch:String((await f.read(ctl,'activeEpoch'))[0]),
+   reserves:[await leg(old,oldValuation),await leg(next,newValuation)],claims:books};
+ };
+ const before=await capture(false);
  const result=await rotate();ok(result);
+ const after=await capture(true);
  const event=f.logs(result,ctl).find(l=>l.name==='MasterReplaced').args;
  assert.equal(event.outgoing,unchanged.reserve);assert.equal(event.received,unchanged.reserve);
  assert.equal(event.oldClaims,oldClaims.address);
@@ -205,6 +237,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  const receiptLogs=result.execResult.logs.map(([address,topics,data],i)=>({address:bytesToHex(address),
   topics:topics.map(bytesToHex),data:bytesToHex(data),logIndex:'0x'+i.toString(16),removed:false,
   transactionHash,blockNumber:'0x1',blockHash:observed.runtime.blockHash}));
+ archivedLogs.push(...receiptLogs);
  const routeAbi=new Interface(artifacts['src/ORIOFixedReserveExchangeRoute.sol'].ORIOFixedReserveExchangeRoute.abi);
  const makerReply=routeAbi.encodeFunctionResult('maker',[await read({address:route,api:routeAbi},'maker')]);
  const receiptReader=(sourceId,mutate=logs=>logs)=>({sourceId,async request(method,params){
@@ -247,6 +280,7 @@ test('rotation controller conserves price, supply and funded old claims through 
   const tx=id('payout proof fixture '+generation),blockHash=state.runtime.blockHash,blockNumber='0x'+BigInt(state.runtime.blockNumber).toString(16);
   const logs=receipt.execResult.logs.map(([address,topics,data],i)=>({address:bytesToHex(address),topics:topics.map(bytesToHex),
    data:bytesToHex(data),logIndex:'0x'+(20+i).toString(16),transactionHash:tx,blockHash,blockNumber,removed:false}));
+  if(generation===asGeneration)archivedLogs.push(...logs);
   const logIndex=String(BigInt(logs.find(log=>log.topics[0]===oldClaims.api.getEvent('PayoutClaimed').topicHash).logIndex));
   const source=sourceId=>({sourceId,async request(method){
    if(method==='eth_chainId')return '0x2105';
@@ -275,6 +309,7 @@ test('rotation controller conserves price, supply and funded old claims through 
   const tx=id('replacement operation '+height),logs=result.execResult.logs.map(([address,topics,data],index)=>({
    address:bytesToHex(address),data:bytesToHex(data),topics:topics.map(bytesToHex),removed:false,
    logIndex:'0x'+index.toString(16),blockNumber:height,blockHash:hash,transactionHash:tx}));
+  if(!attack)archivedLogs.push(...logs);
   const idx=String(BigInt(logs.find(row=>row.topics[0]===ctl.api.getEvent('AutonomousCheckpoint').topicHash).logIndex));
   const source=sourceId=>({sourceId,async request(method){
    if(method==='eth_chainId')return '0x2105';
@@ -306,6 +341,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  const feeLogs=feeDelivery.execResult.logs.map(([address,topics,data],index)=>({address:bytesToHex(address),
   topics:topics.map(bytesToHex),data:bytesToHex(data),transactionHash:feeTx,logIndex:'0x'+index.toString(16),
   blockNumber:'0x3',blockHash:feeBlockHash,removed:false}));
+ archivedLogs.push(...feeLogs);
  const finalFeeIndex=String(BigInt(feeLogs.at(-1).logIndex));
  const feeSource=(sourceId,extra=[])=>({sourceId,async request(method){
   if(method==='eth_chainId')return '0x2105';
@@ -323,15 +359,16 @@ test('rotation controller conserves price, supply and funded old claims through 
  await assert.rejects(observeRetiredBaseCompanyDelivery({...feeEvidence,
   second:feeSource('two',[{...feeLogs[0],address:currency.address,logIndex:'0xff'}])}),/mixes monetary activity/);
  const move=await f.call(currency,'transfer',[recipient,17n]);ok(move);
- const readback=await observe(expectedBookHash,{recipient},'0x3');
+ const readback=await observe(expectedBookHash,{recipient},'0x4');
  const transferTx=id('actual fixture ordinary ORIO transfer');
  const [transferAddress,transferTopics,transferData]=move.execResult.logs[0];
- const scope={transactionHash:transferTx,blockNumber:'0x3',blockHash:readback.runtime.blockHash};
+ const scope={transactionHash:transferTx,blockNumber:'0x4',blockHash:readback.runtime.blockHash};
  const log={...scope,logIndex:'0x1',address:bytesToHex(transferAddress),topics:transferTopics.map(bytesToHex),
   data:bytesToHex(transferData),removed:false};
+ archivedLogs.push(log);
  const rpc=(sourceId,additional=[])=>({sourceId,async request(method){
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x3',hash:scope.blockHash};
+  if(method==='eth_getBlockByNumber')return {number:'0x4',hash:scope.blockHash};
   if(method==='eth_getTransactionReceipt')return {...scope,status:'0x1',logs:[log,...additional]};
   throw Error(method);
  }});
@@ -343,7 +380,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  ok(await f.call(next,'mintFixture',[holder.address,10_000_000n]));
  ok(await f.call(next,'approve',[vault.address,10_000_000n]));
  const purchase=await f.call(ctl,'purchase',[id('replacement-funded issuance'),await version(),10_000_000n,1]);ok(purchase);
- const purchaseReceipt=await observeExecution(purchase,'0x4');
+ const purchaseReceipt=await observeExecution(purchase,'0x5');
  assert.equal(purchaseReceipt.proof.kind,'0');
  assert.equal(purchaseReceipt.proof.allocations[0].gross,'10000000');
  assert.equal(purchaseReceipt.proof.allocations[0].fee,'100000');
@@ -351,4 +388,25 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.throws(()=>autonomousConfiguration({id:'test-rotation',chainId:'8453',deploymentBlock:'1',controller:ctl.address,
   currency:currency.address,vault:vault.address,master:next.address,claims:active.address,companyRecipient:holder.address,masterDecimals:6}),
  /requires native USDC/);
+ if(process.env.ORIO_TEST_DATABASE_URL)await t.test('actual VM receipts replay through the isolated rotation ledger and cursor',async()=>{
+  const {exerciseRotationLedger}=await import('./helpers/base-rotation-ledger-fixture.mjs');
+  const state=await observe(expectedBookHash,{recipient},'0x5');
+  const hashes=new Map();
+  for(const log of archivedLogs){
+   if(hashes.has(log.blockNumber))assert.equal(hashes.get(log.blockNumber),log.blockHash);
+   hashes.set(log.blockNumber,log.blockHash);
+  }
+  const history=await observeBaseRotationHistory({state,rotation:observedReceipt,
+   cursor:{blockNumber:'1',blockHash:hashes.get('0x1'),logIndex:'-1',generation:'0',version:before.version},
+   endBlock:'5',first:{sourceId:'fixture-one',endpoint:'https://one.example/'},second:{sourceId:'fixture-two',endpoint:'https://two.example/'}},
+  (_config,groups)=>({chain:async()=>'0x2105',
+   block:async height=>{const number=height==='finalized'?'0x5':height;return {number,hash:hashes.get(number)};},
+   logs:async(from,to)=>groups.map(group=>archivedLogs.filter(log=>log.address===group.address&&
+    group.topics.includes(log.topics[0])&&BigInt(log.blockNumber)>=from&&BigInt(log.blockNumber)<=to))}));
+  await exerciseRotationLedger({before,after,rotation:observedReceipt,history,holder:holder.address.toLowerCase(),
+   reports:[oldPayout,redemptionReceipt,newPayout,feeProof,moved,purchaseReceipt],expected:{recipient,
+    reserve:String(await read(vault,'reserveUnits')),company:String(await read(vault,'companyFees',[next.address])),
+    retiredCompany:String(await read(vault,'companyFees',[native])),supply:String(await read(currency,'totalSupply')),
+    holderUnits:String(await read(currency,'balanceOf',[holder.address])),recipientUnits:String(await read(currency,'balanceOf',[recipient]))}});
+ });
 });
