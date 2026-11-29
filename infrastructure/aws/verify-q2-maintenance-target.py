@@ -12,6 +12,72 @@ aws_read, require, eip_selector = (_closure[k] for k in ("read_aws", "require", 
 def expected(string, pattern):
     return isinstance(string, str) and re.fullmatch(pattern, string)
 
+def verify_network(physical, db, aws):
+    ids = {name: row[0] for name, row in physical.items()}
+    vpc = ids["Network"]
+    subnet_names = ("Public", "Compute", "DataA", "DataB")
+    subnets = {ids[name] for name in subnet_names}
+    require({s["SubnetIdentifier"] for s in db["DBSubnetGroup"]["Subnets"]} ==
+            {ids["DataA"], ids["DataB"]}, "Database subnet membership does not match the data subnets")
+    page = aws("ec2", "describe-subnets", "--filters", f"Name=vpc-id,Values={vpc}")
+    require(not page.get("NextToken") and len(page["Subnets"]) == 4 and
+            {s["SubnetId"] for s in page["Subnets"]} == subnets and
+            all(s["VpcId"] == vpc and s["MapPublicIpOnLaunch"] is False and
+                not s.get("Ipv6CidrBlockAssociationSet") for s in page["Subnets"]),
+            "Unexpected subnets or public address assignment")
+    page = aws("ec2", "describe-route-tables", "--filters", f"Name=vpc-id,Values={vpc}")
+    tables = page["RouteTables"]
+    main = [t for t in tables if any(a.get("Main") is True for a in t["Associations"])]
+    require(not page.get("NextToken") and len(tables) == 3 and len(main) == 1 and
+            all(t["VpcId"] == vpc for t in tables), "Unexpected route inventory")
+    associated = {}
+    for table in tables:
+        for assoc in table["Associations"]:
+            subnet = assoc.get("SubnetId")
+            if subnet:
+                require(subnet in subnets and subnet not in associated, "Unexpected route association")
+                associated[subnet] = table
+    for name, logical_table, target, target_id in (
+        ("DataA", None, None, None), ("DataB", None, None, None),
+        ("Compute", "ComputeRoutes", "NatGatewayId", ids["Nat"]),
+        ("Public", "PublicRoutes", "GatewayId", ids["Internet"]),
+    ):
+        table = associated.get(ids[name], main[0])
+        local = [r for r in table["Routes"] if r.get("GatewayId") == "local"]
+        external = [r for r in table["Routes"] if r.get("GatewayId") != "local"]
+        require(len(local) == 1 and local[0].get("DestinationCidrBlock") == "10.78.0.0/24" and
+                local[0].get("State") == "active", f"Unexpected local route for {name}")
+        if logical_table is None:
+            require(table["RouteTableId"] == main[0]["RouteTableId"] and not external,
+                    f"Non-local route in database subnet {name}")
+        else:
+            require(table["RouteTableId"] == ids[logical_table] and len(external) == 1 and
+                    external[0].get("DestinationCidrBlock") == "0.0.0.0/0" and
+                    external[0].get(target) == target_id and external[0].get("State") == "active",
+                    f"Unexpected default route for {name}")
+    page = aws("ec2", "describe-security-groups", "--group-ids", ids["DatabaseSecurity"])
+    groups = page["SecurityGroups"]
+    require(not page.get("NextToken") and len(groups) == 1 and groups[0]["VpcId"] == vpc and
+            groups[0]["GroupId"] == ids["DatabaseSecurity"], "Wrong database security group")
+    sources = []
+    for rule in groups[0]["IpPermissions"]:
+        pairs = rule.get("UserIdGroupPairs", [])
+        require(rule.get("IpProtocol") == "tcp" and rule.get("FromPort") == rule.get("ToPort") == 5432 and
+                not any(rule.get(k) for k in ("IpRanges", "Ipv6Ranges", "PrefixListIds")) and pairs and
+                all(p.get("UserId") == ACCOUNT and not p.get("VpcPeeringConnectionId") for p in pairs),
+                "Database ingress is not limited to same-account security groups on TCP 5432")
+        sources.extend(p["GroupId"] for p in pairs)
+    require(sorted(sources) == sorted([ids["WorkerSecurity"], ids["MaintenanceSecurity"]]),
+            "Unexpected database ingress groups")
+    page = aws("ec2", "describe-nat-gateways", "--nat-gateway-ids", ids["Nat"])
+    nats = page["NatGateways"]
+    require(not page.get("NextToken") and len(nats) == 1 and nats[0]["NatGatewayId"] == ids["Nat"] and
+            nats[0]["VpcId"] == vpc and nats[0]["SubnetId"] == ids["Public"] and
+            nats[0]["State"] == "available" and nats[0]["ConnectivityType"] == "public",
+            "NAT identity, placement or availability is not proven")
+    return {"databaseRoutes": "local-only", "computeDefaultRoute": "NAT", "automaticPublicIp": False,
+            "databaseIngress": "two approved security groups on TCP 5432"}
+
 def preflight(stack, aws=aws_read):
     require(expected(stack, STACK_PATTERN), "Expected the separately reviewed exact q2 stack ARN")
     require(aws("sts","get-caller-identity")["Account"]==ACCOUNT,"Wrong account")
@@ -67,13 +133,17 @@ def preflight(stack, aws=aws_read):
             and expected(secret_arn,r"arn:aws:secretsmanager:us-east-1:720232346199:secret:rds!db-[A-Za-z0-9-]+")
             and secret.get("SecretStatus")=="active",
             "Private RDS identity, encryption, readiness, or stack ownership not proven")
-    page=aws("rds","describe-db-parameters","--db-parameter-group-name",physical["DatabaseParameters"][0],"--source","user")
+    page=aws("rds","describe-db-parameters","--db-parameter-group-name",physical["DatabaseParameters"][0])
+    tls=[p for p in page["Parameters"] if p["ParameterName"]=="rds.force_ssl"]
     require(not page.get("Marker") and not page.get("NextToken") and
-            [p["ParameterValue"] for p in page["Parameters"] if p["ParameterName"]=="rds.force_ssl"]==["1"],
+            len(tls)==1 and tls[0].get("ParameterValue")=="1" and tls[0].get("Source") in {"system","user"},
             "TLS not proven by the effective parameter group")
+    network = verify_network(physical, db, aws)
     return {"status":"Q2_MAINTENANCE_TARGET_VERIFIED_READ_ONLY","account":ACCOUNT,"region":REGION,
             "physicalOutputs":out,"closureInventory":{"stackArn":stack,"database":DB,"vpc":out["Vpc"],
             "nat":physical["Nat"][0],"eip":physical["NatAddress"][0],"secretArn":secret_arn},
+            "tls":{"required":True,"parameterSource":tls[0]["Source"],"parameterGroupApplyStatus":"in-sync"},
+            "network":network,
             "secretValueRead":False,"sqlRun":False,"maintenanceAccessGranted":False}
 
 def main():

@@ -32,9 +32,12 @@ class AwsFailure(RuntimeError):
 
 
 def read_aws(service, operation, *args):
+    # This RDS parameter list is intentionally complete, including engine defaults.
+    # The exact group has already been bound to the disposable stack by the reader.
+    pagination = [] if (service, operation) == ("rds", "describe-db-parameters") else ["--no-paginate"]
     result = subprocess.run(
         ["aws", service, operation, *args, "--region", REGION, "--output", "json",
-         "--no-cli-pager", "--no-paginate"],
+         "--no-cli-pager", *pagination],
         capture_output=True, text=True, timeout=30, check=False,
         env={**os.environ, "AWS_MAX_ATTEMPTS": "1", "AWS_PAGER": ""},
     )
