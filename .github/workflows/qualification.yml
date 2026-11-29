@@ -7,7 +7,9 @@ permissions:
   contents: read
 concurrency:
   group: qualification-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep one running evidence run for the long-lived autonomous qualification PR.
+  # The newest pending commit still replaces an older pending candidate.
+  cancel-in-progress: ${{ github.event_name != 'pull_request' || github.head_ref != 'codex/autonomous-qualification-bootstrap' }}
 jobs:
   verify:
     runs-on: ubuntu-24.04

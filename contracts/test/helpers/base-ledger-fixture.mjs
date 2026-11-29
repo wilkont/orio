@@ -11,6 +11,7 @@ import { initialMonetaryState } from '../../../services/control-foundation/src/m
 import { ControlLedger } from '../../../services/control-foundation/src/ledger.ts';
 import { gasDigest } from '../../../services/control-foundation/src/gas-policy.ts';
 import { auditLocalBaseLedgerSqlPolicy } from '../../../services/control-foundation/src/base-ledger-sql-policy.ts';
+import { captureLocalBaseLedgerCheckpoint,verifyLocalBaseLedgerRecovery } from '../../../services/control-foundation/src/base-ledger-recovery.ts';
 
 const database='orio_base_ledger_qualification',login='orio_base_ledger_worker',runtime='orio_base_local_runtime';
 const installerLogin='orio_base_ledger_install_worker';
@@ -25,7 +26,16 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
     docker('inspect','--format','{{range .Mounts}}{{.Type}} {{.Destination}}{{end}}',container)!=='tmpfs /var/lib/postgresql/data')
    throw Error('Use isolated PostgreSQL container');
  const root=new pg.Pool({connectionString:url.href});
- let created=false,owner,scoped,installer;
+ let created=false,owner,scoped,installer,restored,promoted;
+ const restoredName='orio_base_ledger_restore_'+randomUUID().replaceAll('-','').slice(0,12);
+ const savedName='orio_base_ledger_saved_'+randomUUID().replaceAll('-','').slice(0,12);
+ let restoreCreated=false,sourceRenamed=false,promotedCreated=false;
+ const databaseOperation=async statement=>{
+  for(let i=0;;i++){
+   try{await root.query(statement);return;}
+   catch(error){if(error.code!=='55006'||i===9)throw error;await setTimeout(100);}
+  }
+ };
  try{
   const sql=await readFile(new URL('pending-migrations/025_base_ledger_local_scope.sql',service),'utf8');
   const installSql=await readFile(new URL('pending-migrations/026_base_ledger_local_install.sql',service),'utf8');
@@ -113,7 +123,8 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   await assert.rejects(installer.query(invoke),/injected installation receipt failure/);
   assert.equal((await owner.query('SELECT * FROM orio_autonomous.base_import_bindings')).rowCount,0);
   await assert.rejects(AutonomousSettlement.forLocalBaseRehearsal(scoped,input),/Unknown or changed/);
-  await owner.query('DROP TRIGGER reject_install_fixture_receipt ON orio_autonomous.base_install_receipts');
+  await owner.query(`DROP TRIGGER reject_install_fixture_receipt ON orio_autonomous.base_install_receipts;
+   DROP FUNCTION public.reject_install_fixture_receipt()`);
   const results=await Promise.all([installer.query(invoke),installer.query(invoke)]);
   const installed=results[0].rows[0].receipt;
   assert.equal(installed.status,'LOCAL_BASE_LEDGER_INSTALL_RECORDED');
@@ -148,7 +159,8 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   await assert.rejects(worker.step(),/injected Base ledger write failure/);
   assert.deepEqual(await importer.cursor(),cursorBeforeFault);
   assert.deepEqual(await ledger.verify(ledgerBeforeFault.head),ledgerBeforeFault);
-  await owner.query('DROP TRIGGER reject_base_fixture_journal ON orio_ledger.journals');
+  await owner.query(`DROP TRIGGER reject_base_fixture_journal ON orio_ledger.journals;
+   DROP FUNCTION public.reject_base_fixture_journal()`);
   assert.equal((await worker.step()).state,'EXECUTION_IMPORTED');
   assert.equal((await worker.step()).state,'CLAIM_IMPORTED');
   const before=await ledger.verify();
@@ -159,19 +171,75 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   const replay=await resumed.importClaim(coordinates.payout.transactionHash,coordinates.payout.logIndex,true);
   assert.equal(replay,'5');
   assert.deepEqual(await ledger.verify(before.head),before);
+  const capture=await owner.connect();
+  let retained;
+  try{retained=await captureLocalBaseLedgerCheckpoint(capture,input);}finally{capture.release();}
+  assert.deepEqual(retained.checkpoint.ledgerHead,before.head);
+  assert.equal(retained.checkpoint.counts.facts,5);
+  await root.query('CREATE DATABASE '+restoredName);restoreCreated=true;
+  await root.query(`REVOKE CONNECT,TEMPORARY ON DATABASE ${restoredName} FROM PUBLIC`);
+  const diskless={maxBuffer:16*1024*1024,timeout:30000};
+  const archive=execFileSync('docker',['exec',container,'pg_dump','-U','postgres','-Fc','-d',database],diskless);
+  execFileSync('docker',['exec','-i',container,'pg_restore','-U','postgres','--exit-on-error','--single-transaction',
+   '-d',restoredName],{...diskless,input:archive});
+  const restoreUrl=new URL(db);restoreUrl.pathname='/'+restoredName;
+  restored=new pg.Pool({connectionString:restoreUrl.href});
+  const checked=await restored.connect();
+  try{
+   const run=(sha=retained.sha256)=>verifyLocalBaseLedgerRecovery(checked,input,retained.bytes,sha);
+   await assert.rejects(run('0'.repeat(64)),/independently retained bytes/);
+   const accepted=await run();
+   assert.equal(accepted.status,'LOCAL_READ_ONLY_BASE_RECOVERY_VERIFIED');
+   assert.equal(accepted.resumeAuthorized,false);
+   assert.deepEqual(accepted.ledgerHead,before.head);
+   changeCursorHash(true,Number(retained.checkpoint.cursor.blockNumber));
+   await assert.rejects(run(),/canonical and finalized/);
+   changeCursorHash(false);
+   await checked.query('UPDATE orio_ledger.outbox SET attempts=attempts+1 WHERE journal_sequence=1');
+   await assert.rejects(run(),/does not match the retained recovery checkpoint/);
+   await checked.query('UPDATE orio_ledger.outbox SET attempts=attempts-1 WHERE journal_sequence=1');
+   assert.equal((await run()).resumeAuthorized,false);
+  }finally{checked.release();}
+  assert.deepEqual(await ledger.verify(before.head),before);
   assert.equal((await worker.step()).state,'EMPTY_ADVANCED');
   assert.equal((await worker.step()).state,'WAITING');
   const expected=gasDigest([c.id,`erc20:8453:${c.master}`,'company_cash']);
   assert.equal((await ledger.balances()).find(r=>r.id==='aut_'+expected).units,'19900');
   assert.equal((await owner.query('SELECT pending_units::text FROM orio_autonomous.deployments WHERE id=$1',[c.id])).rows[0].pending_units,'0');
- }finally{
-  await Promise.all([scoped?.end(),installer?.end(),owner?.end()]);
+
+  // Promote only the verified clone inside this disposable test instance.
+  // Restore audit itself is read-only and never acquires cutover authority.
+  await Promise.all([scoped.end(),installer.end(),owner.end(),restored.end()]);
+  scoped=installer=owner=restored=undefined;
+  await databaseOperation('ALTER DATABASE '+database+' RENAME TO '+savedName);sourceRenamed=true;
+  await databaseOperation('ALTER DATABASE '+restoredName+' RENAME TO '+database);restoreCreated=false;promotedCreated=true;
+  await root.query('GRANT CONNECT ON DATABASE '+database+' TO '+login);
+  owner=new pg.Pool({connectionString:db.href});
+  promoted=new pg.Pool({connectionString:workerDb.href});
+  const restoredPolicy=await owner.connect();
   try{
+   const evidence=await auditLocalBaseLedgerSqlPolicy(restoredPolicy,'restored-writer-only');
+   assert.equal(evidence.status,'LOCAL_BASE_LEDGER_SQL_POLICY_VERIFIED');
+  }finally{restoredPolicy.release();}
+  const forbiddenInstaller=new pg.Client({connectionString:installDb.href});
+  try{await assert.rejects(forbiddenInstaller.connect(),/permission denied for database/);}
+  finally{await forbiddenInstaller.end();}
+  const recovered=await AutonomousSettlement.forLocalBaseRehearsal(promoted,input);
+  assert.deepEqual(await recovered.cursor(),{blockNumber:retained.checkpoint.cursor.blockNumber,logIndex:retained.checkpoint.cursor.logIndex});
+  assert.equal(await recovered.importClaim(coordinates.payout.transactionHash,coordinates.payout.logIndex,true),'5');
+  const recoveredLedger=new ControlLedger(owner);
+  assert.deepEqual(await recoveredLedger.verify(before.head),before);
+  const restarted=new AutonomousImportWorker(input.first,input.second,c,recovered);
+  assert.equal((await restarted.step()).state,'EMPTY_ADVANCED');
+  assert.equal((await restarted.step()).state,'WAITING');
+  assert.deepEqual((await recoveredLedger.verify(before.head)).head,before.head);
+ }finally{
+  await Promise.all([scoped?.end(),installer?.end(),owner?.end(),restored?.end(),promoted?.end()]);
+  try{
+   if(restoreCreated)await databaseOperation('DROP DATABASE '+restoredName);
    if(created){
-    for(let i=0;;i++){
-     try{await root.query('DROP DATABASE '+database);break;}
-     catch(error){if(error.code!=='55006'||i===9)throw error;await setTimeout(100);}
-    }
+    if(!sourceRenamed||promotedCreated)await databaseOperation('DROP DATABASE '+database);
+    if(sourceRenamed)await databaseOperation('DROP DATABASE '+savedName);
     await root.query('DROP ROLE IF EXISTS '+login+',orio_base_ledger_import,'+runtime+','+installerLogin+',orio_base_ledger_installer');
    }
   }finally{await root.end();}

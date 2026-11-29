@@ -181,7 +181,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  recordReceipt(returned,5,purchaseTime,'Transfer(address,address,uint256)');
  const redemption=recordReceipt(settled,6,f.time(),'AutonomousCheckpoint(uint256,uint8,bytes32,bytes)');
  const payout=recordReceipt(paid,7,f.time(),'PayoutClaimed(address,uint256)');
- let disputedCursor=false;
+ let disputedCursor=0;
  const observedReader=sourceId=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getTransactionReceipt')return records.get(params[0]).receipt;
@@ -194,7 +194,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
   if(method==='eth_getBlockByNumber'){
    const n=params[0]==='finalized'?8:Number(BigInt(params[0]));
    const timestamp=[...records.values()].find(r=>r.height===n)?.timestamp??f.time();
-   return {number:hex(n),hash:disputedCursor&&sourceId==='vm-provider-two'&&n===4?id('changed cursor'):blockHash(n),timestamp:hex(timestamp)};
+   return {number:hex(n),hash:sourceId==='vm-provider-two'&&n===disputedCursor?id('changed cursor'):blockHash(n),timestamp:hex(timestamp)};
   }
   assert.deepEqual(params[1],{blockHash:blockHash(8),requireCanonical:true});
   return reader(sourceId).request(method,[params[0],{blockHash:id('disconnected launch checkpoint'),requireCanonical:true}]);
@@ -223,7 +223,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  assert.throws(()=>rehearseBaseAccounting(scope.deployment,altered,now),/allocation mismatch/);
  if(process.env.ORIO_TEST_CONTAINER)await t.test('scoped PostgreSQL mainnet-shaped rehearsal imports finalized events without skipping or replaying money',async()=>{
   const {verifyBaseLedgerFixture}=await import('./helpers/base-ledger-fixture.mjs');
-  await verifyBaseLedgerFixture(scope,{payout},change=>{disputedCursor=change;});
+  await verifyBaseLedgerFixture(scope,{payout},(change,height=4)=>{disputedCursor=change?height:0;});
  });
 });
 

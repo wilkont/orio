@@ -15,7 +15,8 @@ const equal=(actual:readonly string[],expected:readonly string[])=>[...actual].s
 
 /** Read-only disposable PostgreSQL catalog audit. It never grants permissions
  * and does not attest TLS or a real hosted principal. */
-export async function auditLocalBaseLedgerSqlPolicy(client:PoolClient){
+export async function auditLocalBaseLedgerSqlPolicy(client:PoolClient,mode:'installation'|'restored-writer-only'='installation'){
+ if(mode!=='installation'&&mode!=='restored-writer-only')throw Error('Unknown disposable Base ledger policy mode');
  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
  try{
   const session=(await client.query<{db:string;tester:boolean}>(`SELECT current_database() AS db,
@@ -24,6 +25,8 @@ export async function auditLocalBaseLedgerSqlPolicy(client:PoolClient){
   await client.query("SET LOCAL statement_timeout='5s'");
   const identities=[];
   for(const role of roles){
+   const writer=role.login==='orio_base_ledger_worker';
+   const shouldConnect=writer||mode==='installation';
    const args=[role.login,role.group];
    const principal=(await client.query(`SELECT w.rolcanlogin AND NOT(w.rolsuper OR w.rolcreatedb OR w.rolcreaterole OR
       w.rolreplication OR w.rolbypassrls) AND w.rolinherit AS safe,
@@ -33,7 +36,7 @@ export async function auditLocalBaseLedgerSqlPolicy(client:PoolClient){
       FROM pg_roles w JOIN pg_roles g ON g.rolname=$2 WHERE w.rolname=$1`,args)).rows[0];
    const members=(await client.query<{name:string}>(`SELECT r.rolname::text AS name FROM pg_roles r
       WHERE r.rolname<>$1 AND pg_has_role($1,r.oid,'MEMBER')`,[role.login])).rows.map(x=>x.name);
-   if(!principal?.safe||!principal.group_safe||!principal.connects||!principal.database_restricted||!equal(members,[role.group]))
+   if(!principal?.safe||!principal.group_safe||principal.connects!==shouldConnect||!principal.database_restricted||!equal(members,[role.group]))
     throw Error('Base ledger SQL role membership or database privileges exceed the exact scope');
    const mayCreate=(await client.query(`SELECT 1 FROM pg_namespace WHERE has_schema_privilege($1,oid,'CREATE') LIMIT 1`,[role.login])).rowCount;
    const schemaUsage=(await client.query<{name:string}>(`SELECT nspname::text AS name FROM pg_namespace
@@ -57,13 +60,12 @@ export async function auditLocalBaseLedgerSqlPolicy(client:PoolClient){
       pg_get_functiondef(p.oid) AS definition
       FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
       AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE') ORDER BY name`,[role.login])).rows;
-   const writer=role.login==='orio_base_ledger_worker';
    if(mayCreate||sequences||!equal(schemaUsage,['orio_autonomous'])||relations.some(r=>r.write||r.reads!==r.reads_all)||
       !equal(relations.filter(r=>r.reads).map(r=>r.name),writer?tables.map(t=>'orio_autonomous.'+t):[])||
       !equal(updates,writer?update.map(c=>'orio_autonomous.deployments.'+c):[])||
       !equal(functions.map(f=>f.name),role.functions.map(f=>'orio_autonomous.'+f))||functions.some(f=>!f.protected))
     throw Error('Base ledger SQL tables, columns or routines exceed the exact scope');
-   identities.push({login:role.login,group:role.group,
+   identities.push({login:role.login,group:role.group,connects:shouldConnect,
     functions:functions.map(f=>({routine:f.name,digest:gasDigest(f.definition)})),updates:updates.sort()});
   }
   const policies=(await client.query(`SELECT p.tablename,p.policyname,p.cmd,p.roles::text,p.qual,p.with_check,c.relrowsecurity
@@ -77,6 +79,6 @@ export async function auditLocalBaseLedgerSqlPolicy(client:PoolClient){
    throw Error('Base ledger row policies do not enforce the reviewed binding');
   const evidenceDigest=gasDigest({identities,policies});
   await client.query('ROLLBACK');
-  return {status:'LOCAL_BASE_LEDGER_SQL_POLICY_VERIFIED' as const,evidenceDigest,financialExecutionEnabled:false};
+  return {status:'LOCAL_BASE_LEDGER_SQL_POLICY_VERIFIED' as const,mode,evidenceDigest,financialExecutionEnabled:false};
  }catch(error){await client.query('ROLLBACK');throw error;}
 }
