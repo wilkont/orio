@@ -7,6 +7,7 @@ import {compileAutonomousContracts} from '../scripts/compile-autonomous.mjs';
 import {createFixture} from './helpers/vm.mjs';
 import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
+import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 
 const artifacts=compileAutonomousContracts(true,true);
 const ok=result=>assert.equal(result.execResult.exceptionError,undefined,bytesToHex(result.execResult.returnValue));
@@ -193,6 +194,44 @@ test('rotation controller conserves price, supply and funded old claims through 
  assert.equal(observed.generation,'1');
  assert.deepEqual(observed.recipientClaims.books.map(book=>[book.generation,book.asset,book.units]),
   [['0',native,'99000000'],['1',next.address,'0']]);
+ const transactionHash=id('real VM rotation receipt with synthetic finality');
+ const block=(hash=observed.runtime.blockHash)=>({number:'0x1',hash,timestamp:'0x'+f.time().toString(16)});
+ const receiptLogs=result.execResult.logs.map(([address,topics,data],i)=>({address:bytesToHex(address),
+  topics:topics.map(bytesToHex),data:bytesToHex(data),logIndex:'0x'+i.toString(16),removed:false,
+  transactionHash,blockNumber:'0x1',blockHash:observed.runtime.blockHash}));
+ const routeAbi=new Interface(artifacts['src/ORIOFixedReserveExchangeRoute.sol'].ORIOFixedReserveExchangeRoute.abi);
+ const makerReply=routeAbi.encodeFunctionResult('maker',[await read({address:route,api:routeAbi},'maker')]);
+ const receiptReader=(sourceId,mutate=logs=>logs)=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return block();
+  if(method==='eth_getTransactionReceipt'){
+   assert.deepEqual(params,[transactionHash]);
+   return {transactionHash,to:ctl.address,blockNumber:'0x1',blockHash:observed.runtime.blockHash,status:'0x1',
+    logs:mutate(structuredClone(receiptLogs))};
+  }
+  assert.deepEqual(params,[{to:route.toLowerCase(),data:routeAbi.encodeFunctionData('maker')},
+   {blockHash:observed.runtime.blockHash,requireCanonical:true}]);
+  return makerReply;
+ }});
+ const rotationLog=receiptLogs.find(row=>row.topics[0]===ctl.api.getEvent('MasterReplaced').topicHash);
+ const receiptInput={state:observed,first:receiptReader('one'),second:receiptReader('two'),transactionHash,
+  rotationLogIndex:String(BigInt(rotationLog.logIndex)),approvedMaker:maker.address.toLowerCase()};
+ const observedReceipt=await observeFinalizedBaseRotation(receiptInput);
+ assert.equal(observedReceipt.outgoing,String(unchanged.reserve));
+ assert.equal(observedReceipt.received,String(unchanged.reserve));
+ assert.equal(observedReceipt.referencePriceUsd36,String(unchanged.price));
+ assert.equal(observedReceipt.supplyAtoms,String(unchanged.supply));
+ assert.equal(observedReceipt.transferLogIndices.length,3);
+ assert.equal(observedReceipt.ledgerPosted,false);
+ const oldTransferAbi=new Interface(artifacts[tokenFile][token].abi);
+ const topic=oldTransferAbi.getEvent('Transfer').topicHash;
+ await assert.rejects(observeFinalizedBaseRotation({...receiptInput,second:receiptReader('two',logs=>{
+  logs.find(row=>row.address===next.address&&row.topics[0]===topic).data='0x'+'0'.repeat(64);
+  return logs;
+ })}),/transfer evidence differs/);
+ await assert.rejects(observeFinalizedBaseRotation({...receiptInput,second:receiptReader('two',logs=>{
+  return [...logs,{...logs[0],address:currency.address,logIndex:'0xff'}];
+ })}),/mixes issuance/);
  assert.throws(()=>newWallet.admission(oldTyped,oldConsent.sig),/current payout asset/);
  assert.throws(()=>newWallet.claim({generation:'0',asset:next.address,recipient}),/exact funded-claim generation/);
  const oldClaimCall=newWallet.claim({generation:'0',asset:native,recipient}).calls[0];
