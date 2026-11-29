@@ -142,6 +142,7 @@ test('Base rehearsal rejects a nonlocal connection string before contacting RPC 
 test('dedicated native recovery receipt books and refunds atomically without reusing a UserOperation or charging twice',async()=>fixture(async(pool,ledger,controls)=>{
  const migration=await readFile(new URL('../pending-migrations/028_base_recovery_relay_local_receipts.sql',import.meta.url),'utf8');
  await pool.query(migration);
+ await pool.query(await readFile(new URL('../pending-migrations/029_base_recovery_relay_local_prepare.sql',import.meta.url),'utf8'));
  const account='0x'+'1'.repeat(40),payer='0x'+'2'.repeat(40),oldOwner='0x'+'3'.repeat(40),now=new Date().toISOString();
  const q=quoteGas({...quote(),transactionId:`base-recovery:${account}:1`,ownerRef:payer,chainId:'8453',action:'OTHER',
   paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',operations:[{
@@ -167,6 +168,13 @@ test('dedicated native recovery receipt books and refunds atomically without reu
  await assert.rejects(close(recovered,'f'.repeat(64)),/Untrusted verified recovery/);
  await assert.rejects(close(),/exact separate relay/);
  await controls.prepare(q.transactionId,'finalize-recovery',executionRef,evidence);
+ await assert.rejects(close(),/exact separate relay/);
+ // This fixture isolates the post-receipt atomic boundary. The following
+ // test drives the ordinary staging and binding methods themselves.
+ await pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES($1,$2,1,$3,$3,$3,$4,$5)',
+  [q.transactionId,'0x'+'4'.repeat(40),evidence,'0x'+'a'.repeat(64),q.expiresAt]);
+ await pool.query('INSERT INTO orio_gas.local_recovery_submissions VALUES($1,$2,$3,$4,$4,$4)',
+  [q.transactionId,executionRef,archive,evidence]);
  await assert.rejects(close({...recovered,currentOwner:'0x'+'e'.repeat(40)}),/committed reservation/);
  await assert.rejects(close({...recovered,l1DataWei:'31',networkWei:'136',cost:{...recovered.cost,l1DataWei:'31'}}),/not collectible/);
  const held=await ledger.verify();
@@ -239,6 +247,26 @@ test('native recovery draft durably fences one proposal and one relayer nonce be
  await assert.rejects(controls.cancelUnsubmitted(a.q.transactionId),/Prepared native recovery/);
  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_recovery_preparations')).rows[0].n,'1');
  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.submissions')).rows[0].n,'0');
+ const proof={transactionId:first.transactionId,relayer:first.relayer,relayerNonce:first.relayerNonce,
+  preparationDigest:first.preparationDigest,draftSha256:first.draftSha256,signingDigest:first.signingDigest,
+  signedPayloadSha256:'7'.repeat(64),submissionArchiveSha256:'8'.repeat(64),transactionHash:'0x'+'9'.repeat(64),
+  quoteDigest:a.q.digest,authorizationDigest:aa.authorizationDigest};
+ const bind=(value=proof,override?:string)=>{
+  const report={status:'VERIFIED_BASE_NATIVE_RECOVERY_SUBMISSION',...value,
+   bindingDigest:gasDigest(['ORIO-BASE-RECOVERY-SUBMISSION/v1',value]),recorded:false,
+   broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+  const bytes=Buffer.from(JSON.stringify(report));
+  return controls.bindBaseRecoveryRelayRehearsal(bytes,override??createHash('sha256').update(bytes).digest('hex'));
+ };
+ await assert.rejects(bind(proof,'e'.repeat(64)),/Untrusted recovery submission report/);
+ await assert.rejects(bind({...proof,signingDigest:'0x'+'5'.repeat(64)}),/exact open preparation/);
+ const [one,two]=await Promise.all([bind(),bind()]);
+ assert.deepEqual(one,two);
+ assert.equal(one.broadcastAuthorized,false);
+ assert.equal(one.executionRef,'eip155:8453:tx:'+proof.transactionHash);
+ await assert.rejects(bind({...proof,submissionArchiveSha256:'6'.repeat(64)}),/Conflicting immutable/);
+ for(const relation of ['submissions','local_recovery_submissions'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'1');
  assert.deepEqual((await ledger.verify()).head,pending.head);
 }));
 

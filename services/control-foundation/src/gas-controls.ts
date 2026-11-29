@@ -362,11 +362,14 @@ export class GasControls {
         included<BigInt(Date.parse(q.estimatedAt))||included>=BigInt(Date.parse(q.expiresAt)))
         throw Error('Native recovery evidence differs from the committed reservation');
       const submitted=(await client.query(`
-        SELECT s.execution_ref,p.prepared_ref,b.signed_payload_digest FROM orio_gas.submissions s
+        SELECT s.execution_ref,p.prepared_ref,b.signed_payload_digest,n.submission_archive_digest,n.execution_ref AS native_ref
+        FROM orio_gas.submissions s
         LEFT JOIN orio_gas.signing_preparations p USING(transaction_id,operation_id)
         LEFT JOIN orio_gas.execution_bindings b USING(transaction_id,operation_id)
+        LEFT JOIN orio_gas.local_recovery_submissions n ON n.transaction_id=s.transaction_id
         WHERE s.transaction_id=$1 AND s.operation_id=$2`,[id,cost.operationId])).rows[0];
-      if(submitted?.execution_ref!==cost.executionRef||submitted.prepared_ref!==null||submitted.signed_payload_digest!==null)
+      if(submitted?.execution_ref!==cost.executionRef||submitted.native_ref!==cost.executionRef||
+        submitted.submission_archive_digest!==expectedArchiveDigest||submitted.prepared_ref!==null||submitted.signed_payload_digest!==null)
         throw Error('Native recovery transaction was not recorded as the exact separate relay');
       if(reconcileGas(q,[cost]).status!=='SETTLED'||validateGasCost(q,cost)===0n)
         throw Error('Native recovery expense is not collectible under the committed policy');
@@ -454,8 +457,63 @@ export class GasControls {
         retained.signing_digest!==body.signingDigest)
         throw Error('Recovery proposal or relayer nonce already has a different immutable preparation');
       return {status:'LOCAL_BASE_RECOVERY_PREPARATION_RECORDED' as const,transactionId:id,relayer:relay,
-        relayerNonce:body.relayerNonce,preparationDigest,signingDigest:body.signingDigest,
+        relayerNonce:body.relayerNonce,preparationDigest,draftSha256:expectedDraftDigest,signingDigest:body.signingDigest,
         signingAuthorized:false,submitted:false,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Bind the exact privately verified signed attempt before any broadcast.
+   * Only its hashes are retained. No protected signer or broadcaster is invoked. */
+  async bindBaseRecoveryRelayRehearsal(bytes:Buffer,expectedReportDigest:string){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Base recovery submission requires a disposable local PostgreSQL database');
+    const digest=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(v)&&BigInt('0x'+v)!==0n;
+    if(!digest(expectedReportDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>8192||
+      createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)throw Error('Untrusted recovery submission report');
+    const {status,bindingDigest,recorded,broadcastAuthorized,submitted,financialExecutionEnabled,...proof}=
+      chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const {transactionId:id,relayer,relayerNonce,preparationDigest,draftSha256,signingDigest,signedPayloadSha256,
+      submissionArchiveSha256,transactionHash,quoteDigest,authorizationDigest}=proof;
+    if(status!=='VERIFIED_BASE_NATIVE_RECOVERY_SUBMISSION'||[recorded,broadcastAuthorized,submitted,financialExecutionEnabled]
+       .some(v=>v!==false)||!digest(bindingDigest)||Object.keys(proof).length!==11||
+      gasDigest(['ORIO-BASE-RECOVERY-SUBMISSION/v1',proof])!==bindingDigest||typeof id!=='string'||
+      !/^base-recovery:0x[a-f0-9]{40}:[1-9][0-9]{0,77}(?![\s\S])/.test(id)||
+      typeof relayer!=='string'||!/^0x[a-f0-9]{40}(?![\s\S])/.test(relayer)||BigInt(relayer)===0n||
+      typeof relayerNonce!=='string'||!/^(0|[1-9][0-9]{0,15})(?![\s\S])/.test(relayerNonce)||
+      ![preparationDigest,draftSha256,signedPayloadSha256,submissionArchiveSha256,quoteDigest,authorizationDigest].every(digest)||
+      typeof transactionHash!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(transactionHash)||BigInt(transactionHash)===0n||
+      typeof signingDigest!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(signingDigest))
+      throw Error('Invalid exact private recovery submission binding');
+    const ref='eip155:8453:tx:'+transactionHash;
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected Base recovery submission database identity');
+      const {quote,authorization_digest}=await this.locked(client,id),now=await this.now(client);
+      validateGasQuote(quote,now);
+      const staged=(await client.query(`SELECT relay_address,relay_nonce::text,draft_digest,preparation_digest,signing_digest,expires_at
+        FROM orio_gas.local_recovery_preparations WHERE transaction_id=$1`,[id])).rows[0];
+      if(staged?.relay_address!==relayer||staged.relay_nonce!==relayerNonce||staged.draft_digest!==draftSha256||
+        staged.preparation_digest!==preparationDigest||staged.signing_digest!==signingDigest||
+        !(staged.expires_at instanceof Date)||staged.expires_at.getTime()<=Date.parse(now)||
+        quote.chainId!=='8453'||quote.action!=='OTHER'||quote.digest!==quoteDigest||authorization_digest!==authorizationDigest||
+        await this.closure(client,id))throw Error('Signed recovery binding lacks the exact open preparation and hold');
+      const previous=(await client.query('SELECT * FROM orio_gas.local_recovery_submissions WHERE transaction_id=$1',[id])).rows[0];
+      if(previous){
+        if(previous.execution_ref!==ref||previous.submission_archive_digest!==submissionArchiveSha256||
+          previous.verified_report_digest!==expectedReportDigest||previous.binding_digest!==bindingDigest||
+          previous.signed_payload_digest!==signedPayloadSha256)throw Error('Conflicting immutable native recovery submission');
+      }else{
+        if((await client.query('SELECT 1 FROM orio_gas.submissions WHERE transaction_id=$1 OR execution_ref=$2',[id,ref])).rowCount)
+          throw Error('Recovery execution was already recorded outside the protected binding path');
+        await client.query('INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES($1,$2,$3)',
+          [id,'finalize-recovery',ref]);
+        await client.query('INSERT INTO orio_gas.local_recovery_submissions VALUES($1,$2,$3,$4,$5,$6)',
+          [id,ref,submissionArchiveSha256,expectedReportDigest,bindingDigest,signedPayloadSha256]);
+      }
+      return {status:'LOCAL_BASE_RECOVERY_SUBMISSION_BOUND' as const,transactionId:id,executionRef:ref,bindingDigest,
+        broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
     });
   }
 

@@ -12,6 +12,7 @@ import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs'
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
+import {verifySignedBaseRecoverySubmission} from '../sdk/base-wallet-recovery-submission.mjs';
 
 const artifacts=compileContracts(true,undefined,true), file='src/ORIOBaseGasContracts.sol';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol';
@@ -242,6 +243,24 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
   maxFeePerGas:10n,maxPriorityFeePerGas:2n,data:renewed.intent.data,value:0n,accessList:[]});
  assert.equal(Transaction.from(raw).unsignedSerialized,prepared.unsignedType2);
  assert.equal(Transaction.from(raw).unsignedHash,prepared.signingDigest);
+ const seal={schemaVersion:1,intent:renewedVerified.intent,quote:renewedVerified.quote,signature:renewedInput.signature,
+  signedTransaction:raw,authorizationDigest:renewedVerified.authorization.authorizationDigest,consentVerifiedAt:renewedVerified.consentVerifiedAt};
+ const archive=entry=>{const archiveBytes=Buffer.from(JSON.stringify(entry));return {archiveBytes,expectedArchiveDigest:sha(archiveBytes)};};
+ const draftBytes=Buffer.from(JSON.stringify(prepared)),expectedDraftDigest=sha(draftBytes);
+ const staged={status:'LOCAL_BASE_RECOVERY_PREPARATION_RECORDED',transactionId:prepared.intent.transactionId,relayer:f.sender,
+  relayerNonce:String(nonce),preparationDigest:prepared.preparationDigest,draftSha256:expectedDraftDigest,
+  signingDigest:prepared.signingDigest,signingAuthorized:false};
+ const submissionInput={draftBytes,expectedDraftDigest,staged,...archive(seal),now:nowString()};
+ assert.throws(()=>verifySignedBaseRecoverySubmission({...submissionInput,staged:{...staged,relayerNonce:String(nonce+1n)}}),/immutable staged draft/);
+ assert.throws(()=>verifySignedBaseRecoverySubmission({...submissionInput,now:nowString(60)}),/has expired/);
+ const wrong=await operator.signTransaction({type:2,chainId:8453,to:account.address,nonce:nonce+1n,gasLimit:100000n,
+  maxFeePerGas:10n,maxPriorityFeePerGas:2n,data:renewed.intent.data,value:0n,accessList:[]});
+ assert.throws(()=>verifySignedBaseRecoverySubmission({...submissionInput,...archive({...seal,signedTransaction:wrong})}),/not the staged/);
+ const submission=verifySignedBaseRecoverySubmission(submissionInput);
+ assert.equal(submission.transactionHash,keccak256(raw));
+ assert.equal(submission.broadcastAuthorized,false);
+ assert.equal(submission.recorded,false);
+ assert.equal(JSON.stringify(submission).includes(raw),false);
  const typed=createTxFromRLP(hexToBytes(raw),{common:f.vm.common});
  const block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const finalized=await runTx(f.vm,{tx:typed,block});
@@ -256,9 +275,6 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(recovered.submitted,false);
  await assert.rejects(verifyBaseRecoveryRelayConsent(renewedInput),/ready pending proposal/);
  const hash=keccak256(raw),hex=n=>'0x'+BigInt(n).toString(16),word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
- const seal={schemaVersion:1,intent:renewedVerified.intent,quote:renewedVerified.quote,signature:renewedInput.signature,
-  signedTransaction:raw,authorizationDigest:renewedVerified.authorization.authorizationDigest,consentVerifiedAt:renewedVerified.consentVerifiedAt};
- const archive=entry=>{const archiveBytes=Buffer.from(JSON.stringify(entry));return {archiveBytes,expectedArchiveDigest:sha(archiveBytes)};};
  const chain=(sourceId,drift)=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time())};
