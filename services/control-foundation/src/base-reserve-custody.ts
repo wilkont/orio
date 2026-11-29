@@ -18,6 +18,7 @@ const boolean=(n:bigint)=>{
  * No custodian/legal attestation, partner endorsement, transfer or ledger write. */
 export async function observeBaseReserveCustody(input:{
  contractSetDigest:string;runtimeManifest:Buffer;first:BaseCustodyReader;second:BaseCustodyReader;nowSeconds?:number;
+ runtimeProfile?:'rotation-opening';
 }){
  return (await verifyBaseRuntimeAndReserve(input)).reserve;
 }
@@ -33,9 +34,11 @@ export async function verifyBaseRuntimeAndReserve(input:Parameters<typeof observ
   if(!value)throw Error(`Missing required Base reserve runtime role: ${role}`);
   return value;
  };
- const controller=address('controller'),vault=address('reserve-vault'),claims=address('withdrawal-claims'),
-  currency=address('currency'),oracle=address('reserve-oracle'),implementation=address('master-implementation');
- if(address('master')!==usdc)throw Error('Reserve observation requires Circle native Base USDC');
+ const rotation=input.runtimeProfile==='rotation-opening';
+ const controller=address(rotation?'rotation-controller':'controller'),vault=address('reserve-vault'),
+  claims=address(rotation?'original-claims':'withdrawal-claims'),currency=address('currency'),
+  oracle=address(rotation?'original-oracle':'reserve-oracle'),implementation=address('master-implementation');
+ if(address(rotation?'original-master':'master')!==usdc)throw Error('Reserve observation requires Circle native Base USDC');
  const pin={blockHash:runtime.blockHash,requireCanonical:true};
  const read=async(reader:BaseCustodyReader)=>{
   const call=async(to:string,data:string,n=1)=>{
@@ -56,6 +59,7 @@ export async function verifyBaseRuntimeAndReserve(input:Parameters<typeof observ
   await Promise.all(bindings.map(async ([target,selector,expected])=>{
    if(await call(target,selector)!=='0x'+word(expected))throw Error('Base reserve custody contract binding changed');
   }));
+  if(rotation&&await number(controller,'0xf4759746')!==0n)throw Error('Opening rotation custody requires reserve generation zero');
   const [reserve,fees,owed,vaultBalance,claimsBalance,supply,price,rounding,version,decimals,valuation,
    paused,blockedVault,blockedClaims]=await Promise.all([
     number(vault,'0x87313898'),number(vault,'0x26210df7'+word(usdc)),number(claims,'0xe7fa9f7d'),
@@ -87,6 +91,7 @@ export async function verifyBaseRuntimeAndReserve(input:Parameters<typeof observ
  const reserve={status:one.findings.length?'RESERVE_REVIEW_REQUIRED' as const:'ONCHAIN_RESERVE_ARITHMETIC_MATCHED' as const,
   chainId:'8453',contractSetDigest:runtime.contractSetDigest,master:usdc,implementation,controller,vault,claims,currency,
   checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash,timestamp:runtime.blockTimestamp},
+  ...(rotation?{runtimeProfile:'rotation-opening' as const}:{}),
   ...one,controlLedgerReconciled:false,legalCustodyVerified:false,financialExecutionEnabled:false};
  return {runtime,reserve};
 }
@@ -94,9 +99,11 @@ export async function verifyBaseRuntimeAndReserve(input:Parameters<typeof observ
 /** Compare the exact end-of-block on-chain observation to an isolated ledger.
  * A partial block or an older cursor cannot certify reconciliation. */
 export async function reconcileLocalBaseReserveCustody(client:PoolClient,
- input:Parameters<typeof observeBaseReserveCustody>[0]&{deploymentId:string}){
+ input:Omit<Parameters<typeof observeBaseReserveCustody>[0],'runtimeProfile'>&{deploymentId:string}){
  if(!/^[a-z][a-z0-9_-]{0,63}(?![\s\S])/.test(input.deploymentId))throw Error('Invalid exact Base reserve deployment identity');
- const onchain=await observeBaseReserveCustody(input);
+ const {contractSetDigest,runtimeManifest,first,second,nowSeconds}=input;
+ const onchain=await observeBaseReserveCustody({contractSetDigest,runtimeManifest,first,second,
+  ...(nowSeconds===undefined?{}:{nowSeconds})});
  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
  try{
   await client.query("SET LOCAL statement_timeout='5s'; SET LOCAL search_path=pg_catalog");

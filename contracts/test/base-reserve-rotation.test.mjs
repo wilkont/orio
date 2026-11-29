@@ -16,7 +16,8 @@ import {rotationPreflightReader,verifyBaseRotationPreflight} from '../scripts/ve
 import {prepareAuthorizedBaseRotation,rotationSpendPermitBytes,verifyRotationSpendPermit}
  from '../scripts/prepare-base-rotation-authorization.mjs';
 import {verifyBaseRotationFees} from '../scripts/verify-base-rotation-fees.mjs';
-import {circleImplementationSlot,HttpsBaseDeploymentBalanceReader,HttpsBaseFeeReader}
+import {verifyBaseRotationOpening} from '../scripts/verify-base-rotation-opening.mjs';
+import {circleImplementationSlot,HttpsBaseDeploymentBalanceReader,HttpsBaseFeeReader,HttpsBaseReserveCustodyReader}
  from '../../services/control-foundation/src/chain-rpc.ts';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
@@ -383,6 +384,47 @@ test('rotation controller conserves price, supply and funded old claims through 
  await assert.rejects(observeDeployment({code:addr=>addr===handoff.newClaims.address?'0x01':undefined}),/already exists/);
  await assert.rejects(observeDeployment({code:addr=>addr===handoff.originalClaims.address?'0x01':undefined}),/compiler pin/);
  await assert.rejects(observeDeployment(undefined,{handoffSha256:'a'.repeat(64)}),/independent pin/);
+ const inactiveBytes=bytesOf(inactive),feeBytes=bytesOf(audited),feeSha256=pinOf(feeBytes),inactiveSha256=pinOf(inactiveBytes);
+ const opening=(drift={},overrides={})=>{
+  const source=(sourceId,options)=>{
+   const reader=deployingReader(sourceId,options);
+   return new HttpsBaseReserveCustodyReader({sourceId,endpoint:'https://qualification.invalid'},async (_url,opt)=>{
+    const {method,params}=JSON.parse(opt.body),result=async()=>{
+     if(method==='eth_getStorageAt'){
+      assert.deepEqual(params,[native,circleImplementationSlot,laterHashArg]);
+      return word(options.proxy??implementation.address);
+     }
+     if(method==='eth_call'){
+      const {to,data}=params[0];
+      if(to===native&&(data==='0x5c975abb'||data.startsWith('0xfe575a87')))
+       return word(data.startsWith('0xfe575a87')&&options.blocked?'0x1':'0x0');
+      if(to===next.address&&data==='0x70a08231'+word(vault.address.toLowerCase()).slice(2)&&options.prefunded)return word('0x1');
+      if(to===handoff.children.replacementOracle&&data==='0x57de26a4'&&options.depeg)return word(asHex(994n*10n**33n))+'0'.repeat(64);
+     }
+     return reader.request(method,params);
+    };
+    return Response.json({jsonrpc:'2.0',id:1,result:await result()});
+   });
+  };
+  return verifyBaseRotationOpening({handoff:handoffBytes,handoffSha256,draftBytes,draftSha256:pinOf(draftBytes),inactiveBytes,inactiveSha256,
+   feeBytes,feeSha256,first:source('first opening fixture',{}),second:source('second opening fixture',drift),
+   nowSeconds:Number(deploymentTime+1n),...overrides});
+ };
+ const openingEvidence=await opening();
+ assert.equal(openingEvidence.status,'BASE_ROTATION_OPENING_EVIDENCE_ONLY');
+ assert.equal(openingEvidence.contractSetDigest,inactive.contractSetDigest);
+ assert.equal(openingEvidence.deploymentTransactionHash,creationTx);
+ assert.equal(openingEvidence.reserve.units.vaultBalance,'0');assert.equal(openingEvidence.reserve.units.fundedClaims,'0');
+ assert.equal(openingEvidence.replacement.usd36,String(10n**36n));
+ assert.equal(openingEvidence.launchApprovalsVerified,false);assert.equal(openingEvidence.financialExecutionEnabled,false);
+ await assert.rejects(opening({}, {inactiveSha256:'a'.repeat(64)}),/independent inactive deployment pin/);
+ const unrelatedFees=bytesOf({...audited,transactionHash:id('unrelated fee audit transaction')});
+ await assert.rejects(opening({}, {feeBytes:unrelatedFees,feeSha256:pinOf(unrelatedFees)}),/same creation/);
+ await assert.rejects(opening({proxy:next.address}),/implementation differs/);
+ await assert.rejects(opening({blocked:true}),/reserve providers disagree/);
+ await assert.rejects(opening({prefunded:true}),/opening state changed: balanceOf/);
+ await assert.rejects(opening({depeg:true}),/replacement price or route expiry/);
+ await requests;
  const observe=async(runtimeSha256,extra={},height='0x1')=>{
   const hash=id('rotation fixture '+height+' at '+f.time()),pin={blockHash:hash,requireCanonical:true};
   const reader=sourceId=>({sourceId,async request(method,params){
@@ -402,6 +444,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  const rotate=async()=>f.call(ctl,'replaceImpairedMaster',[await version()],f.outsiderKey);
  ok(await f.govern(ctl,'activateIssuance',[id('fixture launch'),f.time()+120n]));
  await assert.rejects(observeDeployment(),/launchApprovalDigest/);
+ await assert.rejects(opening(),/opening state changed: launchApprovalDigest/);
  ok(await f.call(old,'mintFixture',[holder.address,1000_000_000n]));
  ok(await f.call(old,'approve',[vault.address,1000_000_000n]));
  ok(await f.call(ctl,'purchase',[id('first rotation fixture purchase'),0,1000_000_000n,1]));
