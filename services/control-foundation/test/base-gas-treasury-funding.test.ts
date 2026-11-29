@@ -12,6 +12,7 @@ import type { BaseGasFundingPermit } from '../src/base-gas-treasury-funding.ts';
 import type { Deployment } from '../src/release.ts';
 import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
 import { ControlLedger } from '../src/ledger.ts';
+import { reconcileLocalBaseGasTreasuryOpening } from '../src/base-gas-treasury-opening.ts';
 
 const keys=generateKeyPairSync('ed25519');
 const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
@@ -37,7 +38,7 @@ const permit:BaseGasFundingPermit={schemaVersion:1,purpose:'BASE_COMPANY_GAS_DEP
  gasLimit:'40000',maxFeePerGasWei:'2',maxPriorityFeePerGasWei:'1',maximumNetworkFeeWei:'90000'};
 const approval=(payload=permit)=>({payload,signature:sign(null,baseGasFundingApprovalBytes(payload),keys.privateKey).toString('base64')});
 
-function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;senderCode?:string;
+function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;senderCode?:string;currentDeposit?:number;secondDeposit?:number;
  fallbackFee?:number; alteredInput?:boolean; wrongLog?:boolean; time?:number}={}){
  const reader=(sourceId:string):BaseTreasuryReader=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
@@ -57,7 +58,9 @@ function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;s
    if(data==='0x8da5cb5b')return word(authority);
    if(data==='0xb0d691fe')return word(entry);
    if(data.startsWith('0x275aedd2'))return word(10n);
-   if(data==='0xc399ec88'||to===entry)return word(opts.changedDeposit?101n:100n);
+   if(data==='0xc399ec88'||to===entry)
+    return word(sourceId==='second'&&opts.secondDeposit!==undefined?BigInt(opts.secondDeposit):
+     opts.currentDeposit!==undefined?BigInt(opts.currentDeposit):opts.changedDeposit?101n:100n);
    throw Error('Unexpected test call');
   }
   if(method==='eth_getTransactionByHash')return {hash:txHash,blockHash:includedHash,blockNumber:'0x13',chainId:'0x2105',
@@ -190,6 +193,29 @@ test('scoped company ETH credit records deposit and fee once, and does not touch
   assert.deepEqual(Object.fromEntries((await ledger.balances()).map(x=>[x.id,x.units])),
    {[available]:'1100',[capital]:'61710',[expense]:'60610'});
   assert.equal((await ledger.verify(initial.head)).ok,true);
+  const owner=await admin.connect();
+  try{
+   const reconcile=(opts:Parameters<typeof fixture>[0])=>
+    reconcileLocalBaseGasTreasuryOpening(owner,{...fixture(opts),transactionHash:txHash,logIndex:'4'});
+   const reconciled=await reconcile({currentDeposit:1100});
+   assert.equal(reconciled.status,'LOCAL_COMPANY_GAS_OPENING_RECONCILED');
+   assert.equal(reconciled.availableWei,'1100');
+   assert.equal(reconciled.heldWei,'0');
+   assert.equal(reconciled.productionEvidence,false);
+   assert.deepEqual(reconciled.ledgerHead,(await ledger.verify()).head);
+   await assert.rejects(reconcile({currentDeposit:1100,secondDeposit:1101}),/paused opening baseline/);
+   await assert.rejects(reconcile({currentDeposit:1100,active:true}),/paused opening baseline/);
+   await ledger.post({idempotencyKey:'simulated-mismatched-opening',externalRef:'simulated-mismatched-opening',
+    description:'Isolated excess ledger gas',postings:[{accountId:available,side:'debit',units:'1'},
+     {accountId:capital,side:'credit',units:'1'}]});
+   await assert.rejects(reconcile({currentDeposit:1100}),/unmatched or held ETH/);
+   await ledger.post({idempotencyKey:'simulated-compensating-opening',externalRef:'simulated-compensating-opening',
+    description:'Compensating fixture journal',postings:[{accountId:available,side:'credit',units:'1'},
+     {accountId:capital,side:'debit',units:'1'}]});
+   assert.equal((await reconcile({currentDeposit:1100})).availableWei,'1100');
+   await admin.query(`INSERT INTO orio_gas.reservations VALUES('simulated-post-opening-reservation','{"chainId":"8453"}',repeat('a',64),1)`);
+   await assert.rejects(reconcile({currentDeposit:1100}),/reservations prevent opening certification/);
+  }finally{owner.release();}
  }finally{
   await Promise.all([worker?.end(),admin?.end()]);
   try{
