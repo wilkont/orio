@@ -7,6 +7,8 @@ import {compileAutonomousContracts} from '../scripts/compile-autonomous.mjs';
 import {prepareBaseRotationController} from '../scripts/prepare-base-rotation-controller.mjs';
 import {createFixture} from './helpers/vm.mjs';
 import {observeBaseRotationState} from '../sdk/base-rotation-state.mjs';
+import {baseRotationDeploymentReadScope,observeInactiveBaseRotationDeployment} from '../sdk/base-rotation-deployment.mjs';
+import {baseRotationDeploymentReader} from '../scripts/verify-base-rotation-deployment.mjs';
 import {baseRotationWallet} from '../sdk/autonomous-wallet.mjs';
 import {observeFinalizedBaseRotation} from '../sdk/base-rotation-receipt.mjs';
 import {observePostRotationPayout} from '../sdk/base-rotation-payout.mjs';
@@ -97,8 +99,13 @@ test('rotation controller conserves price, supply and funded old claims through 
  const old=reference(native,tokenFile,token),next=await f.deploy(tokenFile,token,[]);
  const feed=()=>f.deploy(tokenFile,'AutonomousTestFeed',[]);
  const [a,b,c,d]=[await feed(),await feed(),await feed(),await feed()];
+ const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
+ const externalRoles={'original-master':native,'replacement-master':next.address,'launch-authority':f.authority.address,
+  'original-source-first':a.address,'original-source-second':b.address,'replacement-source-first':c.address,'replacement-source-second':d.address};
+ const externalManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(
+  Object.entries(externalRoles).map(async ([role,address])=>({role,address,runtimeSha256:sha256(await code(address)).slice(2)})))}));
  const nonce=String((await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce);
- const config={schemaVersion:1,chainId:'8453',releaseDigest:'a'.repeat(64),externalContractSetDigest:'b'.repeat(64),
+ const config={schemaVersion:1,chainId:'8453',releaseDigest:'a'.repeat(64),externalContractSetDigest:sha256(externalManifest).slice(2),
   deployer:f.sender,deployerNonce:nonce,companyRecipient:holder.address.toLowerCase(),launchAuthority:f.authority.address,
   initialSources:[a.address,b.address],admissionSeconds:'60',replacement:{asset:next.address,sources:[c.address,d.address],
    maker:maker.address.toLowerCase(),numerator:'1',denominator:'1',maximumInput:'1000000000',deadline:String(f.time()+300n),
@@ -125,7 +132,6 @@ test('rotation controller conserves price, supply and funded old claims through 
  const route=await read(ctl,'replacementRoute');
  const archivedLogs=[];
  const replacementClaimsAddress=getCreateAddress({from:ctl.address,nonce:8}).toLowerCase();
- const code=async addr=>bytesToHex(await f.vm.stateManager.getCode(createAddressFromString(addr)));
  assert.deepEqual(handoff.originalClaims,{address:oldClaims.address.toLowerCase(),runtimeSha256:pinOf(await code(oldClaims.address))});
  assert.equal(handoff.newClaims.address,replacementClaimsAddress);
  const expectedBookHash=handoff.newClaims.runtimeSha256;
@@ -133,12 +139,61 @@ test('rotation controller conserves price, supply and funded old claims through 
   originalClaims:'originalClaims',replacementOracle:'replacementOracle',replacementRoute:'replacementRoute'}))
   assert.equal(handoff.children[role],(await read(ctl,method)).toLowerCase());
  assert.equal(await code(replacementClaimsAddress),'0x');
- const staticRoles={'rotation-controller':ctl.address,currency:currency.address,'reserve-vault':vault.address,
-  'original-master':native,'original-claims':oldClaims.address,'original-oracle':await read(ctl,'oracle'),
-  'replacement-master':next.address,'replacement-oracle':await read(ctl,'replacementOracle'),'replacement-route':route};
- const manifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(
-  Object.entries(staticRoles).map(async ([role,address])=>({role,address:address.toLowerCase(),runtimeSha256:sha256(await code(address)).slice(2)})))}));
  let requests=Promise.resolve();
+ const vmCall=(params)=>{
+  const result=requests.then(async()=>{
+   const common=f.vm.common,block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common});
+   const value=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
+    data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
+   ok(value);return bytesToHex(value.execResult.returnValue);
+  });
+  requests=result.then(()=>{},()=>{});return result;
+ };
+ const creationTx=id('rotation creation VM transaction'),deploymentTime=f.time(),creationBlock=id('rotation creation block');
+ const laterBlock=id('later inactive rotation block'),creationHashArg={blockHash:creationBlock,requireCanonical:true},
+  laterHashArg={blockHash:laterBlock,requireCanonical:true};
+ const deployingReader=(sourceId,mutate={})=>({sourceId,async request(method,params){
+  if(method==='eth_chainId')return '0x2105';
+  if(method==='eth_getBlockByNumber')return params[0]==='0x1'?{number:'0x1',hash:creationBlock,timestamp:'0x'+deploymentTime.toString(16)}:
+   {number:'0x2',hash:laterBlock,timestamp:'0x'+(deploymentTime+1n).toString(16)};
+  const tx={hash:creationTx,to:null,from:f.sender,blockHash:creationBlock,blockNumber:'0x1',transactionIndex:'0x0'};
+  if(method==='eth_getTransactionByHash')return {...tx,nonce:'0x'+BigInt(nonce).toString(16),value:'0x0',input:handoff.initCode,...mutate.tx};
+  if(method==='eth_getTransactionReceipt')return {...tx,transactionHash:creationTx,status:'0x1',contractAddress:ctl.address,
+   logs:deployment.execResult.logs??[],...mutate.receipt};
+  if(method==='eth_getCode'){
+   assert.deepEqual(params[1],params[1].blockHash===creationBlock?creationHashArg:laterHashArg);
+   return mutate.code?.(params[0],params[1])??code(params[0]);
+  }
+  assert.equal(method,'eth_call');assert.deepEqual(params[1],laterHashArg);
+  return vmCall(params);
+ }});
+ const handoffBytes=bytesOf(handoff);
+ const deploymentScope=baseRotationDeploymentReadScope(handoffBytes,pinOf(handoffBytes),creationTx);
+ const transportReader=(name,mutate)=>{
+  const reader=deployingReader(name,mutate);
+  return baseRotationDeploymentReader({sourceId:name,endpoint:'https://qualification.invalid'},deploymentScope,async(_url,options)=>{
+   const {method,params}=JSON.parse(options.body);
+   return Response.json({jsonrpc:'2.0',id:1,result:await reader.request(method,params)});
+  });
+ };
+ assert.throws(()=>transportReader('read-only').request('eth_sendRawTransaction',['0x01']),/Unsupported read-only/);
+ assert.throws(()=>transportReader('read-only').request('eth_getTransactionCount',[f.sender,'pending']),/Unsupported read-only/);
+ await assert.rejects(transportReader('read-only').request('eth_getTransactionByHash',[id('off-scope transaction')]),/Unsupported read-only/);
+ const observeDeployment=(mutate,overrides={})=>observeInactiveBaseRotationDeployment({
+  handoff:handoffBytes,handoffSha256:pinOf(handoffBytes),externalManifest,transactionHash:creationTx,
+  first:transportReader('first deployment fixture'),second:transportReader('second deployment fixture',mutate),
+  nowSeconds:Number(deploymentTime+1n),...overrides});
+ const inactive=await observeDeployment();
+ assert.equal(inactive.status,'BASE_ROTATION_DEPLOYMENT_OBSERVED_INACTIVE');
+ assert.equal(inactive.financialExecutionEnabled,false);assert.equal(inactive.deploymentBlockHash,creationBlock);
+ assert.equal(inactive.observedBlockHash,laterBlock);assert.deepEqual(inactive.newClaims,handoff.newClaims);
+ const manifest=bytesOf(inactive.manifest);
+ assert.equal(inactive.contractSetDigest,pinOf(manifest));
+ await assert.rejects(observeDeployment({tx:{input:'0x01'}}),/creation bytes/);
+ await assert.rejects(observeDeployment({receipt:{contractAddress:oldClaims.address}}),/exact inactive rotation deployment/);
+ await assert.rejects(observeDeployment({code:addr=>addr===handoff.newClaims.address?'0x01':undefined}),/already exists/);
+ await assert.rejects(observeDeployment({code:addr=>addr===handoff.originalClaims.address?'0x01':undefined}),/compiler pin/);
+ await assert.rejects(observeDeployment(undefined,{handoffSha256:'a'.repeat(64)}),/independent pin/);
  const observe=async(runtimeSha256,extra={},height='0x1')=>{
   const hash=id('rotation fixture '+height+' at '+f.time()),pin={blockHash:hash,requireCanonical:true};
   const reader=sourceId=>({sourceId,async request(method,params){
@@ -147,13 +202,7 @@ test('rotation controller conserves price, supply and funded old claims through 
    assert.deepEqual(params[1],pin);
    if(method==='eth_getCode')return code(params[0]);
    assert.equal(method,'eth_call');
-   const result=requests.then(async()=>{
-    const common=f.vm.common,block=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30000000n,baseFeePerGas:7n}},{common});
-    const value=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
-     data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block});
-    ok(value);return bytesToHex(value.execResult.returnValue);
-   });
-   requests=result.then(()=>{},()=>{});return result;
+   return vmCall(params);
   }});
   return observeBaseRotationState({manifest,contractSetDigest:sha256(manifest).slice(2),expectedActivationDigest:id('fixture launch'),
    newClaims:{address:replacementClaimsAddress,runtimeSha256},first:reader('fixture-one'),second:reader('fixture-two'),
@@ -163,6 +212,7 @@ test('rotation controller conserves price, supply and funded old claims through 
  const version=()=>read(ctl,'stateVersion');
  const rotate=async()=>f.call(ctl,'replaceImpairedMaster',[await version()],f.outsiderKey);
  ok(await f.govern(ctl,'activateIssuance',[id('fixture launch'),f.time()+120n]));
+ await assert.rejects(observeDeployment(),/launchApprovalDigest/);
  ok(await f.call(old,'mintFixture',[holder.address,1000_000_000n]));
  ok(await f.call(old,'approve',[vault.address,1000_000_000n]));
  ok(await f.call(ctl,'purchase',[id('first rotation fixture purchase'),0,1000_000_000n,1]));

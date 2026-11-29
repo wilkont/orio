@@ -76,6 +76,8 @@ export function prepareBaseRotationController(bytes,pin,loadArtifacts=()=>compil
  return {schemaVersion:1,status:'UNSIGNED_BASE_ROTATION_CONTROLLER_HANDOFF',chainId:c.chainId,
   configurationSha256:pin,releaseDigest:c.releaseDigest,externalContractSetDigest:c.externalContractSetDigest,
   compiler:solc.version(),deployer:c.deployer,nonce:c.deployerNonce,valueWei:'0',controller,children,
+  companyRecipient:c.companyRecipient,launchAuthority:c.launchAuthority,initialSources:c.initialSources,
+  admissionSeconds:c.admissionSeconds,replacement:r,
   originalClaims:claimBook(artifacts,controller,master,5),newClaims:claimBook(artifacts,controller,r.asset,8),
   initCodeKeccak256:keccak256(initCode),initCode,signed:false,submitted:false,financialExecutionEnabled:false};
 }
