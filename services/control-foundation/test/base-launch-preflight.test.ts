@@ -6,6 +6,7 @@ import { circleImplementationSlot } from '../src/chain-rpc.ts';
 import type { BaseCustodyReader } from '../src/chain-rpc.ts';
 import { approvalBytes,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
+import { syntheticLegalBundle } from './fixtures/base-launch-legal.ts';
 
 const sha=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
 const now=1_800_000_000_000,time=BigInt(Math.floor(now/1000));
@@ -28,6 +29,7 @@ const operations=(baseGovernance:unknown=governancePolicy)=>({schemaVersion:1,ba
 function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string; change?:string; split?:string;
  operations?:unknown; wrongEntryPoint?:boolean; paused?:boolean; deposit?:bigint; mismatchedDeposit?:boolean;
  wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims';
+ legal?:Parameters<typeof syntheticLegalBundle>[1];
  governanceDrift?:'count'|'member'|'admin'|'open'|'delay'|'membership'}={}){
  const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
@@ -35,6 +37,8 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  const deployment:Deployment={mode:opts.mode??'public-live',chainId:'8453',projectId:'orio-spc-3-prod',
   contractSetDigest:sha(runtimeManifest),releaseDigest:'a'.repeat(64)};
  const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('disconnected fixture '+g)]));
+ const {legal,legalDocuments}=syntheticLegalBundle(deployment,opts.legal);
+ gateEvidence.legal=legal;
  gateEvidence.operations=Buffer.from(JSON.stringify(opts.operations??operations()));
  const approvals=gates.map((gate,i)=>{
   const data={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]!),signerId:issuer.id,issuedAt:now-1,
@@ -101,9 +105,23 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
    data.startsWith('0x70a08231')||data==='0x26210df7'+word(BigInt(master)));
   return '0x'+word(0n);
  }});
- return {deployment,approvals,gateEvidence,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ return {deployment,approvals,gateEvidence,legalDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   first:reader('first'),second:reader('second'),clock:()=>now};
 }
+
+test('launch drafts require signed adopted terms and explicit eligibility before reading either provider',async()=>{
+ const noRead={sourceId:'unreachable',async request(){assert.fail('exercised provider with bad legal evidence');}};
+ const invalid=fixture();
+ invalid.legalDocuments.terms=Buffer.concat([invalid.legalDocuments.terms,Buffer.from(' ')]);
+ await assert.rejects(prepareBaseActivation({...invalid,first:noRead,second:noRead}),/Signed legal evidence/);
+ for(const legal of ['draft','wildcard','unreviewed','different-release'] as const)
+  await assert.rejects(prepareBaseActivation({...fixture({legal}),first:noRead,second:noRead}),/Signed legal evidence/);
+ const {legalEvidence}=await prepareBaseActivation(fixture());
+ assert.equal(legalEvidence.termsVersion,'fixture-v1');
+ assert.equal(legalEvidence.marketCount,1);
+ assert.equal(legalEvidence.documentDigests.terms,sha(fixture().legalDocuments.terms));
+ assert.ok(!JSON.stringify(legalEvidence).includes('Disconnected test text'));
+});
 
 test('launch drafts require the pinned native USDC implementation and unrestricted vault and claims',async()=>{
  await assert.rejects(prepareBaseActivation(fixture({missing:'master-implementation'})),/master-implementation/);

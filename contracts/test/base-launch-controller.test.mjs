@@ -14,6 +14,7 @@ import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees
 import { verifyBaseReserveOracle } from '../scripts/verify-base-reserve-oracle.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
+import { syntheticLegalBundle } from '../../services/control-foundation/test/fixtures/base-launch-legal.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
 import { verifyObservedBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
 import { rehearseBaseAccounting } from '../../services/control-foundation/src/base-shadow-accounting.ts';
@@ -59,6 +60,8 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  const trustRegistryBytes=Buffer.from(JSON.stringify([{id:signerId,principalId:signerId,roles:gates,
   publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false}]));
  const gateEvidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from('synthetic '+gate)]));
+ const {legal,legalDocuments}=syntheticLegalBundle(deployment);
+ gateEvidence.legal=legal;
  gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
   minimumDepositWei:String(minimumDepositWei),entryPointCodeHash,paymasterCodeHash},
   baseGovernance:{delaySeconds:'5',minimumDelayFloorSeconds:'5',proposers:[f.sender],executors:[f.sender],cancellers:[f.sender]}}));
@@ -91,7 +94,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
   queue=call.then(()=>{},()=>{});
   return call;
  }});
- const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,legalDocuments,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>Number(f.time())*1000,timelock});
  await assert.rejects(preflight(),/Gas Treasury deposit/);
  ok(await f.call(pm,'deposit',[],f.key,minimumDepositWei));

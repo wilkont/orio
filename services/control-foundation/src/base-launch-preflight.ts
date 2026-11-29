@@ -5,6 +5,8 @@ import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts
 import { verifyBaseRuntimeAndReserve } from './base-reserve-custody.ts';
 import { readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance } from './base-launch-governance.ts';
 import { chainObject } from './chain-evidence.ts';
+import { verifyBaseLaunchLegal } from './base-launch-legal.ts';
+import type { BaseLaunchLegalDocuments } from './base-launch-legal.ts';
 
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
@@ -41,6 +43,7 @@ function readyGasPolicy(operations:Buffer) {
  * result is an expiring draft, not a signature or a scheduling authorization. */
 export async function prepareBaseActivation(input:{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
+  legalDocuments:BaseLaunchLegalDocuments;
   expectedTrustDigest:string; runtimeManifest:Buffer; first:BaseCustodyReader; second:BaseCustodyReader; clock?:()=>number;
   timelock?:BaseTimelockDraftRequest;
 }) {
@@ -54,7 +57,8 @@ export async function prepareBaseActivation(input:{
   const now=clock();
   const {approvalSetDigest,earliestExpiryMs:earliestExpiry}=verifyBaseActivationApprovalSet({deployment,approvals,
     gateEvidence,trustRegistryBytes,expectedTrustDigest,evaluatedAtMs:now});
-  const operations=(gateEvidence as {operations:Buffer}).operations;
+  const {legal,operations}=gateEvidence as {legal:Buffer;operations:Buffer};
+  const legalEvidence=verifyBaseLaunchLegal(deployment,legal,input.legalDocuments);
   const gasPolicy=readyGasPolicy(operations);
   const governancePolicy=readBaseLaunchGovernancePolicy(operations);
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
@@ -156,7 +160,7 @@ export async function prepareBaseActivation(input:{
       minimumDepositWei:gasPolicy.minimumDepositWei,revision:gasPolicy.revision},
     reserveCheck:{status:reserve.status,master:reserve.master,implementation:reserve.implementation,
       legalCustodyVerified:false},
-    governance:governancePolicy,
+    governance:governancePolicy,legalEvidence,
     blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
     ...(timelockDraft?{timelock:timelockDraft}:{})};
 }
