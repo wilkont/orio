@@ -6,6 +6,9 @@ type BundlerMethod = 'eth_chainId' | 'eth_supportedEntryPoints';
 type ReserveMethod='eth_chainId'|'eth_getBlockByNumber'|'eth_getCode'|'eth_call';
 type AutonomousMethod=Parameters<AutonomousReader['request']>[0];
 type TreasuryMethod=ReserveMethod|Method|'eth_getTransactionCount'|'eth_getTransactionByHash';
+type CustodyMethod=ReserveMethod|'eth_getStorageAt';
+export const baseNativeUsdc='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+export const circleImplementationSlot='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
 export interface ReserveReader {
  readonly sourceId:string;
  request(method:ReserveMethod,params:unknown[]):Promise<unknown>;
@@ -50,8 +53,8 @@ class ReadOnlyHttpsRpc {
     this.fetch = fetchImplementation;
   }
 
-  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod, params: unknown[], feeObservation=false,
-    pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string}): Promise<unknown> {
+  async request(method: Method | BundlerMethod | ReserveMethod | AutonomousMethod | TreasuryMethod | CustodyMethod, params: unknown[], feeObservation=false,
+    pythFeeTarget?:string, baseLaunchObservation=false,treasury?:{sender:string;transactionHash?:string},baseCustody=false): Promise<unknown> {
     if (!Array.isArray(params)) throw new Error('Invalid read-only RPC parameters');
     const chainId = method === 'eth_chainId' && params.length === 0;
     const receipt = method === 'eth_getTransactionReceipt' && params.length === 1 &&
@@ -69,6 +72,8 @@ class ReadOnlyHttpsRpc {
     const nonce=method==='eth_getTransactionCount'&&treasury&&params.length===2&&params[0]===treasury.sender&&
       (pinned(params[1])||params[1]==='pending');
     const transaction=method==='eth_getTransactionByHash'&&treasury?.transactionHash&&params.length===1&&params[0]===treasury.transactionHash;
+    const implementation=method==='eth_getStorageAt'&&baseCustody&&params.length===3&&params[0]===baseNativeUsdc&&
+     params[1]===circleImplementationSlot&&pinned(params[2]);
     const call=method==='eth_call'&&params.length===2&&params[0]!==null&&typeof params[0]==='object'&&!Array.isArray(params[0])&&
       Object.keys(params[0]).sort().join(',')==='data,to'&&target((params[0] as Record<string,unknown>).to)&&
       typeof (params[0] as Record<string,unknown>).data==='string'&&
@@ -84,7 +89,7 @@ class ReadOnlyHttpsRpc {
       Array.isArray(filter.address)&&filter.address.length===3&&filter.address.every(target)&&new Set(filter.address).size===3&&
       Array.isArray(filter.topics)&&filter.topics.length===1&&Array.isArray(filter.topics[0])&&filter.topics[0].length===3&&
       filter.topics[0].every((t:unknown)=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t));
-    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction)
+    if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation)
       throw new Error('Unsupported read-only chain RPC request');
     try {
       const response = await this.fetch(this.endpoint, {
@@ -210,6 +215,23 @@ export class HttpsBaseLaunchReader implements ReserveReader {
 
 export interface BaseTreasuryReader extends ReserveReader,ChainReader {
   request(method:TreasuryMethod,params:unknown[]):Promise<unknown>;
+}
+
+export interface BaseCustodyReader extends ReserveReader {
+  request(method:CustodyMethod,params:unknown[]):Promise<unknown>;
+}
+/** Canonical read scope; storage access is only Circle's native Base USDC implementation slot. */
+export class HttpsBaseReserveCustodyReader implements BaseCustodyReader {
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.transport.sourceId;
+  }
+  async request(method:CustodyMethod,params:unknown[]):Promise<unknown>{
+    if(!['eth_chainId','eth_getBlockByNumber','eth_getCode','eth_call','eth_getStorageAt'].includes(method))
+      throw Error('Unsupported read-only custody request');
+    return this.transport.request(method,params,false,undefined,false,undefined,true);
+  }
 }
 /** Read-only funding checks. Nonce and transaction reads are pinned to one
  * approved sender and the exact supplied deposit transaction hash. */

@@ -15,6 +15,8 @@ import { rehearseBaseAccounting } from '../../services/control-foundation/src/ba
 const factoryFile='src/ORIOBaseLaunchController.sol',factoryName='ORIOBaseLaunchController';
 const masterAddress='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
+const mockCircleImplementation='0x0000000000000000000000000000000000000c10';
+const circleSlot='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
 const entrySource='@account-abstraction/contracts/core/EntryPoint.sol',gasSource='src/ORIOBaseGasContracts.sol';
 const gasArtifacts=compileContracts(true,undefined,true);
 const artifacts={...compileAutonomousContracts(true),[entrySource]:gasArtifacts[entrySource],[gasSource]:gasArtifacts[gasSource]};
@@ -41,7 +43,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts){
  const roles={'controller':controller.address,'launch-authority':f.authority.address,'master':masterAddress,
   'currency':currency.address,'reserve-vault':vault,'withdrawal-claims':payouts.address,
   'reserve-oracle':(await f.read(controller,'oracle'))[0],'settlement-locks':(await f.read(controller,'locks'))[0],
-  'price-feed-first':a.address,'price-feed-second':b.address,'entry-point':entryPoint,
+  'price-feed-first':a.address,'price-feed-second':b.address,'entry-point':entryPoint,'master-implementation':mockCircleImplementation,
   paymaster:pm.address,'wallet-factory':wallet.address};
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
   await Promise.all(Object.entries(roles).map(async([role,address])=>({role,address:address.toLowerCase(),
@@ -93,6 +95,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  // Fixture code at Circle's address is a disconnected test only; no RPC or customer asset.
  const code=artifacts[tokenFile][tokenName].evm.deployedBytecode.object;
  await f.vm.stateManager.putCode(createAddressFromString(masterAddress),hexToBytes('0x'+code));
+ await f.vm.stateManager.putCode(createAddressFromString(mockCircleImplementation),hexToBytes('0x'+code));
  await assert.rejects(f.deploy(factoryFile,factoryName,launchArgs(a,b,owner.address,outsider.address)),/deployment/);
  await assert.rejects(f.deploy('src/ORIOAutonomousController.sol','ORIOAutonomousController',[masterAddress,a.address,b.address,owner.address,60]),/deployment/);
  const controller=await f.deploy(factoryFile,factoryName,args);
@@ -196,7 +199,15 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
    const timestamp=[...records.values()].find(r=>r.height===n)?.timestamp??f.time();
    return {number:hex(n),hash:sourceId==='vm-provider-two'&&n===disputedCursor?id('changed cursor'):blockHash(n),timestamp:hex(timestamp)};
   }
+  if(method==='eth_getStorageAt'){
+   assert.deepEqual(params,[masterAddress,circleSlot,{blockHash:blockHash(8),requireCanonical:true}]);
+   return '0x'+BigInt(mockCircleImplementation).toString(16).padStart(64,'0');
+  }
   assert.deepEqual(params[1],{blockHash:blockHash(8),requireCanonical:true});
+  // The local test token does not model an issuer; its pause/list reads are
+  // synthetic. Cash balances and reserve obligations come from compiled code.
+  if(method==='eth_call'&&params[0].to===masterAddress&&
+    (params[0].data==='0x5c975abb'||params[0].data.startsWith('0xfe575a87')))return '0x'+'0'.repeat(64);
   return reader(sourceId).request(method,[params[0],{blockHash:id('disconnected launch checkpoint'),requireCanonical:true}]);
  }});
  const scope={deployment:{id:'base-fixture',chainId:'8453',deploymentBlock:'1',controller:controller.address,

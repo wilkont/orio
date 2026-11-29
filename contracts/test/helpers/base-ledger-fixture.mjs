@@ -12,6 +12,7 @@ import { ControlLedger } from '../../../services/control-foundation/src/ledger.t
 import { gasDigest } from '../../../services/control-foundation/src/gas-policy.ts';
 import { auditLocalBaseLedgerSqlPolicy } from '../../../services/control-foundation/src/base-ledger-sql-policy.ts';
 import { captureLocalBaseLedgerCheckpoint,verifyLocalBaseLedgerRecovery } from '../../../services/control-foundation/src/base-ledger-recovery.ts';
+import { reconcileLocalBaseReserveCustody } from '../../../services/control-foundation/src/base-reserve-custody.ts';
 
 const database='orio_base_ledger_qualification',login='orio_base_ledger_worker',runtime='orio_base_local_runtime';
 const installerLogin='orio_base_ledger_install_worker';
@@ -171,6 +172,11 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   const replay=await resumed.importClaim(coordinates.payout.transactionHash,coordinates.payout.logIndex,true);
   assert.equal(replay,'5');
   assert.deepEqual(await ledger.verify(before.head),before);
+  const reserveAudit=async()=>{
+   const client=await owner.connect();
+   try{return await reconcileLocalBaseReserveCustody(client,{...input,deploymentId:c.id});}finally{client.release();}
+  };
+  await assert.rejects(reserveAudit(),/not complete at the common finalized/);
   const capture=await owner.connect();
   let retained;
   try{retained=await captureLocalBaseLedgerCheckpoint(capture,input);}finally{capture.release();}
@@ -203,6 +209,15 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   assert.deepEqual(await ledger.verify(before.head),before);
   assert.equal((await worker.step()).state,'EMPTY_ADVANCED');
   assert.equal((await worker.step()).state,'WAITING');
+  const reserveEvidence=await reserveAudit();
+  assert.equal(reserveEvidence.status,'LOCAL_BASE_RESERVE_RECONCILED');
+  assert.equal(reserveEvidence.onchain.units.companyFees,'19900');
+  assert.equal(reserveEvidence.onchain.units.customerBacking,'0');
+  assert.equal(reserveEvidence.onchain.units.fundedClaims,'0');
+  assert.equal(reserveEvidence.legalCustodyVerified,false);
+  await owner.query('UPDATE orio_autonomous.deployments SET pending_units=1 WHERE id=$1',[c.id]);
+  await assert.rejects(reserveAudit(),/reserve position differs/);
+  await owner.query('UPDATE orio_autonomous.deployments SET pending_units=0 WHERE id=$1',[c.id]);
   const expected=gasDigest([c.id,`erc20:8453:${c.master}`,'company_cash']);
   assert.equal((await ledger.balances()).find(r=>r.id==='aut_'+expected).units,'19900');
   assert.equal((await owner.query('SELECT pending_units::text FROM orio_autonomous.deployments WHERE id=$1',[c.id])).rows[0].pending_units,'0');
@@ -233,6 +248,7 @@ export async function verifyBaseLedgerFixture(input,coordinates,changeCursorHash
   assert.equal((await restarted.step()).state,'EMPTY_ADVANCED');
   assert.equal((await restarted.step()).state,'WAITING');
   assert.deepEqual((await recoveredLedger.verify(before.head)).head,before.head);
+  assert.equal((await reserveAudit()).status,'LOCAL_BASE_RESERVE_RECONCILED');
  }finally{
   await Promise.all([scoped?.end(),installer?.end(),owner?.end(),restored?.end(),promoted?.end()]);
   try{
