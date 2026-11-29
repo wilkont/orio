@@ -20,8 +20,9 @@ const feeFields=['role','gasLimit','maxFeePerGasWei','maxPriorityFeePerGasWei','
 export const baseDeploymentPermitBytes=p=>Buffer.from(JSON.stringify(['ORIO-BASE-INACTIVE-DEPLOYMENT/v1',
  ...fields.slice(0,-1).map(k=>p[k]),p.fees.map(item=>feeFields.map(k=>item[k]))]));
 
-function requirePermit(input,scope,now){
+export function verifyBaseDeploymentPermit(input,scope,evaluationTimeMs){
  const {permit,trustBytes,expectedTrustDigest,rehearsalBytes}=input;
+ const now=evaluationTimeMs;
  const fail=()=>Error('Invalid exact inactive deployment spend authorization');
  if(!exact(permit,['payload','signature']))throw fail();
  const {payload:p,signature}=permit;
@@ -69,7 +70,7 @@ function requirePermit(input,scope,now){
 export async function prepareAuthorizedBaseDeployment(input){
  const clock=input.clock??Date.now,now=clock();
  const scope=readBaseDeploymentScope(input.planBytes,input.expectedPlanDigest);
- const {p,total,authorizationDigest}=requirePermit(input,scope,now);
+ const {p,total,authorizationDigest}=verifyBaseDeploymentPermit(input,scope,now);
  const {first,second}=input;
  if([first,second].some(s=>s.state.sourceId!==s.balance.sourceId||s.state.sourceId!==s.fees.sourceId))
   throw Error('Deployment read scopes must correspond to independently configured providers');

@@ -10,6 +10,7 @@ import { prepareInactiveBaseDeployment } from '../scripts/prepare-base-inactive-
 import { prepareBaseWalletFactory } from '../scripts/prepare-base-wallet-factory.mjs';
 import { verifyBaseDeploymentPreflight } from '../scripts/verify-base-deployment-preflight.mjs';
 import { baseDeploymentPermitBytes,prepareAuthorizedBaseDeployment } from '../scripts/prepare-base-deployment-authorization.mjs';
+import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
@@ -201,7 +202,7 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal(authorized.transactions.length,7);
  assert.equal(authorized.signed,false);
  assert.equal(authorized.onchainAllInFeeCap,false);
- const deployed=new Map();
+ const deployed=new Map(),gasUsed=[];
  for(const [index,step] of plan.steps.entries()){
   assert.equal(step.nonce,String(starting+BigInt(index)));
   assert.equal(step.value,'0');
@@ -215,6 +216,7 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
   const result=await f.transact(step.data);
   ok(result);
   assert.ok(result.totalGasSpent<=BigInt(permitData.fees[index].gasLimit));
+  gasUsed.push(result.totalGasSpent);
   assert.equal(result.createdAddress.toString(),step.predictedAddress);
   deployed.set(step.role,child(step.predictedAddress,step.source,step.contract));
  }
@@ -242,13 +244,17 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  let callQueue=Promise.resolve();
  const reader=(sourceId,drift)=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time())};
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time()+(drift==='expired'?120n:0n))};
   if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
    const index=transactionHashes.indexOf(params[0]),step=plan.steps[index];
    assert.ok(step);
-   const common={blockHash,blockNumber:'0x1',transactionIndex:hex(index),from:f.sender,to:null};
-   return method==='eth_getTransactionReceipt'?{...common,status:'0x1',transactionHash:params[0],contractAddress:step.predictedAddress}:
-    {...common,hash:params[0],nonce:hex(step.nonce),value:'0x0',input:drift==='creation'&&index===6?'0x00':step.data};
+   const common={blockHash,blockNumber:'0x1',transactionIndex:hex(index),from:f.sender,to:null,type:'0x2'};
+   return method==='eth_getTransactionReceipt'?{...common,status:'0x1',transactionHash:params[0],contractAddress:step.predictedAddress,
+    gasUsed:hex(gasUsed[index]),effectiveGasPrice:'0x3',l1Fee:hex(drift==='l1'?101:drift==='fee-disagree'?3:2),operatorFee:'0x2'}:
+    {...common,hash:params[0],nonce:hex(step.nonce),value:'0x0',input:drift==='creation'&&index===6?'0x00':step.data,
+     chainId:'0x2105',accessList:[],gas:hex(permitData.fees[index].gasLimit),
+     maxFeePerGas:hex(drift==='envelope'?11:permitData.fees[index].maxFeePerGasWei),
+     maxPriorityFeePerGas:hex(permitData.fees[index].maxPriorityFeePerGasWei)};
   }
   if(method==='eth_getCode'){
    assert.deepEqual(params[1],pin);
@@ -261,6 +267,11 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
   }
   assert.equal(method,'eth_call');
   assert.deepEqual(params[1],pin);
+  if(params[0].data.startsWith('0x275aedd2')){
+   assert.equal(params[0].to,'0x420000000000000000000000000000000000000f');
+   assert.ok(gasUsed.includes(BigInt('0x'+params[0].data.slice(10))));
+   return '0x'+(drift==='operator'?'3':'2').padStart(64,'0');
+  }
   if(drift==='active'&&params[0].data==='0xc7dee18f')return '0x'+'1'.padStart(64,'0');
   const reading=callQueue.then(async()=>{
    const result=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
@@ -274,6 +285,15 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  }});
  const walletInput={planBytes,expectedPlanDigest:sha(planBytes),runtimeManifest,contractSetDigest:sha(runtimeManifest),
   transactionHashes,first:reader('first'),second:reader('second'),nowSeconds:Number(f.time())};
+ const auditInput={...authorizationInput,transactionHashes,first:walletInput.first,second:walletInput.second};
+ for(const [drift,error] of [['l1',/execution or L1 fee exceeds/],['operator',/operator fee exceeds/],
+  ['expired',/outside the signed time window/],['envelope',/differs from the signed fee envelope/],
+  ['fee-disagree',/fee evidence differs across providers/]])
+  await assert.rejects(verifyBaseDeploymentFees({...auditInput,second:reader('second',drift)}),error);
+ const settlement=await verifyBaseDeploymentFees(auditInput);
+ assert.equal(settlement.totalFeeWei,String(gasUsed.reduce((sum,gas)=>sum+gas*3n+4n,0n)));
+ assert.equal(settlement.authorizationDigest,authorized.authorizationDigest);
+ assert.equal(settlement.ledgerPosted,false);
  await assert.rejects(prepareBaseWalletFactory({...walletInput,expectedPlanDigest:'0'.repeat(64)},load),/Untrusted inactive deployment/);
  const tamperedPlanBytes=Buffer.from(JSON.stringify({...plan,deferredWalletFactory:{...plan.deferredWalletFactory,creationSha256:'0'.repeat(64)}}));
  await assert.rejects(prepareBaseWalletFactory({...walletInput,planBytes:tamperedPlanBytes,

@@ -53,16 +53,37 @@ export function readBaseDeploymentScope(planBytes,expectedPlanDigest){
  return {p,steps,sender,expected,startingNonce:BigInt(start),nonce:BigInt(start)+BigInt(roles.length)};
 }
 
-function deploymentScope(planBytes,expectedPlanDigest,transactionHashes){
+export function verifyDeploymentTransactionHashes(transactionHashes){
  if(!Array.isArray(transactionHashes)||transactionHashes.length!==roles.length||
   transactionHashes.some(h=>chainHash(h)!==h||h===zero)||new Set(transactionHashes).size!==roles.length)
   throw Error('Invalid exact creation transaction scope');
- return readBaseDeploymentScope(planBytes,expectedPlanDigest);
+}
+
+export async function readExactBaseCreation(reader,step,hash,sender){
+ const seen=await finalizedReceipt(reader,'8453',hash),{receipt}=seen;
+ if(chainAddress(receipt.from)!==sender||receipt.to!==null||chainAddress(receipt.contractAddress)!==step.predictedAddress)
+  throw Error('Creation receipt does not match the planned deployment');
+ const tx=chainObject(await reader.request('eth_getTransactionByHash',[hash]));
+ const txIndex=chainQuantity(tx.transactionIndex);
+ if(chainHash(tx.hash)!==hash||chainHash(tx.blockHash)!==seen.blockHash||chainQuantity(tx.blockNumber)!==BigInt(seen.blockNumber)||
+  chainQuantity(receipt.transactionIndex)!==txIndex||tx.to!==null||chainAddress(tx.from)!==sender||
+  chainQuantity(tx.nonce)!==BigInt(step.nonce)||chainQuantity(tx.value)!==0n||tx.input!==step.data)
+  throw Error('Finalized transaction differs from exact planned creation');
+ const proof={role:step.role,hash,address:step.predictedAddress,blockNumber:seen.blockNumber,blockHash:seen.blockHash,
+  transactionIndex:String(txIndex)};
+ return {tx,receipt,proof};
+}
+
+export function checkBaseCreationOrder(previous,current){
+ if(previous&&(BigInt(current.blockNumber)<BigInt(previous.blockNumber)||
+  current.blockNumber===previous.blockNumber&&(current.blockHash!==previous.blockHash||
+   BigInt(current.transactionIndex)<=BigInt(previous.transactionIndex))))throw Error('Finalized creations are out of order');
 }
 
 /** Read-only verification and unsigned factory creation; no signing or fee authorization. */
 export async function prepareBaseWalletFactory(input,loadArtifacts=()=>compileContracts(false,undefined,true)){
- const {p,steps,sender,expected,nonce}=deploymentScope(input.planBytes,input.expectedPlanDigest,input.transactionHashes);
+ verifyDeploymentTransactionHashes(input.transactionHashes);
+ const {p,steps,sender,expected,nonce}=readBaseDeploymentScope(input.planBytes,input.expectedPlanDigest);
  const now=input.nowSeconds??Math.floor(Date.now()/1000),{first,second}=input;
  const runtime=await verifyRuntimeContractEvidence({chainId:'8453',contractSetDigest:input.contractSetDigest},
   input.runtimeManifest,first,second,now);
@@ -75,24 +96,12 @@ export async function prepareBaseWalletFactory(input,loadArtifacts=()=>compileCo
  const outcomes=await Promise.all([first,second].map(async reader=>{
   const receipts=[];
   for(const [index,step] of steps.entries()){
-   const hash=input.transactionHashes[index],seen=await finalizedReceipt(reader,'8453',hash);
-   const {receipt}=seen;
-   if(BigInt(seen.blockNumber)>BigInt(runtime.blockNumber)||
-    seen.blockNumber===runtime.blockNumber&&seen.blockHash!==runtime.blockHash||
-    chainAddress(receipt.from)!==sender||receipt.to!==null||chainAddress(receipt.contractAddress)!==step.predictedAddress)
-    throw Error('Creation receipt does not match the planned deployment');
-   const tx=chainObject(await reader.request('eth_getTransactionByHash',[hash]));
-   const txIndex=chainQuantity(tx.transactionIndex);
-   if(chainHash(tx.hash)!==hash||chainHash(tx.blockHash)!==seen.blockHash||chainQuantity(tx.blockNumber)!==BigInt(seen.blockNumber)||
-    chainQuantity(receipt.transactionIndex)!==txIndex||tx.to!==null||chainAddress(tx.from)!==sender||
-    chainQuantity(tx.nonce)!==BigInt(step.nonce)||chainQuantity(tx.value)!==0n||tx.input!==step.data)
-    throw Error('Finalized transaction differs from exact planned creation');
-   const previous=receipts.at(-1);
-   if(previous&&(BigInt(seen.blockNumber)<BigInt(previous.blockNumber)||
-      seen.blockNumber===previous.blockNumber&&txIndex<=BigInt(previous.transactionIndex)))
-    throw Error('Finalized creations are out of order');
-   receipts.push({role:step.role,hash,address:step.predictedAddress,blockNumber:seen.blockNumber,
-    blockHash:seen.blockHash,transactionIndex:String(txIndex)});
+   const {proof}=await readExactBaseCreation(reader,step,input.transactionHashes[index],sender);
+   if(BigInt(proof.blockNumber)>BigInt(runtime.blockNumber)||
+    proof.blockNumber===runtime.blockNumber&&proof.blockHash!==runtime.blockHash)
+    throw Error('Creation receipt is beyond the common runtime checkpoint');
+   checkBaseCreationOrder(receipts.at(-1),proof);
+   receipts.push(proof);
   }
   const call=(to,data)=>reader.request('eth_call',[{to,data},pin]);
   const [launch,controllerAuthority,enabled,revision,signer,owner,point,binding,deposit,entryDeposit,finalizedNonce,pendingNonce,
@@ -157,20 +166,12 @@ export async function boundedFile(path,limit){
  }finally{await fd.close();}
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- try{
-  const [plan,expectedPlanDigest,manifest,contractSetDigest,receiptList,output]=process.argv.slice(2);
-  if(process.argv.length!==8||!output?.endsWith('.json'))throw Error('Invalid argument count');
-  const [planBytes,runtimeManifest,receipts]=await Promise.all([boundedFile(plan,1_048_576),
-   boundedFile(manifest,65_536),boundedFile(receiptList,8192)]);
-  const transactionHashes=decode(receipts),{sender,nonce}=deploymentScope(planBytes,expectedPlanDigest,transactionHashes);
-  const candidate=creation(sender,nonce);
-  const source=slot=>{
+export function baseCreationRpcSource(slot,sender,transactionHashes,candidate){
    const endpoint=process.env['ORIO_RUNTIME_RPC_'+slot],sourceId=new URL(endpoint).hostname;
    const headers=parseRpcHeaders(process.env['ORIO_RUNTIME_RPC_'+slot+'_HEADERS']);
    const config={sourceId,endpoint,...(headers?{headers}:{})};
    const ordinary=new HttpsBaseTreasuryReader(config,{sender});
-   const factory=new HttpsBaseTreasuryReader(config,{sender:candidate});
+   const factory=candidate?new HttpsBaseTreasuryReader(config,{sender:candidate}):undefined;
    const scoped=new Map(transactionHashes.map(transactionHash=>[transactionHash,new HttpsBaseTreasuryReader(config,{sender,transactionHash})]));
    return {sourceId,request(method,params){
     if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
@@ -178,10 +179,21 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
      if(!reader)throw Error('Transaction outside original handoff');
      return reader.request(method,params);
     }
-    if(method==='eth_getTransactionCount'&&params[0]===candidate&&params[1]!=='pending')return factory.request(method,params);
+    if(factory&&method==='eth_getTransactionCount'&&params[0]===candidate&&params[1]!=='pending')return factory.request(method,params);
     return ordinary.request(method,params);
    }};
-  };
+}
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+ try{
+  const [plan,expectedPlanDigest,manifest,contractSetDigest,receiptList,output]=process.argv.slice(2);
+  if(process.argv.length!==8||!output?.endsWith('.json'))throw Error('Invalid argument count');
+  const [planBytes,runtimeManifest,receipts]=await Promise.all([boundedFile(plan,1_048_576),
+   boundedFile(manifest,65_536),boundedFile(receiptList,8192)]);
+  const transactionHashes=decode(receipts);
+  verifyDeploymentTransactionHashes(transactionHashes);
+  const {sender,nonce}=readBaseDeploymentScope(planBytes,expectedPlanDigest);
+  const candidate=creation(sender,nonce),source=slot=>baseCreationRpcSource(slot,sender,transactionHashes,candidate);
   const result=await prepareBaseWalletFactory({planBytes,expectedPlanDigest,runtimeManifest,contractSetDigest,
    transactionHashes,first:source('FIRST'),second:source('SECOND')});
   await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});

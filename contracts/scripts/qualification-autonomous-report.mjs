@@ -20,6 +20,7 @@ const inputs = [
   'contracts/scripts/prepare-base-inactive-deployment.mjs', 'contracts/scripts/prepare-base-wallet-factory.mjs', 'contracts/scripts/compile.mjs',
   'contracts/scripts/verify-base-deployment-preflight.mjs',
   'contracts/scripts/prepare-base-deployment-authorization.mjs',
+  'contracts/scripts/verify-base-deployment-fees.mjs',
   control + 'src', control + 'migrations', control + 'pending-migrations',
   control + 'package.json', control + 'package-lock.json', control + 'tsconfig.json',
   control + 'config/approved-monetary-policy.json', control + 'config/approved-reserve-risk-policy.json',
