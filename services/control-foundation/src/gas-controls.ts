@@ -383,11 +383,91 @@ export class GasControls {
     });
   }
 
+  /** Local-only nonce and draft fence. The trusted private stager verifies
+   * signer/account/transaction semantics before independently pinning bytes. */
+  async stageBaseRecoveryRelayRehearsal(bytes:Buffer,expectedDraftDigest:string){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Base recovery preparation requires a disposable local PostgreSQL database');
+    const digest=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(v)&&BigInt('0x'+v)!==0n;
+    const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
+    if(!digest(expectedDraftDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>16_384||sha(bytes)!==expectedDraftDigest)
+      throw Error('Untrusted recovery signing draft bytes');
+    const data=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const {status,preparationDigest,liveFeeEvidenceIsFinalized,nonceLocked,persistedForSigning,signed,submitted,financialExecutionEnabled,...body}=data;
+    if(status!=='UNSIGNED_BASE_NATIVE_RECOVERY_RELAY_DRAFT'||liveFeeEvidenceIsFinalized!==false||
+      [nonceLocked,persistedForSigning,signed,submitted,financialExecutionEnabled].some(v=>v!==false)||
+      !digest(preparationDigest)||gasDigest(['ORIO-BASE-RECOVERY-DRAFT/v1',body])!==preparationDigest||
+      !digest(body.quoteDigest)||!digest(body.authorizationDigest)||typeof body.unsignedType2!=='string'||
+      body.unsignedType2.length>8194||!/^0x02(?:[0-9a-f]{2})+(?![\s\S])/.test(body.unsignedType2)||
+      typeof body.signingDigest!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(body.signingDigest)||
+      typeof body.relayerNonce!=='string'||!/^(0|[1-9][0-9]{0,15})(?![\s\S])/.test(body.relayerNonce)||
+      BigInt(body.relayerNonce)>BigInt(Number.MAX_SAFE_INTEGER))
+      throw Error('Invalid exact recovery signing draft');
+    const intent=chainObject(body.intent),checkpoint=chainObject(body.checkpoint),receipt=chainObject(body.reserveReceipt);
+    const address=(v:unknown):v is string=>typeof v==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(v)&&BigInt(v)!==0n;
+    const id=intent.transactionId,relay=intent.relayer,expiry=intent.validUntil,stamp=checkpoint.timestamp;
+    if(intent.chainId!=='8453'||intent.operationId!=='finalize-recovery'||!address(relay)||!address(intent.account)||
+      !address(intent.previousOwner)||!address(intent.payer)||new Set([relay,intent.account,intent.previousOwner,intent.payer]).size!==4||
+      typeof intent.recoveryNonce!=='string'||!/^[1-9][0-9]{0,77}(?![\s\S])/.test(intent.recoveryNonce)||
+      typeof intent.ownerRevision!=='string'||!/^(0|[1-9][0-9]{0,77})(?![\s\S])/.test(intent.ownerRevision)||
+      BigInt(intent.ownerRevision)>=BigInt(intent.recoveryNonce)||BigInt(intent.recoveryNonce)>=1n<<256n||
+      typeof intent.proposal!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(intent.proposal)||BigInt(intent.proposal)===0n||
+      id!=='base-recovery:'+intent.account+':'+intent.recoveryNonce||intent.target!==intent.account||intent.value!=='0'||
+      typeof intent.data!=='string'||!/^0x3243adc2[a-f0-9]{320}(?![\s\S])/.test(intent.data)||
+      !digest(intent.actionDigest)||!digest(intent.callDigest)||gasDigest(['ORIO-RECOVERY-FINALIZE-CALL/v1',intent.target,intent.value,intent.data])!==intent.callDigest||
+      typeof expiry!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(expiry)||BigInt(expiry)>=1n<<48n||
+      typeof stamp!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(stamp)||BigInt(stamp)>=BigInt(expiry)||
+      typeof checkpoint.blockHash!=='string'||!/^0x[a-f0-9]{64}(?![\s\S])/.test(checkpoint.blockHash)||
+      typeof receipt.sequence!=='string'||!/^[1-9][0-9]{0,19}(?![\s\S])/.test(receipt.sequence)||
+      !digest(receipt.requestHash)||!digest(receipt.eventHash))
+      throw Error('Invalid recovery draft target, nonce, checkpoint or reserve receipt');
+    const word=(x:string)=>BigInt(x).toString(16).padStart(64,'0');
+    if(intent.data!=='0x3243adc2'+intent.proposal.slice(2)+word(intent.ownerRevision)+word(intent.recoveryNonce)+word(expiry)+word(relay))
+      throw Error('Recovery calldata differs from the exact guarded intent');
+    const payload=sha(Buffer.from(body.unsignedType2.slice(2),'hex'));
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected Base recovery preparation database identity');
+      const reserved=await this.locked(client,id),q=reserved.quote,now=await this.now(client);
+      validateGasQuote(q,now);
+      if(Date.parse(now)<Number(stamp)*1000||Date.parse(now)-Number(stamp)*1000>60_000||
+        Math.floor(Date.parse(q.expiresAt)/1000)!==Number(expiry)||Date.parse(now)>=Number(expiry)*1000||
+        q.chainId!=='8453'||q.action!=='OTHER'||q.paymentMethod!=='PREPAID'||q.paymentKind!=='STABLECOIN'||
+        q.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||q.ownerRef!==intent.payer||
+        q.digest!==body.quoteDigest||q.actionDigest!==intent.actionDigest||q.maximumNetworkWei!==body.maximumNetworkWei||
+        q.operations.length!==1||q.operations[0]!.operationId!==intent.operationId||q.operations[0]!.callDigest!==intent.callDigest||
+        reserved.authorization_digest!==body.authorizationDigest||reserved.reserve_sequence!==receipt.sequence)
+        throw Error('Recovery draft does not match the current exact hold or time window');
+      const journal=(await client.query('SELECT request_hash,event_hash FROM orio_ledger.journals WHERE sequence=$1',[receipt.sequence])).rows[0];
+      if(journal?.request_hash!==receipt.requestHash||journal.event_hash!==receipt.eventHash)
+        throw Error('Recovery draft lacks the committed reserve journal identity');
+      if(await this.closure(client,id)||(await client.query('SELECT 1 FROM orio_gas.submissions WHERE transaction_id=$1',[id])).rowCount)
+        throw Error('Recovery gas is closed or a submission already exists');
+      await client.query(`INSERT INTO orio_gas.local_recovery_preparations VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::bigint))
+        ON CONFLICT DO NOTHING`,[id,relay,body.relayerNonce,expectedDraftDigest,preparationDigest,payload,body.signingDigest,expiry]);
+      const retained=(await client.query(`SELECT relay_address,relay_nonce::text,draft_digest,preparation_digest,unsigned_payload_digest,signing_digest
+        FROM orio_gas.local_recovery_preparations WHERE transaction_id=$1`,[id])).rows[0];
+      if(retained?.relay_address!==relay||retained.relay_nonce!==body.relayerNonce||retained.draft_digest!==expectedDraftDigest||
+        retained.preparation_digest!==preparationDigest||retained.unsigned_payload_digest!==payload||
+        retained.signing_digest!==body.signingDigest)
+        throw Error('Recovery proposal or relayer nonce already has a different immutable preparation');
+      return {status:'LOCAL_BASE_RECOVERY_PREPARATION_RECORDED' as const,transactionId:id,relayer:relay,
+        relayerNonce:body.relayerNonce,preparationDigest,signingDigest:body.signingDigest,
+        signingAuthorized:false,submitted:false,financialExecutionEnabled:false};
+    });
+  }
+
   async cancelUnsubmitted(transactionId: string): Promise<void> {
     await this.transaction(async client => {
       const { quote } = await this.locked(client, transactionId), previous = await this.closure(client, transactionId);
       if (previous?.kind === 'CANCELLED') return;
       if (previous) throw new Error('Gas reservation is closed');
+      const nativeRecovery=(await client.query<{relation:string|null}>(
+        "SELECT to_regclass('orio_gas.local_recovery_preparations')::text AS relation")).rows[0]?.relation;
+      if(nativeRecovery&&(await client.query('SELECT 1 FROM orio_gas.local_recovery_preparations WHERE transaction_id=$1',[transactionId])).rowCount)
+        throw new Error('Prepared native recovery requires reconciliation, not cancellation');
       // Older local installations do not yet have withdrawal controls. Checking under the
       // reservation lock also serializes cancellation with a linked withdrawal's creation.
       const refundSchema = (await client.query<{ relation: string | null }>(

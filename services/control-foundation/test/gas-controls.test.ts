@@ -192,6 +192,56 @@ test('dedicated native recovery receipt books and refunds atomically without reu
  await assert.rejects(close({...recovered,logIndex:'2'}),/Conflicting retained/);
 }));
 
+test('native recovery draft durably fences one proposal and one relayer nonce before any signing',async()=>fixture(async(pool,ledger,controls)=>{
+ const migration=await readFile(new URL('../pending-migrations/029_base_recovery_relay_local_prepare.sql',import.meta.url),'utf8');
+ await pool.query(migration);
+ const recurring=quote(),payer='0x'+'2'.repeat(40),previousOwner='0x'+'3'.repeat(40),relayer='0x'+'4'.repeat(40);
+ const now=new Date().toISOString(),expiry=String(Math.floor(Date.parse(recurring.expiresAt)/1000));
+ const proposal='0x'+'8'.repeat(64),word=(v:string)=>BigInt(v).toString(16).padStart(64,'0');
+ const make=(account:string)=>{
+  const transactionId=`base-recovery:${account}:1`,data='0x3243adc2'+proposal.slice(2)+word('0')+word('1')+word(expiry)+word(relayer);
+  const action={chainId:'8453',account,previousOwner,relayer,proposal,ownerRevision:'0',recoveryNonce:'1',
+   readyAt:'1',payer,contractSetDigest:'b'.repeat(64),enrollmentDigest:'c'.repeat(64),
+   validUntil:expiry,target:account,value:'0',data};
+  const intent={...action,transactionId,operationId:'finalize-recovery',actionDigest:gasDigest(['ORIO-BASE-RECOVERY-RELAY/v1',action]),
+   callDigest:gasDigest(['ORIO-RECOVERY-FINALIZE-CALL/v1',account,'0',data])};
+  return {intent,q:quoteGas({...recurring,transactionId,ownerRef:payer,chainId:'8453',action:'OTHER',
+   actionDigest:intent.actionDigest,paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+   operations:[{...recurring.operations[0]!,operationId:intent.operationId,callDigest:intent.callDigest}]},now)};
+ };
+ const a=make('0x'+'1'.repeat(40)),b=make('0x'+'5'.repeat(40));
+ await fund(ledger,a.q);
+ await controls.reserve(a.q,authorization(a.q));
+ await controls.reserve(b.q,authorization(b.q));
+ const makeBody=async(v:typeof a)=>{
+  const held=await controls.signingReservation(v.q.transactionId);
+  return {intent:v.intent,quoteDigest:v.q.digest,authorizationDigest:held.authorizationDigest,reserveReceipt:held.reserveReceipt,
+   checkpoint:{blockNumber:'100',blockHash:'0x'+'d'.repeat(64),timestamp:String(Math.floor(Date.now()/1000))},
+   relayerNonce:'6',unsignedType2:'0x02aabb',signingDigest:'0x'+'6'.repeat(64),maximumNetworkWei:v.q.maximumNetworkWei};
+ };
+ const aa=await makeBody(a),bb=await makeBody(b);
+ const stage=(body:typeof aa,override?:string)=>{
+  const draft={status:'UNSIGNED_BASE_NATIVE_RECOVERY_RELAY_DRAFT',...body,
+   preparationDigest:gasDigest(['ORIO-BASE-RECOVERY-DRAFT/v1',body]),liveFeeEvidenceIsFinalized:false,
+   nonceLocked:false,persistedForSigning:false,signed:false,submitted:false,financialExecutionEnabled:false};
+  const bytes=Buffer.from(JSON.stringify(draft));
+  return controls.stageBaseRecoveryRelayRehearsal(bytes,override??createHash('sha256').update(bytes).digest('hex'));
+ };
+ await assert.rejects(stage(aa,'e'.repeat(64)),/Untrusted recovery signing draft/);
+ await assert.rejects(stage({...aa,reserveReceipt:{...aa.reserveReceipt,eventHash:'e'.repeat(64)}}),/committed reserve journal/);
+ const pending=await ledger.verify();
+ const [first,second]=await Promise.all([stage(aa),stage(aa)]);
+ assert.deepEqual(first,second);
+ assert.equal(first.signingAuthorized,false);
+ assert.equal(first.relayerNonce,'6');
+ await assert.rejects(stage({...aa,signingDigest:'0x'+'7'.repeat(64)}),/different immutable preparation/);
+ await assert.rejects(stage(bb),/different immutable preparation/);
+ await assert.rejects(controls.cancelUnsubmitted(a.q.transactionId),/Prepared native recovery/);
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_recovery_preparations')).rows[0].n,'1');
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.submissions')).rows[0].n,'0');
+ assert.deepEqual((await ledger.verify()).head,pending.head);
+}));
+
 test('disposable Base gas closer gives a bound worker exactly one idempotent closure with no table privileges',async()=>fixture(async(pool,ledger,controls)=>{
  const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
  await pool.query(source);
