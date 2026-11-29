@@ -34,6 +34,8 @@ The private q2 replay driver follows the pinned Base Sepolia deployment from its
 
 The runner checks testnet signing is disabled and requires a deployment-specific package hash and deadline. Success still requires a separate read-only database audit of exact receipt identities, balances and journal integrity. The probe is qualification-only and not a production endpoint. Building or exercising it in a disposable local database does not deploy the worker, authorize financial activity, or replace the hosted qualification window.
 
+For the prior isolated local replay, `node scripts/verify-sepolia-replay-archive.ts <settlement-archive> <settlement-sha256> <local-replay-archive> <local-replay-sha256> <new-private-report.json>` checks the complete decoded purchase, redemption and payout proofs at two public Base Sepolia endpoints. It matches the final ledger cursor, transaction/log identities, journal sequence and archived reserve, company and pending-claim balances. It verifies that the saved facts match finalized testnet evidence, not that a new database or hosted importer ran. It never connects to a database, signs or posts a journal.
+
 ### Inactive Base mainnet controller candidate
 
 `ORIOBaseLaunchController` is a separate Base chain ID 8453 artifact using the same monetary execution source. It binds to Circle's native six-decimal Base USDC and starts at zero supply with purchases unavailable. The separately named Sepolia/local controller still rejects Base mainnet. Refactoring the shared source changes candidate build hashes; use the archived, checked-out deployment revision to reproduce the previously deployed Sepolia bytes.

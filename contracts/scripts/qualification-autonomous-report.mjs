@@ -27,6 +27,7 @@ const inputs = [
   control + 'config/initial-master.json', control + 'scripts/bootstrap-autonomous-qualification.ts',
   control + 'scripts/build-valuation-journal-lambda.mjs',
   control + 'scripts/replay-autonomous-qualification.ts',
+  control + 'scripts/verify-sepolia-replay-archive.ts',
   control + 'scripts/verify-runtime-contracts.ts',
   control + 'scripts/prepare-base-activation.ts',
   control + 'scripts/observe-base-settlement.ts',
