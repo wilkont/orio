@@ -91,6 +91,42 @@ test('gas reservation, actual ETH expense and refund commit once without monetar
   assert.deepEqual((await ledger.verify()).issues, []);
 }));
 
+test('Base wallet handoff binds one verified envelope to the committed hold and exact signing preparation',async()=>fixture(async(pool,ledger,controls)=>{
+ await pool.query(await readFile(new URL('../pending-migrations/030_base_wallet_admission_local.sql',import.meta.url),'utf8'));
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote;
+ const reservationId='0x'+'9'.repeat(64),permitDigest='0x'+'d'.repeat(64);
+ const prepared='eip155:8453:reservation:'+reservationId.slice(2);
+ const facts={chainId:'8453',transactionId:q.transactionId,operationId:input.operationId,
+  sender:q.ownerRef,quoteDigest:q.digest,authorizationDigest:evidence,callDigest:q.operations[0]!.callDigest,
+  permitDigest,reservationId,simulationDigest:'1'.repeat(64),signedEnvelopeDigest:'b'.repeat(64),
+  userOperationHash:input.operation.userOperationHash,blockHash:'0x'+'c'.repeat(64),blockNumber:'1',
+  blockTimestamp:String(Math.floor(Date.now()/1000)),requiredPrefundWei:'300',depositWei:'300'};
+ const bytes=(value=facts)=>Buffer.from(JSON.stringify({...value,digest:gasDigest(value),
+  status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',entryPointValidationVerified:false,
+  bundlerAdmissionVerified:false,submitted:false}));
+ const bind=(value=facts)=>{const data=bytes(value);return controls.bindBaseWalletExecutionRehearsal(data,createHash('sha256').update(data).digest('hex'));};
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await assert.rejects(bind(),/persisted signing preparation/);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,permitDigest);
+ await assert.rejects(bind({...facts,authorizationDigest:'e'.repeat(64)}),/committed gas reservation/);
+ await assert.rejects(bind({...facts,permitDigest:'0x'+'f'.repeat(64)}),/persisted signing preparation/);
+ await assert.rejects(bind({...facts,blockTimestamp:'1'}),/stale/);
+ const captured=(await ledger.verify()).head;
+ const result=await Promise.all([bind(),bind(),bind()]);
+ assert.deepEqual(result[0],result[1]);assert.deepEqual(result[0],result[2]);
+ assert.equal(result[0]!.executionRef,'eip155:8453:userop:'+facts.userOperationHash.slice(2));
+ assert.equal(result[0]!.broadcastAuthorized,false);
+ await assert.rejects(bind({...facts,signedEnvelopeDigest:'e'.repeat(64)}),/Conflicting/);
+ await assert.rejects(bind({...facts,blockHash:'0x'+'1'.repeat(64)}),/Conflicting/);
+ await assert.rejects(controls.bindBaseWalletExecutionRehearsal(bytes(),'0'.repeat(64)),/Untrusted/);
+ await assert.rejects(pool.query('TRUNCATE orio_gas.local_base_wallet_admissions'),/append-only/i);
+ for(const rel of ['local_base_wallet_admissions','execution_bindings'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+rel)).rows[0].n,'1');
+ assert.deepEqual((await ledger.verify()).head,captured);
+}));
+
 test('dedicated finalized Base evidence books expense and credits the refund atomically and only once',async()=>fixture(async(pool,ledger,controls)=>{
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote,a=gasAccounts(q);
  const timestamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10;

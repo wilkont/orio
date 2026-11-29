@@ -204,7 +204,7 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  operation.paymasterAndData=attachGasConsents(material,userConsent,operatorConsent);
  const hash=basePackedUserOperationHash(operation);
  operation.signature=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,hash)).serialized;
- const args={quoteInput:f,reservation,operation,authorization};
+ const args={quoteInput:f,reservation:{...reservation,authorizationDigest:'d'.repeat(64)},operation,authorization};
  const verify=input=>verifySignedBaseWalletOperation(input,()=>Date.parse(now));
  const proof=verify(args);
  assert.equal(proof.quoteDigest,quote.digest);

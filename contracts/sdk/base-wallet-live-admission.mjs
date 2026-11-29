@@ -85,8 +85,12 @@ async function observeBaseWalletAdmission(input,simulation,proof,readers){
  if(!Number.isSafeInteger(now)||first!==second||now>=Date.parse(input.reservation.quote.expiresAt)||
     BigInt(Math.floor(now/1000))<asOf||BigInt(Math.floor(now/1000))-asOf>15n)
   throw Error('Base wallet admission became stale or providers disagree');
- const facts={simulationDigest:simulation.digest,signedEnvelopeDigest:proof.signedEnvelopeDigest,userOperationHash:proof.userOperationHash,
-  blockHash,blockNumber,requiredPrefundWei:String(requiredPrefund),depositWei:first};
+ const facts={chainId:'8453',transactionId:input.reservation.quote.transactionId,
+  operationId:input.reservation.quote.operations[0].operationId,sender:proof.sender,quoteDigest:proof.quoteDigest,
+  authorizationDigest:input.reservation.authorizationDigest,callDigest:proof.callDigest,
+  permitDigest:proof.permitDigest,reservationId:proof.reservationId,simulationDigest:simulation.digest,
+  signedEnvelopeDigest:proof.signedEnvelopeDigest,userOperationHash:proof.userOperationHash,
+  blockHash,blockNumber,blockTimestamp,requiredPrefundWei:String(requiredPrefund),depositWei:first};
  return {...facts,digest:gasDigest(facts),status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',
   entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false};
 }
@@ -95,6 +99,8 @@ async function observeBaseWalletAdmission(input,simulation,proof,readers){
 export async function verifyBaseWalletReadyForBundlerCheck(input,transports={}){
  const snapshot=structuredClone({...input,clock:undefined});
  const bound={...snapshot,clock:input.clock};
+ if(typeof bound.reservation.authorizationDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(bound.reservation.authorizationDigest))
+  throw Error('Base wallet handoff requires committed gas authorization evidence');
  const proof=verifySignedBaseWalletOperation(bound,bound.clock);
  const headerOnly={...bound.operation,paymasterAndData:bound.operation.paymasterAndData.slice(0,106)};
  const simulation=await simulateReservedBaseWalletCalls({...bound,userOperation:headerOnly,

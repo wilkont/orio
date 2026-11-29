@@ -202,6 +202,74 @@ export class GasControls {
     });
   }
 
+  /** Disposable DB only. The trusted stager independently pins the exact
+   * private verifier output; hashes from requesters are not proof. */
+  async bindBaseWalletExecutionRehearsal(bytes:Buffer,expectedReportDigest:string){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Base wallet binding requires a disposable local PostgreSQL database');
+    const is=(v:unknown,p:RegExp):v is string=>typeof v==='string'&&p.test(v);
+    const sha=/^[a-f0-9]{64}(?![\s\S])/;
+    const hash=/^0x[a-f0-9]{64}(?![\s\S])/;
+    const positive=/^[1-9][0-9]{0,77}(?![\s\S])/;
+    if(!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>16000||!is(expectedReportDigest,sha)||
+      createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)throw Error('Untrusted Base wallet admission report');
+    const {status,digest,entryPointValidationVerified,bundlerAdmissionVerified,submitted,...proof}=
+      chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const {transactionId,operationId,chainId,sender,quoteDigest,authorizationDigest,callDigest,permitDigest,reservationId,
+      simulationDigest,signedEnvelopeDigest,userOperationHash,blockHash,blockNumber,blockTimestamp,requiredPrefundWei,depositWei}=proof;
+    if(status!=='BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET'||Object.keys(proof).length!==17||
+      [entryPointValidationVerified,bundlerAdmissionVerified,submitted].some(v=>v!==false)||chainId!=='8453'||
+      typeof transactionId!=='string'||typeof operationId!=='string'||!is(sender,/^0x[a-f0-9]{40}(?![\s\S])/)||
+      !is(quoteDigest,sha)||!is(authorizationDigest,sha)||!is(callDigest,sha)||!is(simulationDigest,sha)||
+      !is(signedEnvelopeDigest,sha)||!is(digest,sha)||!is(permitDigest,hash)||!is(reservationId,hash)||
+      !is(userOperationHash,hash)||!is(blockHash,hash)||!is(blockNumber,positive)||!is(blockTimestamp,positive)||
+      !is(requiredPrefundWei,positive)||!is(depositWei,positive)||BigInt(requiredPrefundWei)>BigInt(depositWei)||
+      gasDigest(proof)!==digest)
+      throw Error('Invalid exact Base wallet admission scope');
+    gasReference(transactionId);gasReference(operationId);
+    const preparedRef='eip155:8453:reservation:'+reservationId.slice(2);
+    const executionRef='eip155:8453:userop:'+userOperationHash.slice(2);
+    return this.transaction(async client=>{
+      const identity=(await client.query<{db:string;role:string}>('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected Base wallet binding database identity');
+      const reservation=await this.locked(client,transactionId),{quote}=reservation;
+      if(quote.chainId!==chainId||quote.digest!==quoteDigest||reservation.authorization_digest!==authorizationDigest||
+        quote.ownerRef!==sender||quote.operations.length!==1||quote.operations[0]?.operationId!==operationId||
+        quote.operations[0]?.callDigest!==callDigest||BigInt(requiredPrefundWei)>BigInt(quote.maximumNetworkWei))
+        throw Error('Base wallet admission differs from the committed gas reservation');
+      const prepared=(await client.query<{execution_ref:string;prepared_ref:string;typed_digest:string}>(`
+        SELECT s.execution_ref,p.prepared_ref,p.typed_digest FROM orio_gas.submissions s
+        JOIN orio_gas.signing_preparations p USING(transaction_id,operation_id)
+        WHERE transaction_id=$1 AND operation_id=$2`,[transactionId,operationId])).rows[0];
+      if(prepared?.execution_ref!==preparedRef||prepared.prepared_ref!==preparedRef||prepared.typed_digest!==permitDigest)
+        throw Error('Base wallet admission differs from the persisted signing preparation');
+      const result={executionRef,signedEnvelopeDigest,admissionDigest:digest,broadcastAuthorized:false,financialExecutionEnabled:false};
+      const prior=(await client.query<{
+        execution_ref:string;signed_payload_digest:string;admission_digest:string|null;report_sha256:string|null;
+      }>(`
+        SELECT b.execution_ref,b.signed_payload_digest,a.admission_digest,a.report_sha256
+        FROM orio_gas.execution_bindings b LEFT JOIN orio_gas.local_base_wallet_admissions a USING(transaction_id,operation_id)
+        WHERE b.transaction_id=$1 AND b.operation_id=$2`,[transactionId,operationId])).rows[0];
+      if(prior){
+        if(prior.execution_ref!==executionRef||prior.signed_payload_digest!==signedEnvelopeDigest||
+          prior.admission_digest!==digest||prior.report_sha256!==expectedReportDigest)
+          throw Error('Conflicting or unverified Base wallet execution binding');
+        return result;
+      }
+      if(await this.closure(client,transactionId))throw Error('Gas reservation is closed');
+      const now=await this.now(client),seconds=BigInt(Math.floor(Date.parse(now)/1000)),observed=BigInt(blockTimestamp);
+      validateGasQuote(quote,now);
+      if(observed>seconds||seconds-observed>15n)throw Error('Base wallet admission evidence is stale');
+      await client.query('INSERT INTO orio_gas.execution_bindings VALUES($1,$2,$3,$4)',
+        [transactionId,operationId,executionRef,signedEnvelopeDigest]);
+      await client.query('INSERT INTO orio_gas.local_base_wallet_admissions VALUES($1,$2,$3,$4,$5)',
+        [transactionId,operationId,executionRef,digest,expectedReportDigest]);
+      return result;
+    });
+  }
+
   /** Receipt adapters must authenticate finality, actual fees and per-user-operation allocation.
    * Never submit the entire bundler transaction cost once for each user. */
   async recordCost(transactionId: string, cost: GasCost): Promise<'RECORDED' | 'REVIEW_REQUIRED'> {
