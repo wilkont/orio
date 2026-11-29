@@ -193,3 +193,13 @@ After separately authorized deployment and feed updates, `node scripts/verify-ba
 The same observer accepts `rehearse receipts.json new-proof.json` in place of a single receipt action, hash and index. The local JSON list contains up to 12 exact `{action,transactionHash,logIndex}` coordinates ordered from this deployment's genesis. Each receipt must pass the read-only release/activation checks at the same finalized block. Use only a known continuous test case without ordinary transfers; the rehearsal does not prove intervening history, support arbitrary starting balances, or accept unverified accounting inputs through its CLI.
 
 The in-memory rehearsal and the private database importer use the same exact-integer monetary transition rules. The rehearsal also checks nonnegative protected balances, balanced entries, principal reserve, fees, pending claims and receipt reuse. It returns balance totals and per-receipt posting digests, not account identities or durable database journal hashes. The disconnected Base VM exercises purchase, full redemption and funded payout and rejects a skipped redemption, a changed allocation and a repeated payout. No Base database writer, provider, funds transfer or financial activation is enabled by this test.
+
+### q2 artifact service-role document readback
+
+Before using a staged artifact change set, archive complete JSON from an authenticated, read-only session in account 720232346199: STS GetCallerIdentity and IAM GetRole, ListAttachedRolePolicies, ListRolePolicies, and GetRolePolicy for the root-path role orio-q2-cfn-artifacts and inline policy orio-q2-artifact-bucket. Save the AWS CLI's decoded policy objects, preserve action/statement array order, and retrieve all pages. Assemble the five raw response objects under identity, role, attached, inlineNames, and inlinePolicy; independently pin the evidence bytes. Run from the repository root:
+
+```text
+python infrastructure/aws/review-q2-artifact-role.py <private-evidence.json> <evidence-sha256> <new-private-review.json>
+```
+
+The offline tool checks the role ID and exact trust, rejects unexpected role tags, permission boundary and extra or incomplete policy lists, and compares the sole inline document to the reviewed bucket-only definition. It intentionally does not prove provenance, freshness, effective IAM (including external policies or organization restrictions), or the role selected by CreateChangeSet. Authenticate all readbacks independently, inspect the exact creation request/approved role binding, check effective permissions, and repeat the live checks immediately before seeking authorization to execute. Keep the raw evidence private. A match does not grant access or authorize creating or executing anything.

@@ -25,6 +25,27 @@ SERVICE_ROLE = f"arn:aws:iam::{ACCOUNT}:role/orio-q2-cfn-artifacts"
 BUCKET_ARN = f"arn:aws:s3:::{BUCKET}"
 
 
+def service_role_draft():
+    trust = {"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"Service": "cloudformation.amazonaws.com"}, "Action": "sts:AssumeRole",
+        "Condition": {"StringEquals": {"aws:SourceAccount": ACCOUNT},
+                      "ArnLike": {"aws:SourceArn": operator.CFN + "stack/" + STACK + "/*"}},
+    }]}
+    role_policy = {"Version": "2012-10-17", "Statement": [
+        {"Sid": "CreateOnlyTheQ2Bucket", "Effect": "Allow", "Action": "s3:CreateBucket", "Resource": BUCKET_ARN,
+         "Condition": {"StringEquals": {"aws:RequestedRegion": REGION}}},
+        {"Sid": "OnlyOwnedQ2BucketLifecycle", "Effect": "Allow", "Resource": BUCKET_ARN, "Action": [
+            "s3:GetBucketLocation", "s3:ListBucket", "s3:DeleteBucket",
+            "s3:GetBucketOwnershipControls", "s3:PutBucketOwnershipControls",
+            "s3:GetBucketPublicAccessBlock", "s3:PutBucketPublicAccessBlock",
+            "s3:GetEncryptionConfiguration", "s3:PutEncryptionConfiguration",
+            "s3:GetBucketVersioning", "s3:PutBucketVersioning",
+            "s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy",
+         ], "Condition": {"StringEquals": {"aws:RequestedRegion": REGION, "s3:ResourceAccount": ACCOUNT}}},
+    ]}
+    return {"arn": SERVICE_ROLE, "trustDraft": trust, "inlinePolicyDraft": role_policy}
+
+
 def packet(path, digest, nonce):
     inventory.require(isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{16}", nonce), "Provide a fresh 16 lowercase-hex review identifier")
     report = inventory.inspect_handoff(path, digest)
@@ -61,26 +82,10 @@ def packet(path, digest, nonce):
         }]
     }}, "Artifact bucket policy is not the reviewed TLS-only deny")
 
-    trust = {"Version": "2012-10-17", "Statement": [{
-        "Effect": "Allow", "Principal": {"Service": "cloudformation.amazonaws.com"}, "Action": "sts:AssumeRole",
-        "Condition": {"StringEquals": {"aws:SourceAccount": ACCOUNT},
-                      "ArnLike": {"aws:SourceArn": operator.CFN + "stack/" + STACK + "/*"}},
-    }]}
-    role_policy = {"Version": "2012-10-17", "Statement": [
-        {"Sid": "CreateOnlyTheQ2Bucket", "Effect": "Allow", "Action": "s3:CreateBucket", "Resource": BUCKET_ARN,
-         "Condition": {"StringEquals": {"aws:RequestedRegion": REGION}}},
-        {"Sid": "OnlyOwnedQ2BucketLifecycle", "Effect": "Allow", "Resource": BUCKET_ARN, "Action": [
-            "s3:GetBucketLocation", "s3:ListBucket", "s3:DeleteBucket",
-            "s3:GetBucketOwnershipControls", "s3:PutBucketOwnershipControls",
-            "s3:GetBucketPublicAccessBlock", "s3:PutBucketPublicAccessBlock",
-            "s3:GetEncryptionConfiguration", "s3:PutEncryptionConfiguration",
-            "s3:GetBucketVersioning", "s3:PutBucketVersioning",
-            "s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy",
-         ], "Condition": {"StringEquals": {"aws:RequestedRegion": REGION, "s3:ResourceAccount": ACCOUNT}}},
-    ]}
+    role = service_role_draft()
     return {"status": "UNAPPLIED_Q2_ARTIFACT_CHANGE_SET_PACKET", "account": ACCOUNT, "region": REGION,
             "baseChainId": CHAIN, "handoffSha256": report["handoffSha256"], "templateSha256": template_sha,
-            "bucket": BUCKET, "serviceRole": {"arn": SERVICE_ROLE, "trustDraft": trust, "inlinePolicyDraft": role_policy},
+            "bucket": BUCKET, "serviceRole": role,
             "changeSetDraft": {"StackName": STACK, "ChangeSetName": "orio-q2-artifacts-reviewed-" + nonce, "ChangeSetType": "CREATE",
                                "RoleARN": SERVICE_ROLE, "Parameters": [{"ParameterKey": "RunId", "ParameterValue": RUN}],
                                "TemplateBody": template.decode("utf-8", errors="strict")},
