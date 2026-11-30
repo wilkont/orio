@@ -9,10 +9,10 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ORIOGovernanceTimelock} from "./ORIOGovernanceTimelock.sol";
 
-/// @notice Testnet qualification candidate. It cannot deploy on Base mainnet.
+/// @notice Shared gas reservation verification, with network policy in concrete artifacts.
 /// @dev Fronts company ETH only after user consent and an operator's reservation attestation.
 ///      Does not collect tokens, determine economics, or finalize a customer gas bill.
-contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
+abstract contract ORIOTreasuryPaymasterCore is BasePaymaster, EIP712 {
     struct GasPermit {
         bytes32 reservationId;
         bytes32 quoteDigest;
@@ -39,7 +39,6 @@ contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
     constructor(IEntryPoint point, ORIOGovernanceTimelock governance)
         BasePaymaster(point) EIP712("ORIO Gas Permit", "1")
     {
-        require(block.chainid == 84532 || block.chainid == 31337, "Qualification networks only");
         require(address(governance).code.length != 0 && governance.minimumDelayFloor() > 0, "Invalid governance");
         _transferOwnership(address(governance));
     }
@@ -93,5 +92,11 @@ contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
     {
         (bytes32 reservationId, bytes32 userOpHash) = abi.decode(context, (bytes32, bytes32));
         emit GasExecutionObserved(reservationId, userOpHash, uint8(mode), actualGasCost, actualUserOpFeePerGas);
+    }
+}
+
+contract ORIOTreasuryPaymaster is ORIOTreasuryPaymasterCore {
+    constructor(IEntryPoint point, ORIOGovernanceTimelock governance) ORIOTreasuryPaymasterCore(point, governance) {
+        require(block.chainid == 84532 || block.chainid == 31337, "Qualification networks only");
     }
 }

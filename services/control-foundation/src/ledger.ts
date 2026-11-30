@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 
 export type Side = 'debit' | 'credit';
 export interface Account { id: string; asset: string; normalSide: Side; allowNegative: boolean }
@@ -62,6 +62,21 @@ export class ControlLedger {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const result = await ControlLedger.verifySnapshot(client, checkpoint);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK'); throw error;
+    } finally { client.release(); }
+  }
+
+  /** Reuse the caller's read-only snapshot to bind the ledger and domain evidence. */
+  static async verifySnapshot(client: PoolClient, checkpoint?: Checkpoint): Promise<{ok:boolean;issues:string[];head:Checkpoint}> {
+      const session = (await client.query<{read_only:string;isolation:string}>(`
+        SELECT current_setting('transaction_read_only') AS read_only,
+               current_setting('transaction_isolation') AS isolation`)).rows[0];
+      if(session?.read_only!=='on'||!['repeatable read','serializable'].includes(session.isolation))
+        throw new Error('Ledger verification requires a read-only repeatable snapshot');
       const journals = await client.query<JournalRow>(`SELECT *,payload::text AS request_text,
         header::text AS header_text,account_snapshot::text AS accounts_text FROM orio_ledger.journals ORDER BY sequence`);
       const postings = await client.query<{journal_sequence:string;account_id:string;side:Side;units:string}>(
@@ -70,7 +85,6 @@ export class ControlLedger {
         'SELECT * FROM orio_ledger.accounts ORDER BY id');
       const heads = await client.query<{sequence:string;event_hash:string}>('SELECT * FROM orio_ledger.chain_head');
       const outbox = await client.query<{journal_sequence:string}>('SELECT journal_sequence FROM orio_ledger.outbox');
-      await client.query('COMMIT');
       const issues: string[]=[];
       const accountMap = new Map(accounts.rows.map(a=>[a.id,a]));
       const byJournal = new Map<string,typeof postings.rows>();
@@ -128,8 +142,5 @@ export class ControlLedger {
         issues.push('Chain head mismatch');
       if (checkpoint && !checkpointSeen) issues.push('External checkpoint mismatch or missing');
       return {ok:issues.length===0,issues,head};
-    } catch (error) {
-      await client.query('ROLLBACK'); throw error;
-    } finally { client.release(); }
   }
 }

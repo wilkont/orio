@@ -1,4 +1,4 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 
 export const gates=['legal','security','custody','financial','operations'] as const;
 export const releasePolicy = {
@@ -6,6 +6,7 @@ export const releasePolicy = {
   distinctApproverPrincipalsRequired: false, distinctApproverKeysRequired: false,
 } as const;
 export type Gate=typeof gates[number];
+export const maximumGateEvidenceBytes=1_048_576;
 export type Mode='testnet' | 'production-read-only' | 'controlled-live' | 'public-live';
 export interface Deployment {
   mode: Mode; releaseDigest: string; projectId: string; chainId: string; contractSetDigest: string;
@@ -64,7 +65,7 @@ export function approvalBytes(approval: Omit<Approval,'signature'>): Buffer {
 }
 
 /** No environment flag, unsigned boolean, or number of repeated signatures can enable finance. */
-export function evaluateRelease(deployment: unknown, approvals: unknown, trust: unknown, now=Date.now()): ReleaseDecision {
+export function evaluateRelease(deployment: unknown, approvals: unknown, trust: unknown, now=Date.now(), gateEvidence?: unknown): ReleaseDecision {
   const denied=(errors:string[],missingGates:Gate[]=[...gates]): ReleaseDecision=>
     ({allowed:false,financialEnabled:false,capabilities:[],missingGates,errors});
   if (!Number.isSafeInteger(now) || now<0 || !object(deployment) || !keys(deployment,deploymentFields) || !deploymentValid(deployment))
@@ -84,6 +85,14 @@ export function evaluateRelease(deployment: unknown, approvals: unknown, trust: 
   }
   const approved=new Set<Gate>();
   const errors:string[]=[];
+  const evidenceDigests=new Map<Gate,string>();
+  if (!object(gateEvidence) || !keys(gateEvidence,gates))
+    return denied(['Financial release requires the exact evidence files for all five gates']);
+  for (const gate of gates) {
+    const body=gateEvidence[gate];
+    if (!Buffer.isBuffer(body) || body.length===0 || body.length>maximumGateEvidenceBytes) continue;
+    evidenceDigests.set(gate,createHash('sha256').update(body).digest('hex'));
+  }
   for (const approval of approvals) {
     if (!approvalValid(approval)) { errors.push('Malformed approval'); continue; }
     const signer=signers.get(approval.signerId);
@@ -91,6 +100,9 @@ export function evaluateRelease(deployment: unknown, approvals: unknown, trust: 
     if (deploymentFields.some(k=>deployment[k]!==approval[k as keyof Deployment])) { errors.push('Approval deployment mismatch'); continue; }
     if (approval.issuedAt<0 || approval.issuedAt>now || approval.expiresAt<=now || approval.expiresAt<=approval.issuedAt) {
       errors.push('Approval expired or not yet valid'); continue;
+    }
+    if (evidenceDigests.get(approval.gate)!==approval.evidenceDigest) {
+      errors.push(`Approval evidence unavailable or changed: ${approval.gate}`); continue;
     }
     try {
       const signature=Buffer.from(approval.signature,'base64');

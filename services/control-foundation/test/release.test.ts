@@ -1,18 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { approvalBytes,evaluateRelease,gates,releasePolicy } from '../src/release.ts';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { approvalBytes,evaluateRelease as verifyRelease,gates,maximumGateEvidenceBytes,releasePolicy } from '../src/release.ts';
 import type { Approval,Deployment,TrustedSigner } from '../src/release.ts';
 
 const now=1_800_000_000_000;
-function fixture() {
+const evidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from(`Synthetic evidence for ${gate}\n`)])) as Record<typeof gates[number],Buffer>;
+const evaluateRelease=(deployment:unknown,approvals:unknown,trust:unknown,at:number)=>verifyRelease(deployment,approvals,trust,at,evidence);
+function fixture(at=now) {
   const deployment:Deployment={mode:'controlled-live',releaseDigest:'a'.repeat(64),contractSetDigest:'b'.repeat(64),
     projectId:'orio-spc-3-prod',chainId:'8453'};
   const keypairs=gates.map(()=>generateKeyPairSync('ed25519'));
   const trust:TrustedSigner[]=gates.map((gate,i)=>({id:`reviewer-${i}`,principalId:`independent-${i}`,roles:[gate],
     publicKeyPem:keypairs[i]!.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false}));
   const approvals:Approval[]=gates.map((gate,i)=>{
-    const data={...deployment,gate,evidenceDigest:String(i+1).repeat(64),signerId:trust[i]!.id,issuedAt:now-1000,expiresAt:now+60000};
+    const data={...deployment,gate,evidenceDigest:createHash('sha256').update(evidence[gate]).digest('hex'),signerId:trust[i]!.id,issuedAt:at-1000,expiresAt:at+60000};
     return {...data,signature:sign(null,approvalBytes(data),keypairs[i]!.privateKey).toString('base64')};
   });
   return {deployment,trust,approvals,keypairs};
@@ -58,6 +65,39 @@ test('modified evidence or signature is rejected',()=>{
     const approvals=f.approvals.map((a,i)=>i===0?{...a,...mutation}:a);
     assert.equal(evaluateRelease(f.deployment,approvals,f.trust,now).allowed,false);
   }
+});
+test('valid signatures cannot authorize release without the exact gate evidence bytes',()=>{
+  const f=fixture();
+  const {operations:_,...missing}=evidence;
+  for (const invalid of [undefined,missing,{...evidence,extra:Buffer.from('extra')},
+    {...evidence,operations:Buffer.from('Different evidence')},
+    {...evidence,operations:Buffer.alloc(0)},
+    {...evidence,operations:Buffer.alloc(maximumGateEvidenceBytes+1)},
+    {...evidence,operations:f.approvals.at(-1)!.evidenceDigest}]) {
+    assert.equal(verifyRelease(f.deployment,f.approvals,f.trust,now,invalid).financialEnabled,false);
+  }
+  assert.equal(verifyRelease({...f.deployment,mode:'production-read-only'},[],[],now).allowed,true);
+});
+test('release CLI checks the bytes read from disk before reporting a live result',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-fixture-'));
+  try {
+    const {deployment,approvals,trust}=fixture(Date.now());
+    const paths=[join(directory,'deployment.json'),join(directory,'approvals.json'),join(directory,'trust.json')];
+    await Promise.all([deployment,approvals,trust].map((item,i)=>writeFile(paths[i]!,JSON.stringify(item))));
+    await Promise.all(gates.map(gate=>writeFile(join(directory,`${gate}.manifest`),evidence[gate])));
+    const run=(...args:string[])=>spawnSync(process.execPath,[fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url)),...paths,...args],{encoding:'utf8'});
+    assert.equal(run().status,1);
+    const valid=run(directory);
+    assert.equal(valid.status,0,valid.stderr);
+    assert.equal(JSON.parse(valid.stdout).financialEnabled,true);
+    const legal=join(directory,'legal.manifest');
+    await writeFile(legal,Buffer.concat([evidence.legal,Buffer.from('\n')]));
+    const changed=run(directory);
+    assert.equal(changed.status,1);
+    assert.equal(JSON.parse(changed.stdout).financialEnabled,false);
+    await rm(legal);
+    assert.equal(run(directory).status,1);
+  } finally {await rm(directory,{recursive:true,force:true});}
 });
 test('expired approvals, future approvals, and invalid clock fail closed',()=>{
   const f=fixture();

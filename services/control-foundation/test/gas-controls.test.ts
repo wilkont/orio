@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash,generateKeyPairSync,randomUUID,sign } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { ControlLedger } from '../src/ledger.ts';
 import { GasControls, gasAccounts } from '../src/gas-controls.ts';
 import { quoteGas } from '../src/gas-policy.ts';
 import type { GasCost, GasQuote } from '../src/gas-policy.ts';
+import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base-final-fee.ts';
+import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
+import { gasDigest } from '../src/gas-policy.ts';
+import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
+import { baseGasQualificationApprovalBytes,stageLocalBaseGasQualificationCommand } from '../src/base-gas-close-preparation.ts';
 
 const rootUrl = new URL(process.env.ORIO_TEST_DATABASE_URL ?? 'about:blank');
 if (!['127.0.0.1', 'localhost'].includes(rootUrl.hostname) || rootUrl.pathname !== '/orio_test')
@@ -30,9 +35,10 @@ function cost(executionRef = 'eip155:84532:userop:one'): GasCost {
   return { operationId: 'call', executionRef, evidenceDigest: evidence, outcome: 'SUCCESS',
     executionWei: '100', l1DataWei: '20', otherNetworkWei: '5' };
 }
-async function fixture(run: (pool: Pool, ledger: ControlLedger, controls: GasControls) => Promise<void>, installBindings = true) {
+async function fixture(run: (pool: Pool, ledger: ControlLedger, controls: GasControls) => Promise<void>, installBindings = true, boundBase = false) {
   const root = new Pool({ connectionString: rootUrl.href });
-  const name = 'orio_test_gas_' + randomUUID().replaceAll('-', ''), runtime = name + '_rt';
+  const fixtureName = 'orio_test_gas_' + randomUUID().replaceAll('-', ''), runtime = fixtureName + '_rt';
+  const name = boundBase ? 'orio_base_gas_qualification' : fixtureName;
   const url = new URL(rootUrl); url.pathname = '/' + name;
   let pool: Pool | undefined, created = false;
   try {
@@ -43,7 +49,11 @@ async function fixture(run: (pool: Pool, ledger: ControlLedger, controls: GasCon
     await run(pool, new ControlLedger(pool), new GasControls(pool));
   } finally {
     if (pool) await pool.end();
-    if (created) { await root.query('DROP DATABASE ' + name); await root.query('DROP ROLE IF EXISTS ' + runtime); }
+    if (created) {
+      await root.query('DROP DATABASE ' + name);
+      if(boundBase)await root.query('DROP ROLE IF EXISTS orio_base_gas_closer');
+      await root.query('DROP ROLE IF EXISTS ' + runtime);
+    }
     await root.end();
   }
 }
@@ -52,8 +62,8 @@ async function fund(ledger: ControlLedger, q: GasQuote, userUnits = '1000', trea
   for (const account of [
     { id: accounts.prepaid, asset: q.paymentAsset, normalSide: 'credit' as const, allowNegative: false },
     { id: 'gas_cash_test', asset: q.paymentAsset, normalSide: 'debit' as const, allowNegative: false },
-    { id: accounts.ethAvailable, asset: 'native:84532:ETH', normalSide: 'debit' as const, allowNegative: false },
-    { id: 'gas_company_capital_test', asset: 'native:84532:ETH', normalSide: 'credit' as const, allowNegative: false },
+    { id: accounts.ethAvailable, asset: 'native:'+q.chainId+':ETH', normalSide: 'debit' as const, allowNegative: false },
+    { id: 'gas_company_capital_test', asset: 'native:'+q.chainId+':ETH', normalSide: 'credit' as const, allowNegative: false },
   ]) await ledger.createAccount(account);
   await ledger.post({ idempotencyKey: 'fund', externalRef: 'synthetic-gas-funding', description: 'Synthetic separate gas funding only', postings: [
     { accountId: accounts.prepaid, side: 'credit', units: userUnits }, { accountId: 'gas_cash_test', side: 'debit', units: userUnits },
@@ -79,6 +89,342 @@ test('gas reservation, actual ETH expense and refund commit once without monetar
   assert.equal(await balance(ledger, accounts.expense), '125'); assert.equal(await balance(ledger, accounts.reimbursement), '53');
   assert.equal((await ledger.balances()).some(item => /^(reserve|customer|company_fee|holder)/.test(item.id)), false);
   assert.deepEqual((await ledger.verify()).issues, []);
+}));
+
+test('Base wallet handoff binds one verified envelope to the committed hold and exact signing preparation',async()=>fixture(async(pool,ledger,controls)=>{
+ await pool.query(await readFile(new URL('../pending-migrations/030_base_wallet_admission_local.sql',import.meta.url),'utf8'));
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote;
+ const reservationId='0x'+'9'.repeat(64),permitDigest='0x'+'d'.repeat(64);
+ const prepared='eip155:8453:reservation:'+reservationId.slice(2);
+ const facts={chainId:'8453',transactionId:q.transactionId,operationId:input.operationId,
+  sender:q.ownerRef,quoteDigest:q.digest,authorizationDigest:evidence,callDigest:q.operations[0]!.callDigest,
+  permitDigest,reservationId,simulationDigest:'1'.repeat(64),signedEnvelopeDigest:'b'.repeat(64),
+  userOperationHash:input.operation.userOperationHash,blockHash:'0x'+'c'.repeat(64),blockNumber:'1',
+  blockTimestamp:String(Math.floor(Date.now()/1000)),requiredPrefundWei:'300',depositWei:'300'};
+ const bytes=(value=facts)=>Buffer.from(JSON.stringify({...value,digest:gasDigest(value),
+  status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',entryPointValidationVerified:false,
+  bundlerAdmissionVerified:false,submitted:false}));
+ const bind=(value=facts)=>{const data=bytes(value);return controls.bindBaseWalletExecutionRehearsal(data,createHash('sha256').update(data).digest('hex'));};
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await assert.rejects(bind(),/persisted signing preparation/);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,permitDigest);
+ await assert.rejects(bind({...facts,authorizationDigest:'e'.repeat(64)}),/committed gas reservation/);
+ await assert.rejects(bind({...facts,permitDigest:'0x'+'f'.repeat(64)}),/persisted signing preparation/);
+ await assert.rejects(bind({...facts,blockTimestamp:'1'}),/stale/);
+ const captured=(await ledger.verify()).head;
+ const result=await Promise.all([bind(),bind(),bind()]);
+ assert.deepEqual(result[0],result[1]);assert.deepEqual(result[0],result[2]);
+ assert.equal(result[0]!.executionRef,'eip155:8453:userop:'+facts.userOperationHash.slice(2));
+ assert.equal(result[0]!.broadcastAuthorized,false);
+ await assert.rejects(bind({...facts,signedEnvelopeDigest:'e'.repeat(64)}),/Conflicting/);
+ await assert.rejects(bind({...facts,blockHash:'0x'+'1'.repeat(64)}),/Conflicting/);
+ await assert.rejects(controls.bindBaseWalletExecutionRehearsal(bytes(),'0'.repeat(64)),/Untrusted/);
+ await assert.rejects(pool.query('TRUNCATE orio_gas.local_base_wallet_admissions'),/append-only/i);
+ for(const rel of ['local_base_wallet_admissions','execution_bindings'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+rel)).rows[0].n,'1');
+ assert.deepEqual((await ledger.verify()).head,captured);
+}));
+
+test('dedicated finalized Base evidence books expense and credits the refund atomically and only once',async()=>fixture(async(pool,ledger,controls)=>{
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote,a=gasAccounts(q);
+ const timestamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10;
+ const first=baseFeeSource('first',{time:timestamp}),second=baseFeeSource('second',{time:timestamp});
+ const prepared='eip155:8453:reservation:'+'9'.repeat(64);
+ const execution='eip155:8453:userop:'+input.operation.userOperationHash.slice(2);
+ const signed='b'.repeat(64),policy='c'.repeat(64);
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await controls.bindExecution(q.transactionId,input.operationId,prepared,execution,signed);
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,policy,signed),/persisted signing/);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,'0x'+'d'.repeat(64));
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,policy,'e'.repeat(64)),/persisted signing/);
+ await assert.rejects(controls.recordCost(q.transactionId,{...cost(execution),operationId:input.operationId}),/dedicated/);
+ await assert.rejects(controls.settle(q.transactionId,policy),/dedicated/);
+ const held=await ledger.verify();
+ await pool.query(`CREATE FUNCTION public.reject_rehearsal_close() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'tested closure failure'; END $$;
+  CREATE TRIGGER reject_rehearsal_close BEFORE INSERT ON orio_gas.closures FOR EACH ROW EXECUTE FUNCTION public.reject_rehearsal_close()`);
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,policy,signed),/tested closure failure/);
+ for(const relation of ['costs','closures'])assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'0');
+ assert.deepEqual((await ledger.verify()).head,held.head);
+ await pool.query('DROP TRIGGER reject_rehearsal_close ON orio_gas.closures');
+ const calls=await Promise.all([controls.rehearseBaseGasReceipt(first,second,input,policy,signed),
+  controls.rehearseBaseGasReceipt(first,second,input,policy,signed)]);
+ assert.deepEqual(calls[0],calls[1]);
+ assert.equal(calls[0]!.financialExecutionEnabled,false);
+ assert.equal(calls[0]!.closure.chargeUnits,'820');
+ assert.equal(calls[0]!.closure.refundUnits,'1520');
+ for(const relation of ['costs','closures'])assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'1');
+ assert.equal(await balance(ledger,a.prepaid),'9180');
+ assert.equal(await balance(ledger,a.reimbursement),'820');
+ assert.equal(await balance(ledger,a.ethHeld),'0');
+ assert.equal(await balance(ledger,a.ethAvailable),'9180');
+ const final=await ledger.verify();assert.equal(final.ok,true);assert.equal(final.head.sequence,'4');
+ await assert.rejects(controls.rehearseBaseGasReceipt(first,second,input,'f'.repeat(64),signed),/closure conflict/);
+ assert.deepEqual((await ledger.verify()).head,final.head);
+}));
+
+test('Base rehearsal rejects a nonlocal connection string before contacting RPC or PostgreSQL',async()=>{
+ const pool=new Pool({connectionString:'postgresql://postgres@database.invalid/orio_control'});
+ const source={sourceId:'never',async request(){throw Error('Unexpected provider request');}};
+ try{
+  await assert.rejects(new GasControls(pool).rehearseBaseGasReceipt(source,source,baseFeeInput(),'f'.repeat(64),'f'.repeat(64)),/disposable local/);
+ }finally{await pool.end();}
+});
+
+test('dedicated native recovery receipt books and refunds atomically without reusing a UserOperation or charging twice',async()=>fixture(async(pool,ledger,controls)=>{
+ const migration=await readFile(new URL('../pending-migrations/028_base_recovery_relay_local_receipts.sql',import.meta.url),'utf8');
+ await pool.query(migration);
+ await pool.query(await readFile(new URL('../pending-migrations/029_base_recovery_relay_local_prepare.sql',import.meta.url),'utf8'));
+ const account='0x'+'1'.repeat(40),payer='0x'+'2'.repeat(40),oldOwner='0x'+'3'.repeat(40),now=new Date().toISOString();
+ const q=quoteGas({...quote(),transactionId:`base-recovery:${account}:1`,ownerRef:payer,chainId:'8453',action:'OTHER',
+  paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',operations:[{
+   operationId:'finalize-recovery',callDigest:evidence,executionGasLimit:'100',maxFeePerGasWei:'2',
+   l1DataFeeCapWei:'30',otherNetworkFeeCapWei:'10'}]},now);
+ const gas=gasAccounts(q),a=authorization(q),archive='a'.repeat(64),policy='b'.repeat(64),tx='0x'+'c'.repeat(64);
+ const executionRef='eip155:8453:tx:'+tx;
+ const recovered={status:'FINALIZED_GUARDED_BASE_RECOVERY_RELAY_OBSERVED',chainId:'8453',account,transactionId:q.transactionId,
+  transactionHash:tx,authorizationDigest:a.authorizationDigest,quoteDigest:q.digest,submissionArchiveSha256:archive,
+  blockNumber:'100',blockHash:'0x'+'d'.repeat(64),timestamp:String(Math.ceil(Date.parse(now)/1000)),logIndex:'1',
+  previousOwner:oldOwner,currentOwner:payer,newRevision:'1',executionWei:'100',l1DataWei:'20',otherNetworkWei:'5',networkWei:'125',
+  cost:{...cost(executionRef),operationId:'finalize-recovery'},ledgerPosted:false,financialExecutionEnabled:false};
+ const close=(r:unknown=recovered,override?:string)=>{
+  const bytes=Buffer.from(JSON.stringify(r));
+  return controls.rehearseBaseRecoveryReceipt(bytes,override??createHash('sha256').update(bytes).digest('hex'),archive,policy);
+ };
+ await fund(ledger,q);
+ await controls.reserve(q,a);
+ const loadedHold=await controls.signingReservation(q.transactionId);
+ assert.equal(loadedHold.authorizationDigest,a.authorizationDigest);
+ assert.equal(loadedHold.quote.digest,q.digest);
+ assert.ok(BigInt(loadedHold.reserveReceipt.sequence)>0n);
+ await assert.rejects(close(recovered,'f'.repeat(64)),/Untrusted verified recovery/);
+ await assert.rejects(close(),/exact separate relay/);
+ await controls.prepare(q.transactionId,'finalize-recovery',executionRef,evidence);
+ await assert.rejects(close(),/exact separate relay/);
+ // This fixture isolates the post-receipt atomic boundary. The following
+ // test drives the ordinary staging and binding methods themselves.
+ await pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES($1,$2,1,$3,$3,$3,$4,$5)',
+  [q.transactionId,'0x'+'4'.repeat(40),evidence,'0x'+'a'.repeat(64),q.expiresAt]);
+ await pool.query('INSERT INTO orio_gas.local_recovery_submissions VALUES($1,$2,$3,$4,$4,$4)',
+  [q.transactionId,executionRef,archive,evidence]);
+ await assert.rejects(close({...recovered,currentOwner:'0x'+'e'.repeat(40)}),/committed reservation/);
+ await assert.rejects(close({...recovered,l1DataWei:'31',networkWei:'136',cost:{...recovered.cost,l1DataWei:'31'}}),/not collectible/);
+ const held=await ledger.verify();
+ await pool.query(`CREATE FUNCTION public.reject_local_recovery_close() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'tested recovery closure failure'; END $$;
+  CREATE TRIGGER reject_local_recovery_close BEFORE INSERT ON orio_gas.closures FOR EACH ROW EXECUTE FUNCTION public.reject_local_recovery_close()`);
+ await assert.rejects(close(),/tested recovery closure failure/);
+ for(const relation of ['local_recovery_receipts','costs','closures'])
+  assert.equal((await pool.query('SELECT count(*)::text AS count FROM orio_gas.'+relation)).rows[0].count,'0');
+ assert.deepEqual((await ledger.verify()).head,held.head);
+ await pool.query('DROP TRIGGER reject_local_recovery_close ON orio_gas.closures');
+ const [one,two]=await Promise.all([close(),close()]);
+ assert.deepEqual(one,two);
+ assert.equal(one.closure.chargeUnits,'53');
+ assert.equal(one.closure.refundUnits,'50');
+ assert.equal(await balance(ledger,gas.prepaid),'947');
+ assert.equal(await balance(ledger,gas.ethAvailable),'875');
+ assert.equal(await balance(ledger,gas.expense),'125');
+ assert.equal(await balance(ledger,gas.held),'0');
+ assert.equal(await balance(ledger,gas.ethHeld),'0');
+ assert.equal((await pool.query('SELECT count(*)::text AS count FROM orio_gas.local_recovery_receipts')).rows[0].count,'1');
+ assert.equal((await ledger.verify()).head.sequence,'4');
+ await assert.rejects(close({...recovered,logIndex:'2'}),/Conflicting retained/);
+}));
+
+test('native recovery draft durably fences one proposal and one relayer nonce before any signing',async()=>fixture(async(pool,ledger,controls)=>{
+ const migration=await readFile(new URL('../pending-migrations/029_base_recovery_relay_local_prepare.sql',import.meta.url),'utf8');
+ await pool.query(migration);
+ const recurring=quote(),payer='0x'+'2'.repeat(40),previousOwner='0x'+'3'.repeat(40),relayer='0x'+'4'.repeat(40);
+ const now=new Date().toISOString(),expiry=String(Math.floor(Date.parse(recurring.expiresAt)/1000));
+ const proposal='0x'+'8'.repeat(64),word=(v:string)=>BigInt(v).toString(16).padStart(64,'0');
+ const make=(account:string)=>{
+  const transactionId=`base-recovery:${account}:1`,data='0x3243adc2'+proposal.slice(2)+word('0')+word('1')+word(expiry)+word(relayer);
+  const action={chainId:'8453',account,previousOwner,relayer,proposal,ownerRevision:'0',recoveryNonce:'1',
+   readyAt:'1',payer,contractSetDigest:'b'.repeat(64),enrollmentDigest:'c'.repeat(64),
+   validUntil:expiry,target:account,value:'0',data};
+  const intent={...action,transactionId,operationId:'finalize-recovery',actionDigest:gasDigest(['ORIO-BASE-RECOVERY-RELAY/v1',action]),
+   callDigest:gasDigest(['ORIO-RECOVERY-FINALIZE-CALL/v1',account,'0',data])};
+  return {intent,q:quoteGas({...recurring,transactionId,ownerRef:payer,chainId:'8453',action:'OTHER',
+   actionDigest:intent.actionDigest,paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+   operations:[{...recurring.operations[0]!,operationId:intent.operationId,callDigest:intent.callDigest}]},now)};
+ };
+ const a=make('0x'+'1'.repeat(40)),b=make('0x'+'5'.repeat(40));
+ await fund(ledger,a.q);
+ await controls.reserve(a.q,authorization(a.q));
+ await controls.reserve(b.q,authorization(b.q));
+ const makeBody=async(v:typeof a)=>{
+  const held=await controls.signingReservation(v.q.transactionId);
+  return {intent:v.intent,quoteDigest:v.q.digest,authorizationDigest:held.authorizationDigest,reserveReceipt:held.reserveReceipt,
+   checkpoint:{blockNumber:'100',blockHash:'0x'+'d'.repeat(64),timestamp:String(Math.floor(Date.now()/1000))},
+   relayerNonce:'6',unsignedType2:'0x02aabb',signingDigest:'0x'+'6'.repeat(64),maximumNetworkWei:v.q.maximumNetworkWei};
+ };
+ const aa=await makeBody(a),bb=await makeBody(b);
+ const stage=(body:typeof aa,override?:string)=>{
+  const draft={status:'UNSIGNED_BASE_NATIVE_RECOVERY_RELAY_DRAFT',...body,
+   preparationDigest:gasDigest(['ORIO-BASE-RECOVERY-DRAFT/v1',body]),liveFeeEvidenceIsFinalized:false,
+   nonceLocked:false,persistedForSigning:false,signed:false,submitted:false,financialExecutionEnabled:false};
+  const bytes=Buffer.from(JSON.stringify(draft));
+  return controls.stageBaseRecoveryRelayRehearsal(bytes,override??createHash('sha256').update(bytes).digest('hex'));
+ };
+ await assert.rejects(stage(aa,'e'.repeat(64)),/Untrusted recovery signing draft/);
+ await assert.rejects(stage({...aa,reserveReceipt:{...aa.reserveReceipt,eventHash:'e'.repeat(64)}}),/committed reserve journal/);
+ const pending=await ledger.verify();
+ const [first,second]=await Promise.all([stage(aa),stage(aa)]);
+ assert.deepEqual(first,second);
+ assert.equal(first.signingAuthorized,false);
+ assert.equal(first.relayerNonce,'6');
+ await assert.rejects(stage({...aa,signingDigest:'0x'+'7'.repeat(64)}),/different immutable preparation/);
+ await assert.rejects(stage(bb),/different immutable preparation/);
+ await assert.rejects(controls.cancelUnsubmitted(a.q.transactionId),/Prepared native recovery/);
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_recovery_preparations')).rows[0].n,'1');
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.submissions')).rows[0].n,'0');
+ const proof={transactionId:first.transactionId,relayer:first.relayer,relayerNonce:first.relayerNonce,
+  preparationDigest:first.preparationDigest,draftSha256:first.draftSha256,signingDigest:first.signingDigest,
+  signedPayloadSha256:'7'.repeat(64),submissionArchiveSha256:'8'.repeat(64),transactionHash:'0x'+'9'.repeat(64),
+  quoteDigest:a.q.digest,authorizationDigest:aa.authorizationDigest};
+ const bind=(value=proof,override?:string)=>{
+  const report={status:'VERIFIED_BASE_NATIVE_RECOVERY_SUBMISSION',...value,
+   bindingDigest:gasDigest(['ORIO-BASE-RECOVERY-SUBMISSION/v1',value]),recorded:false,
+   broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+  const bytes=Buffer.from(JSON.stringify(report));
+  return controls.bindBaseRecoveryRelayRehearsal(bytes,override??createHash('sha256').update(bytes).digest('hex'));
+ };
+ await assert.rejects(bind(proof,'e'.repeat(64)),/Untrusted recovery submission report/);
+ await assert.rejects(bind({...proof,signingDigest:'0x'+'5'.repeat(64)}),/exact open preparation/);
+ const [one,two]=await Promise.all([bind(),bind()]);
+ assert.deepEqual(one,two);
+ assert.equal(one.broadcastAuthorized,false);
+ assert.equal(one.executionRef,'eip155:8453:tx:'+proof.transactionHash);
+ await assert.rejects(bind({...proof,submissionArchiveSha256:'6'.repeat(64)}),/Conflicting immutable/);
+ for(const relation of ['submissions','local_recovery_submissions'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'1');
+ assert.deepEqual((await ledger.verify()).head,pending.head);
+}));
+
+test('failed native recovery refunds the full customer hold and spends only company ETH',async()=>fixture(async(pool,ledger,controls)=>{
+ for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql'])
+  await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
+ const account='0x'+'1'.repeat(40),payer='0x'+'2'.repeat(40),time=new Date().toISOString();
+ const q=quoteGas({...quote(),transactionId:`base-recovery:${account}:1`,ownerRef:payer,chainId:'8453',action:'OTHER',
+  paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',operations:[{
+   operationId:'finalize-recovery',callDigest:evidence,executionGasLimit:'100',maxFeePerGasWei:'2',
+   l1DataFeeCapWei:'30',otherNetworkFeeCapWei:'10'}]},time);
+ const gas=gasAccounts(q),a=authorization(q),archive='a'.repeat(64),policy='b'.repeat(64),tx='0x'+'c'.repeat(64);
+ const ref='eip155:8453:tx:'+tx;
+ const failure={status:'FINALIZED_GUARDED_BASE_RECOVERY_FAILURE_OBSERVED',chainId:'8453',account,payer,
+  transactionId:q.transactionId,transactionHash:tx,authorizationDigest:a.authorizationDigest,quoteDigest:q.digest,
+  submissionArchiveSha256:archive,blockNumber:'100',blockHash:'0x'+'d'.repeat(64),
+  timestamp:String(Math.floor(Date.parse(q.expiresAt)/1000)),outsideQuoteDeadline:true,outsideQuotedFees:true,
+  executionWei:'200',l1DataWei:'50',otherNetworkWei:'5',networkWei:'255',customerChargeAllowed:false,
+  cost:{...cost(ref),operationId:'finalize-recovery',outcome:'REVERT',executionWei:'200',l1DataWei:'50'},
+  ledgerPosted:false,financialExecutionEnabled:false};
+ const close=(value:unknown=failure)=>{
+  const bytes=Buffer.from(JSON.stringify(value));
+  return controls.rehearseFailedBaseRecoveryReceipt(bytes,createHash('sha256').update(bytes).digest('hex'),archive,policy);
+ };
+ await fund(ledger,q,'1000','250');
+ await controls.reserve(q,a);
+ await assert.rejects(close(),/exact recorded native relay/);
+ await controls.prepare(q.transactionId,'finalize-recovery',ref,evidence);
+ await pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES($1,$2,1,$3,$3,$3,$4,$5)',
+  [q.transactionId,'0x'+'4'.repeat(40),evidence,'0x'+'a'.repeat(64),q.expiresAt]);
+ await pool.query('INSERT INTO orio_gas.local_recovery_submissions VALUES($1,$2,$3,$4,$4,$4)',
+  [q.transactionId,ref,archive,evidence]);
+ await assert.rejects(close({...failure,customerChargeAllowed:true}),/nonbillable finalized/);
+ await assert.rejects(close({...failure,outsideQuotedFees:false}),/Invalid company recovery expense/);
+ const before=await ledger.verify();
+ await assert.rejects(close(),/negative|insufficient/i);
+ assert.deepEqual((await ledger.verify()).head,before.head);
+ for(const relation of ['local_recovery_receipts','costs','closures'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'0');
+ await ledger.post({idempotencyKey:'failed_recovery_company_fixture',externalRef:'fixture-extra-company-eth',
+  description:'Synthetic replenishment of company gas only',postings:[
+   {accountId:gas.ethAvailable,side:'debit',units:'750'},
+   {accountId:'gas_company_capital_test',side:'credit',units:'750'}]});
+ const [one,two]=await Promise.all([close(),close()]);
+ assert.deepEqual(one,two);
+ assert.deepEqual(one,{status:'FAILED_RECOVERY_COMPANY_EXPENSE',actualNetworkWei:'255',
+  chargeUnits:'0',refundUnits:q.maximumPaymentUnits,customerCharged:false});
+ assert.equal(await balance(ledger,gas.prepaid),'1000');
+ assert.equal(await balance(ledger,gas.reimbursement),'0');
+ assert.equal(await balance(ledger,gas.held),'0');
+ assert.equal(await balance(ledger,gas.ethHeld),'0');
+ assert.equal(await balance(ledger,gas.ethAvailable),'745');
+ assert.equal(await balance(ledger,gas.expense),'255');
+ for(const relation of ['local_recovery_receipts','costs','closures'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'1');
+ assert.equal((await ledger.verify()).ok,true);
+}));
+
+test('disposable Base gas closer gives a bound worker exactly one idempotent closure with no table privileges',async()=>fixture(async(pool,ledger,controls)=>{
+ const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
+ await pool.query(source);
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote,a=gasAccounts(q);
+ const stamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10,policy='c'.repeat(64),signed='b'.repeat(64);
+ const proof=await previewFinalizedBaseGas(baseFeeSource('one',{time:stamp}),baseFeeSource('two',{time:stamp}),input);
+ const prepared='eip155:8453:reservation:'+'9'.repeat(64);
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,'0x'+'d'.repeat(64));
+ await controls.bindExecution(q.transactionId,input.operationId,prepared,proof.cost.executionRef,signed);
+ const password='fixture-'+randomUUID(),roles=['orio_base_gas_worker','orio_base_gas_unbound_fixture'] as const;
+ const root=new Pool({connectionString:rootUrl.href}),workers:Pool[]=[];
+ try{
+  for(const role of roles){
+   await root.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'; GRANT orio_base_gas_closer TO ${role}`);
+   const url=new URL(rootUrl);url.pathname='/orio_base_gas_qualification';url.username=role;url.password=password;
+   workers.push(new Pool({connectionString:url.href}));
+  }
+  const [bound,unbound]=workers;
+  for(const worker of [bound!,unbound!])for(const sql of [
+   'SELECT * FROM orio_gas.reservations','SELECT * FROM orio_gas.base_close_commands','SELECT * FROM orio_gas.costs',
+   "INSERT INTO orio_gas.costs VALUES('unrelated','unrelated','{}',NULL)",
+   "SELECT orio_ledger.create_account('foreign','USD','debit',false)",
+  ])await assert.rejects(worker.query(sql),/permission denied/);
+  await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
+  const keys=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(keys.publicKey.export({type:'spki',format:'pem'}));
+  const trust={publicKeyPem,expectedTrustSha256:createHash('sha256').update(publicKeyPem).digest('hex'),expectedCodeSha256:'6'.repeat(64)};
+  const issuedAt=Date.now(),body={transactionId:q.transactionId,operationId:input.operationId,executionRef:proof.cost.executionRef,
+   quoteDigest:q.digest,evidenceDigest:proof.cost.evidenceDigest,signedPayloadDigest:signed,policyDigest:policy,
+   codeSha256:trust.expectedCodeSha256,issuedAt,expiresAt:issuedAt+60_000};
+  const approve=(details:typeof body)=>({...details,signature:sign(null,baseGasQualificationApprovalBytes(details),keys.privateKey).toString('base64')});
+  const first=baseFeeSource('one',{time:stamp}),second=baseFeeSource('two',{time:stamp});
+  const stage=(approved=approve(body))=>stageLocalBaseGasQualificationCommand(pool,first,second,input,approved,trust);
+  await assert.rejects(stage({...approve(body),evidenceDigest:'5'.repeat(64)}),/signature/);
+  await assert.rejects(stage(approve({...body,signedPayloadDigest:'7'.repeat(64)})),/binding missing/);
+  const assigned=await stage();
+  assert.deepEqual(await stage(),assigned);
+  assert.equal((await pool.query('SELECT approval_digest FROM orio_gas.base_close_commands')).rows[0].approval_digest,assigned.approvalDigest);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.closures')).rowCount,0);
+  await assert.rejects(stage(approve({...body,policyDigest:'8'.repeat(64)})),/Conflicting previously staged/);
+  await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
+  const command="SELECT orio_gas.apply_bound_base_close() AS result";
+  const same=await Promise.all([bound!.query(command),bound!.query(command)]);
+  assert.deepEqual(same[0]!.rows[0].result,{...proof.projection,status:'SETTLED'});
+  assert.deepEqual(same[0]!.rows,same[1]!.rows);
+  const entry=createBaseGasCloseHandler(()=>bound!.connect());
+  assert.deepEqual(await entry({action:'close-bound-qualification'}),{ok:true,scope:'DISPOSABLE_BASE_GAS_QUALIFICATION',
+   closureDigest:gasDigest(same[0]!.rows[0].result),financialExecutionEnabled:false});
+  assert.equal(await balance(ledger,a.prepaid),'9180');assert.equal(await balance(ledger,a.ethAvailable),'9180');
+  assert.equal((await ledger.verify()).head.sequence,'4');assert.equal((await ledger.verify()).ok,true);
+ }finally{
+  for(const worker of workers)await worker.end();
+  for(const role of roles)await root.query('DROP ROLE IF EXISTS '+role);
+  await root.end();
+ }
+},true,true));
+
+test('Base gas closer migration refuses installation outside the explicitly named qualification database',async()=>fixture(async pool=>{
+ const sql=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
+ await assert.rejects(pool.query(sql),/requires its disposable/);
+ await pool.query('ROLLBACK');
+ assert.equal((await pool.query("SELECT to_regprocedure('orio_gas.apply_bound_base_close()') AS routine")).rows[0].routine,null);
 }));
 test('insufficient company ETH or user gas prepayment rolls back the entire reservation', async () => {
   for (const [user, eth] of [['102', '1000'], ['1000', '239']]) await fixture(async (pool, ledger, controls) => {

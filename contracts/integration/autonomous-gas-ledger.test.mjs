@@ -97,6 +97,17 @@ test('all autonomous wallet phases collect bounded user gas and refund unused es
   assert.equal((await ledger.verify()).ok,true);assert.equal((await pool.query('SELECT count(*) FROM orio_gas.reservations')).rows[0].count,'5');
   // Synthetic block anchors and zero L1 charges are VM evidence, not live Base fee/finality qualification.
  }finally{
-  if(pool)await pool.end();if(created)await root.query('DROP DATABASE '+name+' WITH (FORCE)');await root.query('DROP ROLE IF EXISTS '+runtime);await root.end();
+  try {
+   if(pool)await pool.end();
+   if(created)for(let attempt=0;;attempt++){
+    try{await root.query('DROP DATABASE '+name);break;}
+    catch(error){
+     if(error?.code!=='55006'||attempt===4)throw error;
+     // pg-pool can resolve end before its idle sockets have fully disconnected.
+     await new Promise(resolve=>setTimeout(resolve,100));
+    }
+   }
+   await root.query('DROP ROLE IF EXISTS '+runtime);
+  }finally{await root.end();}
  }
 });

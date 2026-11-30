@@ -7,13 +7,18 @@ permissions:
   contents: read
 concurrency:
   group: qualification-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep one running evidence run for the long-lived autonomous qualification PR.
+  # The newest pending commit still replaces an older pending candidate.
+  cancel-in-progress: ${{ github.event_name != 'pull_request' || github.head_ref != 'codex/autonomous-qualification-bootstrap' }}
 jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # The historical Sepolia approval test recompiles its exact committed sources.
+          fetch-depth: 0
       - run: bash -n infrastructure/aws/build-hosted-audit-inputs.sh
       - run: bash -n infrastructure/aws/build-sql-qualification-inputs.sh
       - run: bash -n infrastructure/aws/build-valuation-journal-qualification-inputs.sh
@@ -44,11 +49,17 @@ jobs:
           ORIO_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       - run: node scripts/qualify-valuation-worker-package.mjs
         working-directory: contracts
+      - run: npm run qualification:autonomous -- "$RUNNER_TEMP/orio-autonomous-inventory.json"
+        working-directory: contracts
+      - run: node scripts/build-base-gas.mjs "$RUNNER_TEMP/orio-base-gas-artifacts.json"
+        working-directory: contracts
       - run: node scripts/build-metadata-lambda.mjs /tmp/orio-metadata-qualification.zip
         working-directory: services/control-foundation
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-valuation-journal-qualification.zip
         working-directory: services/control-foundation
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-autonomous-import-qualification.zip --autonomous-import
+        working-directory: services/control-foundation
+      - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-gas-close-qualification.zip --base-gas-close
         working-directory: services/control-foundation
       - run: >-
           node --input-type=module -e
@@ -61,6 +72,8 @@ jobs:
         working-directory: contracts
       - run: npm run test:provider-session
         working-directory: services/control-foundation
+      - run: node --test test/autonomous-replay-qualification.test.ts test/runtime-contract-evidence.test.ts test/base-launch-preflight.test.ts test/base-settlement-observer.test.ts test/base-network-fees.test.ts test/base-gas-reconciliation.test.ts test/base-gas-close-runtime.test.ts test/base-gas-close-preparation.test.ts
+        working-directory: services/control-foundation
       - run: npm run test:local
         working-directory: services/control-foundation
       - run: npm test
@@ -69,3 +82,5 @@ jobs:
         working-directory: services/control-foundation
       - run: python3 -m unittest discover -p 'test_*.py'
         working-directory: packages/monetary-reference
+      - run: python3 -m unittest discover -p 'test_*.py'
+        working-directory: infrastructure/aws

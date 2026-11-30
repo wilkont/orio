@@ -1,0 +1,63 @@
+import { constants } from 'node:fs';
+import { open, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { prepareBaseActivation } from '../src/base-launch-preflight.ts';
+import type { BaseTimelockDraftRequest } from '../src/base-launch-preflight.ts';
+import { HttpsBaseLaunchReader, parseRpcHeaders } from '../src/chain-rpc.ts';
+import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
+import { maximumRuntimeManifestBytes } from '../src/runtime-contract-evidence.ts';
+import { baseLegalFiles } from '../src/base-launch-legal.ts';
+import type { BaseLaunchLegalDocuments } from '../src/base-launch-legal.ts';
+import {baseProviderFiles} from '../src/base-launch-providers.ts';
+import type {BaseProviderDocuments} from '../src/base-launch-providers.ts';
+
+const [bundle,trustDigest,output,stage,expectedOperationId]=process.argv.slice(2);
+const timelock:BaseTimelockDraftRequest|undefined=stage==='--schedule'&&process.argv.length===6?{stage:'schedule'}:
+  stage==='--execute'&&process.argv.length===7&&expectedOperationId?{stage:'execute',expectedOperationId}:undefined;
+if ((process.argv.length!==5&&!timelock)||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(trustDigest)||!output?.endsWith('.json')) {
+  console.error('Usage: node scripts/prepare-base-activation.ts private-release-bundle expected-trust-sha256 new-draft.json [--schedule | --execute reviewed-operation-id]');
+  process.exitCode=2;
+} else {
+  try {
+    const load=async(name:string,max=maximumGateEvidenceBytes)=>{
+      const fd=await open(join(bundle,name),constants.O_RDONLY|(constants.O_NONBLOCK??0));
+      try {
+        const stat=await fd.stat();
+        if (!stat.isFile()||stat.size<=0||stat.size>max) throw Error('Invalid release bundle file');
+        const data=Buffer.alloc(stat.size+1);
+        let offset=0;
+        while (offset<data.length) {
+          const {bytesRead}=await fd.read(data,offset,data.length-offset,offset);
+          if (!bytesRead) break;
+          offset+=bytesRead;
+        }
+        if (offset!==stat.size) throw Error('Release bundle file changed during read');
+        return data.subarray(0,offset);
+      } finally {await fd.close();}
+    };
+    const parse=async(name:string)=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await load(name)));
+    const reader=(slot:'FIRST'|'SECOND')=>{
+      const endpoint=process.env[`ORIO_RUNTIME_RPC_${slot}`];
+      if (!endpoint) throw Error('Missing runtime provider');
+      const sourceId=new URL(endpoint).hostname;
+      const headers=parseRpcHeaders(process.env[`ORIO_RUNTIME_RPC_${slot}_HEADERS`]);
+      return new HttpsBaseLaunchReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
+    };
+    const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries,documents,providerDocuments]=await Promise.all([
+      parse('deployment.json'),parse('approvals.json'),load('trust-registry.json'),
+      load('runtime-contracts.json',maximumRuntimeManifestBytes),
+      Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),
+      Promise.all(Object.entries(baseLegalFiles).map(async ([role,name])=>[role,await load(name)] as const)),
+      Promise.all(Object.entries(baseProviderFiles).map(async ([role,name])=>[role,await load(name)] as const)),
+    ]);
+    const result=await prepareBaseActivation({deployment,approvals,trustRegistryBytes,expectedTrustDigest:trustDigest,
+      runtimeManifest,gateEvidence:Object.fromEntries(entries),legalDocuments:Object.fromEntries(documents) as BaseLaunchLegalDocuments,
+      providerDocuments:Object.fromEntries(providerDocuments) as BaseProviderDocuments,
+      first:reader('FIRST'),second:reader('SECOND'),...(timelock?{timelock}:{})});
+    await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
+    console.log('Wrote unsigned Base activation draft. No action signed, scheduled or submitted.');
+  } catch {
+    console.error('No activation draft created: verify exact approvals, legal and price provider attachments, pinned trust, deployed state and deadline.');
+    process.exitCode=1;
+  }
+}

@@ -9,8 +9,9 @@ const root=fileURLToPath(new URL('../',import.meta.url));
 const output=resolve(process.argv[2]??'');
 if(!process.argv[2]||!output.endsWith('.zip'))throw new Error('Supply an explicit output ZIP filename');
 const importer=process.argv[3]==='--autonomous-import';
-if(process.argv.length>4||(process.argv[3]&&!importer))throw new Error('Invalid package selection');
-const entry=importer?'autonomous-import-lambda-entry':'valuation-journal-lambda-entry';
+const gasCloser=process.argv[3]==='--base-gas-close';
+if(process.argv.length>4||(process.argv[3]&&!importer&&!gasCloser))throw new Error('Invalid package selection');
+const entry=gasCloser?'base-gas-close-lambda-entry':importer?'autonomous-import-lambda-entry':'valuation-journal-lambda-entry';
 const build=await mkdtemp(join(tmpdir(),'orio-valuation-journal-build-'));
 const sha=b=>createHash('sha256').update(b).digest('hex');
 try{
@@ -30,7 +31,9 @@ try{
  execFileSync(process.execPath,[npmCli,'ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/','--userconfig='+userConfig,'--globalconfig='+globalConfig],{cwd:stage,stdio:'inherit'});
  // Import the actual compiled entry with pinned CA and production-only modules.
  // Rejected routes cannot reach token generation, AWS or the database.
- const env=importer?{
+ const env=gasCloser?{AWS_REGION:'us-east-1',AWS_LAMBDA_FUNCTION_NAME:'orio-base-gas-close-q1',ORIO_GAS_CLOSE_MODE:'SCOPED_BASE_GAS_QUALIFICATION_IAM',
+  ORIO_DATABASE_HOST:'orio-base-gas-close-q1.abc123.us-east-1.rds.amazonaws.com',
+  ORIO_DATABASE_NAME:'orio_base_gas_qualification',ORIO_DATABASE_USER:'orio_base_gas_worker'}:importer?{
   AWS_REGION:'us-east-1',ORIO_AUTONOMOUS_MODE:'SCOPED_SEPOLIA_IAM',
   ORIO_DATABASE_HOST:'orio-autonomous-qualification-example.abc123.us-east-1.rds.amazonaws.com',
   ORIO_DATABASE_NAME:'orio_control_qualification',ORIO_DATABASE_USER:'orio_autonomous_worker',
@@ -43,6 +46,9 @@ try{
  const zip=`import os,sys,zipfile\nroot,out=sys.argv[1:]\nwith zipfile.ZipFile(out,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:\n for base,dirs,files in os.walk(root):\n  dirs.sort()\n  for name in sorted(files):\n   path=os.path.join(base,name)\n   if os.path.islink(path): raise RuntimeError('Symlink in artifact')\n   info=zipfile.ZipInfo(os.path.relpath(path,root).replace(os.sep,'/'),(2026,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;info.external_attr=0o100644<<16\n   with open(path,'rb') as f:z.writestr(info,f.read())\n`;
  execFileSync(process.platform==='win32'?'python':'python3',['-c',zip,stage,output],{stdio:'inherit'});
  const bytes=await readFile(output);
- const receipt={kind:importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,handler:'src/'+entry+'.handler',runtime:'nodejs24.x',databaseAuthority:importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',financialExecutionEnabled:false,lockSha256:sha(await readFile(join(stage,'package-lock.json')))};
+ const receipt={kind:gasCloser?'ORIO_BASE_GAS_CLOSE_LAMBDA_BUILD':importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',
+  sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,handler:'src/'+entry+'.handler',
+  runtime:'nodejs24.x',databaseAuthority:gasCloser?'ONE_BOUND_QUALIFICATION_FUNCTION':importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',
+  financialExecutionEnabled:false,lockSha256:sha(await readFile(join(stage,'package-lock.json')))};
  await writeFile(output+'.json',JSON.stringify(receipt,null,2)+'\n');console.log(JSON.stringify(receipt));
 }finally{await rm(build,{recursive:true,force:true});}
