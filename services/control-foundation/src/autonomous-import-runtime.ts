@@ -3,7 +3,7 @@ import {Signer} from '@aws-sdk/rds-signer';
 import {Pool} from 'pg';
 import {AutonomousImportWorker} from './autonomous-import-worker.ts';
 import {AutonomousSettlement} from './autonomous-settlement.ts';
-import {HttpsAutonomousReader} from './chain-rpc.ts';
+import {HttpsAutonomousReader,QualificationRpcUnavailable} from './chain-rpc.ts';
 import {chainHash,chainObject,chainQuantity,ChainFinalityPending} from './chain-evidence.ts';
 import {autonomousConfiguration} from './finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from './finalized-autonomous.ts';
@@ -62,7 +62,7 @@ export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker
       // Never pass the next monetary activity or continue on unavailable finality.
       if(step.state!=='EMPTY_ADVANCED')break;
      }catch(error){
-      if(steps.length&&error instanceof ChainFinalityPending)break;
+      if(steps.length&&(error instanceof ChainFinalityPending||error instanceof QualificationRpcUnavailable))break;
       throw error;
      }
     }
@@ -71,7 +71,7 @@ export function createAutonomousImportHandler(worker:Pick<AutonomousImportWorker
    }
    throw Error('Invalid importer invocation');
   } catch (error) {
-   if(error instanceof ChainFinalityPending)
+   if(error instanceof ChainFinalityPending||error instanceof QualificationRpcUnavailable)
     return {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED',retryable:true};
    // Provider endpoints and postgres diagnostics can contain private details.
    return {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'};
@@ -99,14 +99,14 @@ export function qualificationImportConfiguration(env:Readonly<Record<string,stri
 
 export function createQualificationAutonomousImporter(env:Readonly<Record<string,string|undefined>>,ca:Uint8Array){
  const {host,deployment,endpoints}=qualificationImportConfiguration(env,ca);
- const first=observedReader(new HttpsAutonomousReader({sourceId:'first',endpoint:endpoints[0].href}),'rpc_first');
- const second=observedReader(new HttpsAutonomousReader({sourceId:'second',endpoint:endpoints[1].href}),'rpc_second');
+ const first=observedReader(new HttpsAutonomousReader({sourceId:'first',endpoint:endpoints[0].href},fetch,true),'rpc_first');
+ const second=observedReader(new HttpsAutonomousReader({sourceId:'second',endpoint:endpoints[1].href},fetch,true),'rpc_second');
  const signer=new Signer({hostname:host,port:5432,username:autonomousWorkerLogin,region});
  const pool=new Pool({host,port:5432,database,user:autonomousWorkerLogin,
   password:()=>observeQualificationDependency('db_iam_token',()=>signer.getAuthToken()),max:1,
   ssl:{ca:Buffer.from(ca).toString('utf8'),rejectUnauthorized:true},
-  idleTimeoutMillis:30_000,connectionTimeoutMillis:5_000,query_timeout:10_000,
-  options:'-c search_path=pg_catalog -c statement_timeout=5000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=40000'});
+  idleTimeoutMillis:10_000,connectionTimeoutMillis:12_000,query_timeout:10_000,
+  options:'-c search_path=pg_catalog -c statement_timeout=5000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=40000 -c idle_session_timeout=20000'});
  pool.on('error',()=>console.error('Qualification importer database connection unavailable'));
  const target=new AutonomousSettlement(pool,first,second,deployment,'scoped');
  const cursor=()=>observeQualificationDependency('db_cursor',()=>target.cursor());

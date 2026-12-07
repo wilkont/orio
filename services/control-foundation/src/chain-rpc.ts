@@ -1,5 +1,6 @@
 import type { ChainReader } from './finalized-transfer.ts';
 import type { AutonomousReader } from './finalized-autonomous.ts';
+import {setTimeout as delay} from 'node:timers/promises';
 
 type Method = Parameters<ChainReader['request']>[0];
 type BundlerMethod = 'eth_chainId' | 'eth_supportedEntryPoints';
@@ -26,6 +27,21 @@ export interface ChainRpcConfiguration {
   headers?: Record<string, string>;
 }
 
+export class QualificationRpcUnavailable extends Error {
+  constructor(){super('Qualification RPC temporarily unavailable');}
+}
+
+class TemporaryRpcResponse extends Error {
+  readonly waitMs:number;
+  constructor(waitMs=0){super('Temporary RPC response');this.waitMs=waitMs;}
+}
+
+function retryDelay(header:string|null):number {
+  if(header===null)return 0;
+  const value=/^\d+$/.test(header)?Number(header)*1000:Date.parse(header)-Date.now();
+  return Number.isNaN(value)?0:Math.max(0,value);
+}
+
 /** Trusted deployment configuration only. No customer-controlled URLs or headers. */
 class ReadOnlyHttpsRpc {
   readonly sourceId: string;
@@ -33,8 +49,11 @@ class ReadOnlyHttpsRpc {
   private readonly headers: Headers;
   private readonly timeoutMs: number;
   private readonly fetch: typeof fetch;
+  private readonly qualification:boolean;
+  private nextRequestAt=0;
 
-  constructor(configuration: ChainRpcConfiguration, fetchImplementation: typeof fetch = fetch) {
+  constructor(configuration: ChainRpcConfiguration, fetchImplementation: typeof fetch = fetch, qualification=false) {
+    this.qualification=qualification;
     this.sourceId = configuration.sourceId;
     if (!this.sourceId || this.sourceId.trim() !== this.sourceId || this.sourceId.length > 128)
       throw new Error('Invalid chain source identity');
@@ -97,13 +116,45 @@ class ReadOnlyHttpsRpc {
     const scopedLogs=method==='eth_getLogs'&&params.length===1&&scopedSearch&&params[0]===scopedSearch;
     if (!chainId && !receipt && !block && !supported && !code && !call && !logs && !nonce && !transaction && !implementation && !balance&&!simulated&&!scopedLogs)
       throw new Error('Unsupported read-only chain RPC request');
-    try {
-      const response = await this.fetch(this.endpoint, {
-        method: 'POST', headers: this.headers, redirect: 'error',
-        signal: AbortSignal.timeout(this.timeoutMs),
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      });
-      if (!response.ok || !response.body) throw new Error('Invalid RPC response');
+    const body=JSON.stringify({jsonrpc:'2.0',id:1,method,params});
+    for(let attempt=0;;attempt++){
+      try{
+        if(this.qualification){
+          const now=performance.now(),start=Math.max(now,this.nextRequestAt);
+          this.nextRequestAt=start+250;
+          if(start>now)await delay(start-now);
+        }
+        return await this.exchange(body);
+      }catch(error){
+        if(this.qualification&&error instanceof TemporaryRpcResponse&&error.waitMs<=2000){
+          if(attempt===2)throw new QualificationRpcUnavailable();
+          await delay(Math.max(error.waitMs,250*2**attempt));
+          continue;
+        }
+        // Provider errors can contain authenticated URLs, headers and response bodies.
+        throw new Error('Chain RPC request failed');
+      }
+    }
+  }
+
+  private async exchange(body:string):Promise<unknown>{
+      const signal=AbortSignal.timeout(this.timeoutMs);
+      let response:Response;
+      try{
+        response=await this.fetch(this.endpoint,{method:'POST',headers:this.headers,redirect:'error',signal,body});
+      }catch(error){
+        const code=error instanceof Error&&error.cause&&typeof error.cause==='object'&&Reflect.get(error.cause,'code');
+        if(signal.aborted||['ECONNRESET','EPIPE','ETIMEDOUT','EAI_AGAIN','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT'].includes(String(code)))
+          throw new TemporaryRpcResponse();
+        throw error;
+      }
+      if(!response.ok){
+        const wait=retryDelay(response.headers.get('Retry-After'));
+        await response.body?.cancel();
+        if([408,429,500,502,503,504].includes(response.status))throw new TemporaryRpcResponse(wait);
+        throw Error('Invalid RPC response');
+      }
+      if(!response.body)throw Error('Invalid RPC response');
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let length = 0;
@@ -118,19 +169,22 @@ class ReadOnlyHttpsRpc {
           }
           chunks.push(chunk.value);
         }
+      } catch(error){
+        if(signal.aborted)throw new TemporaryRpcResponse();
+        throw error;
       } finally { reader.releaseLock(); }
       const value: unknown = JSON.parse(Buffer.concat(chunks, length).toString('utf8'));
       if (value === null || typeof value !== 'object' || Array.isArray(value))
         throw new Error('Invalid RPC response envelope');
       const envelope = value as Record<string, unknown>;
+      const rpcError=envelope.error as {code?:unknown;message?:unknown}|undefined;
+      if(envelope.jsonrpc==='2.0'&&envelope.id===1&&!Object.hasOwn(envelope,'result')&&
+        (rpcError?.code===429||rpcError?.code===-32005&&typeof rpcError.message==='string'&&
+          /\brate limit|too many requests|request rate\b/i.test(rpcError.message)))throw new TemporaryRpcResponse();
       if (envelope.jsonrpc !== '2.0' || envelope.id !== 1 ||
           Object.hasOwn(envelope, 'error') || !Object.hasOwn(envelope, 'result'))
         throw new Error('Invalid RPC response envelope');
       return envelope.result;
-    } catch {
-      // Provider errors can contain authenticated URLs, headers and response bodies.
-      throw new Error('Chain RPC request failed');
-    }
   }
 }
 
@@ -267,8 +321,8 @@ export class HttpsPythUpdateFeeReader implements ReserveReader{
 /** Bounded finalized-history reader. Existing readers retain their narrower allowlists. */
 export class HttpsAutonomousReader implements AutonomousReader {
  readonly sourceId:string;private readonly transport:ReadOnlyHttpsRpc;
- constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
-  this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.transport.sourceId;
+ constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch,qualification=false){
+  this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation,qualification);this.sourceId=this.transport.sourceId;
  }
  async request(method:AutonomousMethod,params:unknown[]):Promise<unknown>{
   if(!['eth_chainId','eth_getTransactionReceipt','eth_getBlockByNumber','eth_getLogs'].includes(method))throw Error('Unsupported autonomous read request');

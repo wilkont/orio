@@ -4,6 +4,7 @@ import {AutonomousImportWorker} from '../src/autonomous-import-worker.ts';
 import type {AutonomousImportTarget} from '../src/autonomous-import-worker.ts';
 import {createAutonomousImportHandler,observeQualificationDependency} from '../src/autonomous-import-runtime.ts';
 import {ChainFinalityPending} from '../src/chain-evidence.ts';
+import {QualificationRpcUnavailable} from '../src/chain-rpc.ts';
 import {autonomousTopics} from '../src/finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from '../src/finalized-autonomous.ts';
 import {isQualificationSettlementDeployment,qualificationSettlement} from '../src/autonomous-replay-fixture.ts';
@@ -90,15 +91,15 @@ test('fixed qualification batch is bounded, checks remaining time and stops at t
  assert.deepEqual(await financial(action,ctx),{ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:[{state:'CLAIM_IMPORTED',throughBlock:'1'}]}});
  assert.equal(events,1);
 });
-test('batch returns known committed quiet steps on explicit pending finality, but not unknown outcomes',async()=>{
+test('batch preserves committed quiet steps across recoverable reads and rejects unknown outcomes',async()=>{
  const action={action:'replay-batch'},ctx={getRemainingTimeInMillis:()=>90_000};
- for(const pending of [true,false]){
+ for(const failure of [new ChainFinalityPending('pending'),new QualificationRpcUnavailable(),Error('unknown')]){
   let calls=0;
   const handler=createAutonomousImportHandler({step:async()=>{
    if(++calls===1)return {state:'EMPTY_ADVANCED',throughBlock:'2'};
-   throw pending?new ChainFinalityPending('pending'):Error('unknown');
+   throw failure;
   }},undefined,undefined,true);
-  assert.deepEqual(await handler(action,ctx),pending?
+  assert.deepEqual(await handler(action,ctx),failure.message!=='unknown'?
    {ok:true,result:{state:'BOUNDED_REPLAY_BATCH',steps:[{state:'EMPTY_ADVANCED',throughBlock:'2'}]}}:
    {ok:false,error:'AUTONOMOUS_IMPORT_REJECTED'});
   assert.equal(calls,2);
