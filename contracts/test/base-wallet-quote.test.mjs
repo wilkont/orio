@@ -258,7 +258,7 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(ready.bundlerAdmissionVerified,false);
  const bundler={sourceId:'bundler',endpoint:'https://bundler.example/'};
  const methodHistory=[];
- const estimateTransport=(override={},chainId='0x2105')=>({...transport({}),async bundlerFetch(url,init){
+ const estimateTransport=(override={},chainId='0x2105',recommendation={maxFeePerGas:'0x10',maxPriorityFeePerGas:'0x1'})=>({...transport({}),async bundlerFetch(url,init){
   assert.equal(url,bundler.endpoint);
   assert.equal(init.redirect,'error');
   const {method,params}=JSON.parse(init.body);
@@ -266,6 +266,10 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
   let result;
   if(method==='eth_chainId')result=chainId;
   else if(method==='eth_supportedEntryPoints')result=[entryPoint];
+  else if(method==='pimlico_getUserOperationGasPrice'){
+   assert.deepEqual(params,[]);
+   result={standard:recommendation};
+  }
   else{
    assert.equal(method,'eth_estimateUserOperationGas');
    assert.equal(params.length,2);
@@ -288,6 +292,15 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(estimate.bundlerAdmissionVerified,false);
  assert.equal(estimate.submitted,false);
  assert.deepEqual(methodHistory,['eth_chainId','eth_supportedEntryPoints','eth_estimateUserOperationGas']);
+ const pimlico={...bundler,pimlicoFeeTier:'standard'};
+ const priced=await verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport());
+ assert.deepEqual(priced.feeRecommendation,{tier:'standard',maxFeePerGasWei:'16',maxPriorityFeePerGasWei:'1'});
+ assert.deepEqual(methodHistory.slice(-2),['pimlico_getUserOperationGasPrice','eth_estimateUserOperationGas']);
+ await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport({},'0x2105',
+  {maxFeePerGas:'0x100000',maxPriorityFeePerGas:'0x1'})),/signed fee limits/);
+ assert.equal(methodHistory.at(-1),'pimlico_getUserOperationGasPrice');
+ await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,{...bundler,endpoint:'https://api.pimlico.io/v2/8453/rpc'},
+  estimateTransport()),/reviewed Pimlico fee tier/);
  await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,bundler,estimateTransport({callGasLimit:'0xffffffff'})),/signed callGasLimit/);
  await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,bundler,estimateTransport({},'0x14a34')),/Bundler chain identity mismatch/);
  let observedTime=Date.parse(now);

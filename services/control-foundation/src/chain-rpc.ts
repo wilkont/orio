@@ -153,6 +153,14 @@ class ReadOnlyHttpsRpc {
     }
   }
 
+  async readPimlicoGasPrices(): Promise<unknown> {
+    try {
+      return await this.exchange(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'pimlico_getUserOperationGasPrice', params: [] }));
+    } catch {
+      throw Error('Pimlico gas price recommendation unavailable');
+    }
+  }
+
   private async exchange(body:string):Promise<unknown>{
       const signal=AbortSignal.timeout(this.timeoutMs);
       let response:Response;
@@ -499,6 +507,10 @@ export type BaseBundlerGasOperation = Record<'sender' | 'nonce' | 'callData' | '
 export class HttpsBaseBundlerGasReader extends HttpsBundlerReader {
   async estimate(operation: BaseBundlerGasOperation): Promise<unknown> {
     return this.transport.estimateBaseUserOperation(operation);
+  }
+
+  async pimlicoGasPrices(): Promise<unknown> {
+    return this.transport.readPimlicoGasPrices();
   }
 }
 

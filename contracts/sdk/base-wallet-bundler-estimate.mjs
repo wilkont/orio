@@ -13,6 +13,10 @@ export async function verifyBaseWalletBundlerEstimate(input, bundler, transports
   const clock = input.clock ?? Date.now;
   const request = { ...structuredClone({ ...input, clock: undefined }), clock };
   const provider = structuredClone(bundler);
+  const pimlicoTier = provider.pimlicoFeeTier;
+  const hostname = new URL(provider.endpoint).hostname;
+  if ((pimlicoTier !== undefined || hostname === 'api.pimlico.io' || hostname === 'public.pimlico.io') &&
+      !['slow', 'standard', 'fast'].includes(pimlicoTier)) throw Error('A reviewed Pimlico fee tier is required');
   const { operation } = request;
   const proof = await verifyBaseWalletReadyForBundlerCheck(request, transports);
   const [verificationGasLimit, callGasLimit] = parts(operation.accountGasLimits);
@@ -34,6 +38,16 @@ export async function verifyBaseWalletBundlerEstimate(input, bundler, transports
   await qualifyBundler(reader, { chainId: '8453', entryPointAddress: baseWalletEntryPoint, entryPointVersion: '0.8' },
     new Date(requireFreshQuote()).toISOString());
   requireFreshQuote();
+  let feeRecommendation;
+  if (pimlicoTier) {
+    const tier = chainObject(chainObject(await reader.pimlicoGasPrices())[pimlicoTier]);
+    const requiredFee = chainQuantity(tier.maxFeePerGas);
+    const requiredPriorityFee = chainQuantity(tier.maxPriorityFeePerGas);
+    if (requiredFee === 0n || requiredPriorityFee > requiredFee || requiredFee > BigInt(maxFeePerGas) ||
+        requiredPriorityFee > BigInt(maxPriorityFeePerGas)) throw Error('Pimlico recommendation does not fit the signed fee limits');
+    feeRecommendation = { tier: pimlicoTier, maxFeePerGasWei: String(requiredFee), maxPriorityFeePerGasWei: String(requiredPriorityFee) };
+    requireFreshQuote();
+  }
   const response = chainObject(await reader.estimate(estimateInput));
   const gas = Object.fromEntries(fields.map(field => {
     const estimate = chainQuantity(response[field]);
@@ -43,7 +57,8 @@ export async function verifyBaseWalletBundlerEstimate(input, bundler, transports
   }));
   const observedAt = requireFreshQuote();
   const facts = { readinessDigest: proof.digest, userOperationHash: proof.userOperationHash,
-    quoteDigest: proof.quoteDigest, sourceId: provider.sourceId, observedAt, gas };
+    quoteDigest: proof.quoteDigest, sourceId: provider.sourceId, observedAt, gas,
+    ...(feeRecommendation ? { feeRecommendation } : {}) };
   return { ...facts, digest: gasDigest(facts), status: 'BASE_BUNDLER_GAS_ESTIMATE_WITHIN_SIGNED_LIMITS',
     entryPointValidationVerified: false, bundlerAdmissionVerified: false, submitted: false };
 }
