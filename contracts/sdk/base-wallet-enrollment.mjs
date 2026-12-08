@@ -64,7 +64,8 @@ export async function prepareBaseWalletEnrollment({owner,guardians,threshold,del
  if(nowSeconds===undefined&&BigInt(Math.floor(Date.now()/1000))-BigInt(runtime.blockTimestamp)>3600n)
   throw Error('Wallet enrollment observation expired before completion');
  const data=factoryAbi.encodeFunctionData('createAccount',args);
- return {status:'UNSIGNED_BASE_WALLET_ENROLLMENT',chainId:'8453',contractSetDigest,owner:initialOwner,guardians:guardianList,
+ return {status:'UNSIGNED_BASE_WALLET_ENROLLMENT',chainId:'8453',contractSetDigest,factoryRuntimeSha256:factory.runtimeSha256,
+  owner:initialOwner,guardians:guardianList,
   threshold,delaySeconds,salt:saltWord,...observed[0],checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash,
    timestamp:runtime.blockTimestamp},transaction:{to:factory.address,value:'0',data,callDigest:sha(Buffer.from(data.slice(2),'hex'))},
   gasQuotePrepared:false,customerConsentVerified:false,submitted:false};

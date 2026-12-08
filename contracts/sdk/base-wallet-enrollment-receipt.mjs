@@ -1,0 +1,78 @@
+import {createHash} from 'node:crypto';
+import {id,Transaction} from 'ethers';
+import {verifyArchivedBaseWalletEnrollmentConsent} from './base-wallet-enrollment-gas.mjs';
+import {readFinalizedBaseOuterFees} from '../../services/control-foundation/src/base-gas-reconciliation.ts';
+import {chainAddress,chainHash,chainObject,chainQuantity,finalizedLog,finalizedReceipt,indexedAddress,requireChainSources}
+ from '../../services/control-foundation/src/chain-evidence.ts';
+import {gasDigest,gasUnits,reconcileGas} from '../../services/control-foundation/src/gas-policy.ts';
+
+const topic=id('WalletEnrolled(address,address,address,bytes32)');
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(x);
+
+/** Verify one successful paid enrollment and project its gas costs. The operator retains the exact signed archive before relay. */
+export async function verifyFinalizedBaseWalletEnrollment({archiveBytes,expectedArchiveDigest,first,second}){
+ requireChainSources(first,second);
+ if(first===second||!Buffer.isBuffer(archiveBytes)||!archiveBytes.length||archiveBytes.length>32_768||
+    !digest(expectedArchiveDigest)||sha(archiveBytes)!==expectedArchiveDigest)
+  throw Error('Untrusted wallet enrollment archive');
+ const archive=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(archiveBytes)));
+ const {intent,quote,signature,signedTransaction,authorizationDigest,consentVerifiedAt}=archive;
+ if(archive.schemaVersion!==1||Object.keys(archive).length!==7||!digest(authorizationDigest)||
+    typeof signedTransaction!=='string'||signedTransaction.length>8194||!/^0x02(?:[0-9a-f]{2})+(?![\s\S])/.test(signedTransaction))
+  throw Error('Invalid exact wallet enrollment archive');
+ const authorization=verifyArchivedBaseWalletEnrollmentConsent({intent,quote,signature,now:consentVerifiedAt});
+ const signed=Transaction.from(signedTransaction),operation=quote.operations[0];
+ const {to,data}=intent.transaction;
+ if(authorization.authorizationDigest!==authorizationDigest||signed.serialized!==signedTransaction||signed.type!==2||signed.chainId!==8453n||
+    signed.to?.toLowerCase()!==to||signed.data!==data||signed.from?.toLowerCase()!==intent.relayer||signed.value!==0n||
+    signed.accessList?.length!==0||signed.gasLimit!==gasUnits(operation.executionGasLimit)||
+    signed.maxFeePerGas!==gasUnits(operation.maxFeePerGasWei)||signed.maxPriorityFeePerGas===null||
+    signed.maxPriorityFeePerGas>signed.maxFeePerGas||!signed.hash)
+  throw Error('Signed transaction differs from the guarded wallet deployment quote');
+ const hash=signed.hash;
+ const observed=await Promise.all([first,second].map(async reader=>{
+  const snapshot=await finalizedReceipt(reader,'8453',hash),receipt=snapshot.receipt;
+  const transaction=chainObject(await reader.request('eth_getTransactionByHash',[hash]));
+  if(chainHash(transaction.hash)!==hash||chainHash(transaction.blockHash)!==snapshot.blockHash||
+     chainQuantity(transaction.blockNumber)!==BigInt(snapshot.blockNumber)||chainQuantity(transaction.transactionIndex)!==chainQuantity(receipt.transactionIndex)||
+     chainAddress(receipt.from)!==intent.relayer||chainAddress(receipt.to)!==to||receipt.type!=='0x2'||transaction.type!=='0x2'||
+     chainQuantity(transaction.chainId)!==8453n||chainAddress(transaction.from)!==intent.relayer||chainAddress(transaction.to)!==to||
+     transaction.input!==data||chainQuantity(transaction.value)!==0n||chainQuantity(transaction.nonce)!==BigInt(signed.nonce)||
+     chainQuantity(transaction.gas)!==signed.gasLimit||chainQuantity(transaction.maxFeePerGas)!==signed.maxFeePerGas||
+     chainQuantity(transaction.maxPriorityFeePerGas)!==signed.maxPriorityFeePerGas||!Array.isArray(transaction.accessList)||transaction.accessList.length!==0)
+   throw Error('Finalized wallet deployment differs from the retained signed transaction');
+  if(!Array.isArray(receipt.logs)||receipt.logs.length>4096)throw Error('Invalid wallet deployment receipt logs');
+  const events=receipt.logs.map(chainObject).filter(log=>chainAddress(log.address)===to&&Array.isArray(log.topics)&&log.topics[0]===topic);
+  if(events.length!==1)throw Error('Expected one finalized paid wallet creation event');
+  const logIndex=String(chainQuantity(events[0].logIndex)),event=finalizedLog(snapshot,hash,logIndex);
+  if(event.topics.length!==4||indexedAddress(event.topics[1])!==intent.account||indexedAddress(event.topics[2])!==intent.owner||
+    indexedAddress(event.topics[3])!==intent.relayer||event.data!==intent.salt)
+   throw Error('Finalized wallet creation event differs from the authorized enrollment');
+  const pin={blockHash:snapshot.blockHash,requireCanonical:true};
+  const runtimeHash=async address=>{
+   const code=await reader.request('eth_getCode',[address,pin]);
+   if(typeof code!=='string'||code.length>49154||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(code))
+    throw Error('Finalized wallet or factory runtime is unavailable');
+   return sha(Buffer.from(code.slice(2),'hex'));
+  };
+  const [fees,factoryHash,walletRuntimeSha256]=await Promise.all([
+   readFinalizedBaseOuterFees(reader,snapshot),runtimeHash(to),runtimeHash(intent.account),
+  ]);
+  const timestamp=BigInt(fees.blockTimestamp),total=BigInt(fees.outerExecutionWei)+BigInt(fees.outerL1Wei)+BigInt(fees.outerOperatorWei);
+  if(factoryHash!==intent.factoryRuntimeSha256||timestamp>=BigInt(intent.validUntil)||
+    timestamp*1000n<BigInt(Date.parse(consentVerifiedAt))||BigInt(fees.outerGasUsed)>signed.gasLimit||
+    BigInt(fees.outerEffectiveGasPriceWei)>signed.maxFeePerGas||BigInt(fees.outerL1Wei)>gasUnits(operation.l1DataFeeCapWei)||
+    BigInt(fees.outerOperatorWei)>gasUnits(operation.otherNetworkFeeCapWei)||total>gasUnits(quote.maximumNetworkWei))
+   throw Error('Finalized wallet creation differs from the authorized runtime, deadline, or gas limits');
+  return {...fees,blockHash:snapshot.blockHash,blockNumber:snapshot.blockNumber,logIndex,walletRuntimeSha256};
+ }));
+ const [a,b]=observed;
+ if(gasDigest(a)!==gasDigest(b))throw Error('Finalized wallet enrollment providers disagree');
+ const cost={operationId:operation.operationId,executionRef:`eip155:8453/tx:${hash}`,outcome:'SUCCESS',
+  executionWei:a.outerExecutionWei,l1DataWei:a.outerL1Wei,otherNetworkWei:a.outerOperatorWei,
+  evidenceDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-RECEIPT/v1',expectedArchiveDigest,authorizationDigest,hash,a])};
+ return {status:'FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED',account:intent.account,transactionHash:hash,
+  quoteDigest:quote.digest,authorizationDigest,submissionArchiveSha256:expectedArchiveDigest,receipt:a,cost,
+  projection:reconcileGas(quote,[cost]),chargeAuthorized:false,ledgerPosted:false,financialExecutionEnabled:false};
+}
