@@ -113,6 +113,10 @@ def verify_foundation(stack_arn, aws=aws_read):
         "status": "PRIVATE_BASE_LEDGER_FOUNDATION_OBSERVED", "observedAt": datetime.now(timezone.utc).isoformat(),
         "stackArn": stack_arn, "account": ACCOUNT, "region": REGION, "databaseArn": db["DBInstanceArn"],
         "databaseHost": endpoint["Address"], "databaseResourceId": db["DbiResourceId"],
+        "vpcId": vpc, "databaseGroupId": ids["DatabaseSecurity"],
+        "computeSubnets": [{"id": s["SubnetId"], "availabilityZoneId": s["AvailabilityZoneId"],
+                            "availabilityZone": s.get("AvailabilityZone")} for s in sorted(subnets, key=lambda item: item["SubnetId"])
+                           if s["SubnetId"] in compute_subnets],
         "closedIngress": True, "localRoutesOnly": True, "tlsRequired": True, "backupRetentionDays": 14,
         "latestRestorableTime": db.get("LatestRestorableTime"), "restoreTestPerformed": False,
         "ledgerSchemaVerified": False, "financialExecutionEnabled": False,
