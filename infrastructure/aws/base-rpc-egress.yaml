@@ -1,0 +1,338 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Isolated two-zone egress network for ORIO's read-only Base RPC gateways.
+Parameters:
+  PrimaryProviderHostname:
+    Type: String
+    AllowedPattern: '(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*'
+    MaxLength: 127
+  SecondaryProviderHostname:
+    Type: String
+    AllowedPattern: '(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*'
+    MaxLength: 127
+Rules:
+  DistinctProviders:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PrimaryProviderHostname, !Ref SecondaryProviderHostname]]
+        AssertDescription: Provide two distinct reviewed upstream DNS names.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Mappings:
+  Zone:
+    A: {Index: '0', Compute: 10.80.0.0/27, Inspection: 10.80.0.64/28, Nat: 10.80.0.96/28}
+    B: {Index: '1', Compute: 10.80.0.32/27, Inspection: 10.80.0.80/28, Nat: 10.80.0.112/28}
+  BootstrapService:
+    EcrApi: {Name: com.amazonaws.us-east-1.ecr.api}
+    EcrDkr: {Name: com.amazonaws.us-east-1.ecr.dkr}
+    Logs: {Name: com.amazonaws.us-east-1.logs}
+    Secrets: {Name: com.amazonaws.us-east-1.secretsmanager}
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Condition: Target
+    Properties:
+      CidrBlock: 10.80.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: orio-base-rpc-egress}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: Target
+  InternetAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: Target
+    Properties: {VpcId: !Ref Network, InternetGatewayId: !Ref InternetGateway}
+  ProviderTls:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Condition: Target
+    Properties:
+      RuleGroupName: orio-base-rpc-provider-tls
+      Type: STATEFUL
+      Capacity: 20
+      RuleGroup:
+        StatefulRuleOptions: {RuleOrder: STRICT_ORDER}
+        RulesSource:
+          RulesSourceList:
+            GeneratedRulesType: ALLOWLIST
+            Targets: [!Ref PrimaryProviderHostname, !Ref SecondaryProviderHostname]
+            TargetTypes: [TLS_SNI]
+  InspectionPolicy:
+    Type: AWS::NetworkFirewall::FirewallPolicy
+    Condition: Target
+    Properties:
+      FirewallPolicyName: orio-base-rpc-filtered-egress
+      FirewallPolicy:
+        StatelessDefaultActions: ['aws:forward_to_sfe']
+        StatelessFragmentDefaultActions: ['aws:drop']
+        StatefulEngineOptions: {RuleOrder: STRICT_ORDER}
+        StatefulDefaultActions: ['aws:drop_established_app_layer']
+        StatefulRuleGroupReferences: [{ResourceArn: !Ref ProviderTls, Priority: 10}]
+  ComputeA:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [!FindInMap [Zone, A, Index], !GetAZs '']
+      CidrBlock: !FindInMap [Zone, A, Compute]
+      MapPublicIpOnLaunch: false
+  InspectionA:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [!FindInMap [Zone, A, Index], !GetAZs '']
+      CidrBlock: !FindInMap [Zone, A, Inspection]
+      MapPublicIpOnLaunch: false
+  NatSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [!FindInMap [Zone, A, Index], !GetAZs '']
+      CidrBlock: !FindInMap [Zone, A, Nat]
+      MapPublicIpOnLaunch: false
+  ElasticIpA:
+    Type: AWS::EC2::EIP
+    Condition: Target
+    DependsOn: InternetAttachment
+    Properties: {Domain: vpc}
+  NatA:
+    Type: AWS::EC2::NatGateway
+    Condition: Target
+    DependsOn: InternetAttachment
+    Properties:
+      AllocationId: !GetAtt 'ElasticIpA.AllocationId'
+      SubnetId: !Ref 'NatSubnetA'
+  FirewallA:
+    Type: AWS::NetworkFirewall::Firewall
+    Condition: Target
+    Properties:
+      FirewallName: orio-base-rpc-egress-a
+      FirewallPolicyArn: !Ref InspectionPolicy
+      VpcId: !Ref Network
+      SubnetMappings: [{SubnetId: !Ref 'InspectionA'}]
+      DeleteProtection: false
+  ComputeRoutesA:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties: {VpcId: !Ref Network}
+  InspectionRoutesA:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties: {VpcId: !Ref Network}
+  NatRoutesA:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties: {VpcId: !Ref Network}
+  ComputeRouteBindingA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties: {SubnetId: !Ref 'ComputeA', RouteTableId: !Ref 'ComputeRoutesA'}
+  InspectionRouteBindingA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties: {SubnetId: !Ref 'InspectionA', RouteTableId: !Ref 'InspectionRoutesA'}
+  NatRouteBindingA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties: {SubnetId: !Ref 'NatSubnetA', RouteTableId: !Ref 'NatRoutesA'}
+  ComputeEgressA:
+    Type: AWS::EC2::Route
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref 'ComputeRoutesA'
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !Select [1, !Split [':', !Select [0, !GetAtt 'FirewallA.EndpointIds']]]
+  InspectionEgressA:
+    Type: AWS::EC2::Route
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref 'InspectionRoutesA'
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref 'NatA'
+  NatInternetA:
+    Type: AWS::EC2::Route
+    Condition: Target
+    DependsOn: InternetAttachment
+    Properties:
+      RouteTableId: !Ref 'NatRoutesA'
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  NatReturnInspectionA:
+    Type: AWS::EC2::Route
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref 'NatRoutesA'
+      DestinationCidrBlock: !FindInMap [Zone, A, Compute]
+      VpcEndpointId: !Select [1, !Split [':', !Select [0, !GetAtt 'FirewallA.EndpointIds']]]
+  ComputeB:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [!FindInMap [Zone, B, Index], !GetAZs '']
+      CidrBlock: !FindInMap [Zone, B, Compute]
+      MapPublicIpOnLaunch: false
+  InspectionB:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [!FindInMap [Zone, B, Index], !GetAZs '']
+      CidrBlock: !FindInMap [Zone, B, Inspection]
+      MapPublicIpOnLaunch: false
+  NatSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [!FindInMap [Zone, B, Index], !GetAZs '']
+      CidrBlock: !FindInMap [Zone, B, Nat]
+      MapPublicIpOnLaunch: false
+  ElasticIpB:
+    Type: AWS::EC2::EIP
+    Condition: Target
+    DependsOn: InternetAttachment
+    Properties: {Domain: vpc}
+  NatB:
+    Type: AWS::EC2::NatGateway
+    Condition: Target
+    DependsOn: InternetAttachment
+    Properties:
+      AllocationId: !GetAtt 'ElasticIpB.AllocationId'
+      SubnetId: !Ref 'NatSubnetB'
+  FirewallB:
+    Type: AWS::NetworkFirewall::Firewall
+    Condition: Target
+    Properties:
+      FirewallName: orio-base-rpc-egress-b
+      FirewallPolicyArn: !Ref InspectionPolicy
+      VpcId: !Ref Network
+      SubnetMappings: [{SubnetId: !Ref 'InspectionB'}]
+      DeleteProtection: false
+  ComputeRoutesB:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties: {VpcId: !Ref Network}
+  InspectionRoutesB:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties: {VpcId: !Ref Network}
+  NatRoutesB:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties: {VpcId: !Ref Network}
+  ComputeRouteBindingB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties: {SubnetId: !Ref 'ComputeB', RouteTableId: !Ref 'ComputeRoutesB'}
+  InspectionRouteBindingB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties: {SubnetId: !Ref 'InspectionB', RouteTableId: !Ref 'InspectionRoutesB'}
+  NatRouteBindingB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties: {SubnetId: !Ref 'NatSubnetB', RouteTableId: !Ref 'NatRoutesB'}
+  ComputeEgressB:
+    Type: AWS::EC2::Route
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref 'ComputeRoutesB'
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !Select [1, !Split [':', !Select [0, !GetAtt 'FirewallB.EndpointIds']]]
+  InspectionEgressB:
+    Type: AWS::EC2::Route
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref 'InspectionRoutesB'
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref 'NatB'
+  NatInternetB:
+    Type: AWS::EC2::Route
+    Condition: Target
+    DependsOn: InternetAttachment
+    Properties:
+      RouteTableId: !Ref 'NatRoutesB'
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  NatReturnInspectionB:
+    Type: AWS::EC2::Route
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref 'NatRoutesB'
+      DestinationCidrBlock: !FindInMap [Zone, B, Compute]
+      VpcEndpointId: !Select [1, !Split [':', !Select [0, !GetAtt 'FirewallB.EndpointIds']]]
+  BootstrapGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      GroupDescription: AWS bootstrap API interfaces reachable only from gateway compute subnets
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.80.0.0/26}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.80.0.0/26}
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      VpcEndpointType: Interface
+      ServiceName: !FindInMap [BootstrapService, EcrApi, Name]
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ComputeA, !Ref ComputeB]
+      SecurityGroupIds: [!Ref BootstrapGroup]
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      VpcEndpointType: Interface
+      ServiceName: !FindInMap [BootstrapService, EcrDkr, Name]
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ComputeA, !Ref ComputeB]
+      SecurityGroupIds: [!Ref BootstrapGroup]
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      VpcEndpointType: Interface
+      ServiceName: !FindInMap [BootstrapService, Logs, Name]
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ComputeA, !Ref ComputeB]
+      SecurityGroupIds: [!Ref BootstrapGroup]
+  SecretsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      VpcEndpointType: Interface
+      ServiceName: !FindInMap [BootstrapService, Secrets, Name]
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ComputeA, !Ref ComputeB]
+      SecurityGroupIds: [!Ref BootstrapGroup]
+  ImageLayerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      VpcEndpointType: Gateway
+      ServiceName: com.amazonaws.us-east-1.s3
+      RouteTableIds: [!Ref ComputeRoutesA, !Ref ComputeRoutesB]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: arn:aws:s3:::prod-us-east-1-starport-layer-bucket/*
+Outputs:
+  EgressVpc:
+    Condition: Target
+    Value: !Ref Network
+  InspectedPrivateSubnets:
+    Condition: Target
+    Value: !Join [',', [!Ref ComputeA, !Ref ComputeB]]
