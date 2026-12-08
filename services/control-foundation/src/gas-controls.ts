@@ -25,7 +25,8 @@ export function gasAccounts(quote: Pick<GasQuote, 'ownerRef' | 'paymentAsset' | 
   };
 }
 interface Reservation { quote: GasQuote; authorization_digest: string; reserve_sequence: string }
-interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string }; policy_digest: string | null; journal_sequence: string }
+type CompanyBundleRevertClosure = {status:'COMPANY_PAID_BUNDLE_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
+interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure; policy_digest: string | null; journal_sequence: string }
 function unbookedExpense(quote: GasQuote, item: { evidence: GasCost; expense_sequence: string | null }): boolean {
   return !item.expense_sequence && validateGasCost(quote, item.evidence) > 0n;
 }
@@ -389,6 +390,7 @@ export class GasControls {
   async rehearseCompanyBaseGasReceipt(
     first:Parameters<typeof previewFinalizedCompanyBaseGas>[0],second:Parameters<typeof previewFinalizedCompanyBaseGas>[1],
     input:Parameters<typeof previewFinalizedCompanyBaseGas>[2],policyDigest:string,signedPayloadDigest:string,
+    failurePolicy?:'COMPANY_PAYS_REVERT',
   ){
     const context=structuredClone(input);
     if(![policyDigest,signedPayloadDigest].every(value=>/^[a-f0-9]{64}(?![\s\S])/.test(value)))
@@ -401,6 +403,9 @@ export class GasControls {
     const proof=await previewFinalizedCompanyBaseGas(first,second,context);
     const id=context.quote.transactionId;
     const {cost,treasury}=proof;
+    if(failurePolicy!==undefined&&(failurePolicy!=='COMPANY_PAYS_REVERT'||cost.outcome!=='REVERT'))
+      throw Error('Company-paid exception requires a finalized UserOperation revert');
+    const reimburseRevert=failurePolicy==='COMPANY_PAYS_REVERT';
     return this.transaction(async client=>{
       const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
       if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected company gas rehearsal database identity');
@@ -422,9 +427,15 @@ export class GasControls {
       const prior=await this.closure(client,id);
       if(prior){
         const posted=(await client.query('SELECT evidence_digest,treasury FROM orio_gas.local_company_bundle_receipts WHERE transaction_id=$1',[id])).rows[0];
+        const priorWasRevert='status' in prior.result&&prior.result.status==='COMPANY_PAID_BUNDLE_REVERT';
         if(prior.kind!=='SETTLED'||prior.policy_digest!==policyDigest||posted?.evidence_digest!==cost.evidenceDigest||
-          gasDigest(posted.treasury)!==gasDigest(treasury))throw Error('Conflicting company bundle closure');
+          gasDigest(posted.treasury)!==gasDigest(treasury)||priorWasRevert!==reimburseRevert)
+          throw Error('Conflicting company bundle closure');
         return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure:prior.result,treasury,financialExecutionEnabled:false};
+      }
+      if(reimburseRevert){
+        const closure=await this.closeCompanyBundleRevert(client,quote,cost,treasury,binding.relayer,policyDigest);
+        return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure,treasury,financialExecutionEnabled:false};
       }
       if(proof.projection.status!=='PROJECTED')
         return {status:'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED' as const,closure:proof.projection,treasury,financialExecutionEnabled:false};
@@ -448,6 +459,33 @@ export class GasControls {
         [id,cost.evidenceDigest,JSON.stringify(treasury),sequence]);
       return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure,treasury,financialExecutionEnabled:false};
     });
+  }
+
+  private async closeCompanyBundleRevert(client:PoolClient,quote:GasQuote,cost:GasCost,
+    treasury:Awaited<ReturnType<typeof previewFinalizedCompanyBaseGas>>['treasury'],relayerAddress:string,policyDigest:string){
+    const id=quote.transactionId,accounts=gasAccounts(quote),relayer='gas_base_relayer_eth_'+relayerAddress;
+    const expense=validateGasCost(quote,cost),reimbursement=gasUnits(treasury.relayerReimbursementWei);
+    const entryPointRemainder=gasUnits(quote.maximumNetworkWei)-reimbursement;
+    const relayerDelta=reimbursement-expense;
+    await this.account(client,accounts.expense,'native:8453:ETH','debit');
+    await this.account(client,relayer,'native:8453:ETH','debit');
+    const result:CompanyBundleRevertClosure={status:'COMPANY_PAID_BUNDLE_REVERT',actualNetworkWei:String(expense),chargeUnits:'0',
+      refundUnits:quote.maximumPaymentUnits,customerCharged:false};
+    const journal=await this.journal(client,'gas_company_bundle_revert:'+gasDigest(id),'Company-paid network expense and full gas prepayment refund',[
+      {accountId:accounts.held,side:'debit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.prepaid,side:'credit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.ethHeld,side:'credit',units:quote.maximumNetworkWei},
+      {accountId:accounts.ethAvailable,side:entryPointRemainder<0n?'credit':'debit',
+        units:String(entryPointRemainder<0n?-entryPointRemainder:entryPointRemainder)},
+      {accountId:accounts.expense,side:'debit',units:String(expense)},
+      {accountId:relayer,side:relayerDelta<0n?'credit':'debit',units:String(relayerDelta<0n?-relayerDelta:relayerDelta)},
+    ]);
+    await client.query('INSERT INTO orio_gas.costs VALUES($1,$2,$3::jsonb,$4)',[id,cost.operationId,JSON.stringify(cost),journal.sequence]);
+    await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,$4,$5)',
+      [id,'SETTLED',JSON.stringify(result),policyDigest,journal.sequence]);
+    await client.query('INSERT INTO orio_gas.local_company_bundle_receipts VALUES($1,$2,$3::jsonb,NULL)',
+      [id,cost.evidenceDigest,JSON.stringify(treasury)]);
+    return result;
   }
 
   /** Local-only native relay close from independently retained verifier output.

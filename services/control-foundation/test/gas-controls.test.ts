@@ -168,7 +168,9 @@ test('dedicated finalized Base evidence books expense and credits the refund ato
  assert.deepEqual((await ledger.verify()).head,final.head);
 }));
 
-test('company bundle settles one verified network expense, refunds change and separates relayer ETH under concurrent replay',async()=>fixture(async(pool,ledger,controls)=>{
+for(const companyPaysRevert of [false,true]){
+test(companyPaysRevert?'finalized company-paid revert releases the full prepayment and posts over-cap expense once':
+ 'company bundle settles one verified network expense, refunds change and separates relayer ETH under concurrent replay',async()=>fixture(async(pool,ledger,controls)=>{
  await pool.query(await readFile(new URL('../pending-migrations/032_base_company_bundle_local_close.sql',import.meta.url),'utf8'));
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
  const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
@@ -189,8 +191,9 @@ test('company bundle settles one verified network expense, refunds change and se
     from:input.relayerAddress,to:operation.entryPointAddress,value:'0x0',input:calldata};
   }};
  };
- const settle=(options:Parameters<typeof baseFeeSource>[1]={},signature=signed)=>
-  controls.rehearseCompanyBaseGasReceipt(reader('first',options),reader('second',options),context,policy,signature);
+ const settle=(options:Parameters<typeof baseFeeSource>[1]={},signature=signed,
+  failurePolicy?:'COMPANY_PAYS_REVERT')=>
+  controls.rehearseCompanyBaseGasReceipt(reader('first',options),reader('second',options),context,policy,signature,failurePolicy);
  await fund(ledger,q,'10000','10000');
  await controls.reserve(q,authorization(q));
  await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
@@ -202,31 +205,36 @@ test('company bundle settles one verified network expense, refunds change and se
   [q.transactionId,input.operationId,operation.transactionHash,input.relayerAddress,bundleCalldataSha256]);
  await assert.rejects(settle({},'e'.repeat(64)),/exact staged relayer/);
  assert.equal((await settle({reverted:true})).status,'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED');
- await assert.rejects(settle({debit:1000}),/negative|insufficient/i);
+ await assert.rejects(settle({},signed,'COMPANY_PAYS_REVERT'),/requires a finalized UserOperation revert/);
+ const failurePolicy=companyPaysRevert?'COMPANY_PAYS_REVERT':undefined;
+ await assert.rejects(settle({debit:1000,reverted:companyPaysRevert},signed,failurePolicy),/negative|insufficient/i);
  assert.deepEqual((await ledger.verify()).head,held);
  for(const table of ['costs','closures','local_company_bundle_receipts'])
   assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+table)).rows[0].n,'0');
- const [first,second]=await Promise.all([settle(),settle()]);
+ const observed=companyPaysRevert?{reverted:true,debit:3200,l1:2000}:{};
+ const [first,second]=await Promise.all([settle(observed,signed,failurePolicy),settle(observed,signed,failurePolicy)]);
  assert.deepEqual(first,second);
  assert.equal(first.status,'DISPOSABLE_COMPANY_BASE_GAS_SETTLED');
  assert.ok('chargeUnits' in first.closure);
- assert.equal(first.closure.chargeUnits,'1120');
- assert.equal(first.closure.refundUnits,'1220');
- assert.equal(first.treasury.relayerReimbursementWei,'1201');
+ assert.equal(first.closure.chargeUnits,companyPaysRevert?'0':'1120');
+ assert.equal(first.closure.refundUnits,companyPaysRevert?'2340':'1220');
+ assert.equal(first.treasury.relayerReimbursementWei,companyPaysRevert?'3200':'1201');
  assert.equal(first.financialExecutionEnabled,false);
- assert.equal(await balance(ledger,account.prepaid),'8880');
- assert.equal(await balance(ledger,account.expense),'1120');
- assert.equal(await balance(ledger,account.ethAvailable),'8799');
+ assert.equal(await balance(ledger,account.prepaid),companyPaysRevert?'10000':'8880');
+ assert.equal(await balance(ledger,account.expense),companyPaysRevert?'3020':'1120');
+ assert.equal(await balance(ledger,account.ethAvailable),companyPaysRevert?'6800':'8799');
  assert.equal(await balance(ledger,account.ethHeld),'0');
- assert.equal(await balance(ledger,relayer),'81');
+ assert.equal(await balance(ledger,relayer),companyPaysRevert?'180':'81');
  assert.equal((await ledger.balances()).some(row=>/^(reserve|customer|company_fee|holder)/.test(row.id)),false);
  const closed=await ledger.verify();
  assert.equal(closed.ok,true);
- assert.equal(closed.head.sequence,'5');
- await assert.rejects(settle({debit:1202}),/Conflicting company bundle closure/);
+ assert.equal(closed.head.sequence,companyPaysRevert?'3':'5');
+ await assert.rejects(settle({...observed,debit:1202},signed,failurePolicy),/Conflicting company bundle closure/);
+ if(companyPaysRevert)await assert.rejects(settle(observed),/Conflicting company bundle closure/);
  assert.deepEqual((await ledger.verify()).head,closed.head);
  await assert.rejects(pool.query('TRUNCATE orio_gas.local_company_bundle_receipts'),/append-only/i);
 }));
+}
 
 test('Base rehearsal rejects a nonlocal connection string before contacting RPC or PostgreSQL',async()=>{
  const pool=new Pool({connectionString:'postgresql://postgres@database.invalid/orio_control'});
