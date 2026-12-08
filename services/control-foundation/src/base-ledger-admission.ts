@@ -33,6 +33,10 @@ export interface BaseLedgerAdmission {
  databaseArn:string; databaseResourceId:string; databaseHost:string; databaseName:string; databaseLogin:string;
  functionVersionArn:string; executionRoleArn:string; codeSha256Base64:string; providers:[string,string];
 }
+export type PausedBaseLedgerTarget = Pick<BaseLedgerAdmission, 'authorizationId' | 'databaseArn' | 'databaseResourceId' |
+ 'databaseHost' | 'databaseName' | 'databaseLogin' | 'functionVersionArn' | 'executionRoleArn' | 'codeSha256Base64'>;
+export const pausedBaseLedgerEnvironmentKeys = ['ORIO_LEDGER_MODE','ORIO_DATABASE_HOST','ORIO_DATABASE_NAME',
+ 'ORIO_DATABASE_USER','ORIO_LEDGER_INSTALL_AUTHORIZATION_ID'] as const;
 const keys=['schemaVersion','purpose','chainId','projectId','releaseDigest','contractSetDigest','activationArchiveSha256',
  'finalizedActivationDigest','approvalSetDigest','writerTrustDigest','authorizationId','signerId','issuedAt','expiresAt',
  'databaseArn','databaseResourceId','databaseHost','databaseName','databaseLogin','functionVersionArn','executionRoleArn','codeSha256Base64','providers'] as const;
@@ -173,15 +177,23 @@ export function prepareBaseLedgerInstallCommand(admission:Awaited<ReturnType<typ
 export function verifyPausedBaseLedgerAwsReadback(
  admission:Awaited<ReturnType<typeof verifyBaseLedgerAdmission>>, evidence:unknown, now=Date.now(),
 ){
+ if(now>=admission.expiresAt)throw Error('Paused AWS readback is stale or the installation permit expired');
+ const {observedAt}=verifyPausedBaseLedgerTarget({...admission.scope,authorizationId:admission.authorizationId},evidence,now);
+ return {status:'PAUSED_BASE_LEDGER_TARGET_MATCHED' as const,authorizationId:admission.authorizationId,
+  authorizationDigest:admission.authorizationDigest,observedAt,policyAuditRequired:true,
+  authorizationConsumed:false,financialExecutionEnabled:false,ledgerPosted:false};
+}
+
+/** Compare paused AWS metadata with pinned target values without asserting signed admission. */
+export function verifyPausedBaseLedgerTarget(expected:PausedBaseLedgerTarget,evidence:unknown,now=Date.now()){
  const raw=chainObject(evidence),{observedAt}=raw;
  if(!exact(raw,['observedAt','identity','rds','function','concurrency'])||
     !Number.isSafeInteger(now)||now<0||typeof observedAt!=='number'||!Number.isSafeInteger(observedAt)||
-    observedAt<0||observedAt>now||now-observedAt>300_000||now>=admission.expiresAt)
+    observedAt<0||observedAt>now||now-observedAt>300_000)
   throw Error('Paused AWS readback is stale or the installation permit expired');
  const identity=chainObject(raw.identity),rds=chainObject(raw.rds);
  const fn=chainObject(raw.function),concurrency=chainObject(raw.concurrency);
  const observedInstances=rds.DBInstances;
- const expected=admission.scope;
  if(identity.Account!==account||!Array.isArray(observedInstances)||observedInstances.length!==1)
   throw Error('AWS account or database inspection was not exact');
  const db=chainObject(observedInstances[0]),endpoint=chainObject(db.Endpoint);
@@ -192,17 +204,14 @@ export function verifyPausedBaseLedgerAwsReadback(
   throw Error('AWS private database properties do not match the signed scope');
  const settings=chainObject(chainObject(fn.Environment).Variables),vpc=chainObject(fn.VpcConfig);
  const dbNetwork=chainObject(db.DBSubnetGroup);
- const allowed=['ORIO_LEDGER_MODE','ORIO_DATABASE_HOST','ORIO_DATABASE_NAME','ORIO_DATABASE_USER','ORIO_LEDGER_INSTALL_AUTHORIZATION_ID'];
  if(fn.FunctionArn!==expected.functionVersionArn||fn.CodeSha256!==expected.codeSha256Base64||fn.Role!==expected.executionRoleArn||
     fn.State!=='Active'||fn.LastUpdateStatus!=='Successful'||concurrency.ReservedConcurrentExecutions!==0||
     typeof vpc.VpcId!=='string'||!/^vpc-[a-f0-9]{8,32}$/.test(vpc.VpcId)||dbNetwork.VpcId!==vpc.VpcId||
     !Array.isArray(vpc.SubnetIds)||vpc.SubnetIds.length===0||vpc.SubnetIds.some(x=>!text(x,/^subnet-[a-f0-9]{8,32}$/))||
     !Array.isArray(vpc.SecurityGroupIds)||vpc.SecurityGroupIds.length===0||vpc.SecurityGroupIds.some(x=>!text(x,/^sg-[a-f0-9]{8,32}$/))||
-    !exact(settings,allowed)||settings.ORIO_LEDGER_MODE!=='BASE_LEDGER_PAUSED'||
+    !exact(settings,pausedBaseLedgerEnvironmentKeys)||settings.ORIO_LEDGER_MODE!=='BASE_LEDGER_PAUSED'||
     settings.ORIO_DATABASE_HOST!==expected.databaseHost||settings.ORIO_DATABASE_NAME!==expected.databaseName||
-    settings.ORIO_DATABASE_USER!==expected.databaseLogin||settings.ORIO_LEDGER_INSTALL_AUTHORIZATION_ID!==admission.authorizationId)
+    settings.ORIO_DATABASE_USER!==expected.databaseLogin||settings.ORIO_LEDGER_INSTALL_AUTHORIZATION_ID!==expected.authorizationId)
   throw Error('AWS private ledger version is not the exact paused worker');
- return {status:'PAUSED_BASE_LEDGER_TARGET_MATCHED' as const,authorizationId:admission.authorizationId,
-  authorizationDigest:admission.authorizationDigest,observedAt,policyAuditRequired:true,
-  authorizationConsumed:false,financialExecutionEnabled:false,ledgerPosted:false};
+ return {observedAt};
 }
