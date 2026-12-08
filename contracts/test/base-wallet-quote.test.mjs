@@ -9,6 +9,7 @@ import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulat
 import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBaseWalletOperation } from '../sdk/base-wallet-signed-operation.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
+import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -255,6 +256,48 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(ready.userOperationHash,hash);
  assert.equal(ready.status,'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET');
  assert.equal(ready.bundlerAdmissionVerified,false);
+ const bundler={sourceId:'bundler',endpoint:'https://bundler.example/'};
+ const methodHistory=[];
+ const estimateTransport=(override={},chainId='0x2105')=>({...transport({}),async bundlerFetch(url,init){
+  assert.equal(url,bundler.endpoint);
+  assert.equal(init.redirect,'error');
+  const {method,params}=JSON.parse(init.body);
+  methodHistory.push(method);
+  let result;
+  if(method==='eth_chainId')result=chainId;
+  else if(method==='eth_supportedEntryPoints')result=[entryPoint];
+  else{
+   assert.equal(method,'eth_estimateUserOperationGas');
+   assert.equal(params.length,2);
+   assert.equal(params[1],entryPoint);
+   assert.equal(params[0].sender,operation.sender);
+   assert.equal(params[0].callData,operation.callData);
+   assert.equal(params[0].paymasterData,'0x'+operation.paymasterAndData.slice(106));
+   assert.equal(params[0].signature,'0x'+'ff'.repeat(65));
+   assert(!init.body.includes(operation.signature));
+   assert(!Object.hasOwn(params[0],'factory'));
+   result={callGasLimit:'0x1',verificationGasLimit:'0x1',preVerificationGas:'0x1',
+    paymasterVerificationGasLimit:'0x1',paymasterPostOpGasLimit:'0x0',...override};
+  }
+  return Response.json({jsonrpc:'2.0',id:1,result});
+ }});
+ const estimate=await verifyBaseWalletBundlerEstimate(bindings,bundler,estimateTransport());
+ assert.equal(estimate.status,'BASE_BUNDLER_GAS_ESTIMATE_WITHIN_SIGNED_LIMITS');
+ assert.equal(estimate.readinessDigest,ready.digest);
+ assert.equal(estimate.userOperationHash,hash);
+ assert.equal(estimate.bundlerAdmissionVerified,false);
+ assert.equal(estimate.submitted,false);
+ assert.deepEqual(methodHistory,['eth_chainId','eth_supportedEntryPoints','eth_estimateUserOperationGas']);
+ await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,bundler,estimateTransport({callGasLimit:'0xffffffff'})),/signed callGasLimit/);
+ await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,bundler,estimateTransport({},'0x14a34')),/Bundler chain identity mismatch/);
+ let observedTime=Date.parse(now);
+ const slowBundler=estimateTransport(),fetchEstimate=slowBundler.bundlerFetch;
+ slowBundler.bundlerFetch=async(url,init)=>{
+  const response=await fetchEstimate(url,init);
+  if(JSON.parse(init.body).method==='eth_estimateUserOperationGas')observedTime=Date.parse(quote.expiresAt);
+  return response;
+ };
+ await assert.rejects(verifyBaseWalletBundlerEstimate({...bindings,clock:()=>observedTime},bundler,slowBundler),/outlasted the quote/);
  for(const [values,error] of [[{getNonce:[10n]},/nonce/],[{balanceOf:[899_999_999_999n]},/prefund/],
   [{usedReservations:[true]},/reservation/],[{executionEnabled:[false]},/paymaster binding/],
   [{ownerRevision:[3n]},/owner, revision/],[{pendingRecovery:[address(13),19n,id('new proposal')]},/recovery/]])

@@ -137,6 +137,22 @@ class ReadOnlyHttpsRpc {
     }
   }
 
+  async estimateBaseUserOperation(operation: BaseBundlerGasOperation): Promise<unknown> {
+    // Rebuild the wire object and use an invalid, full-length EOA signature.
+    // A production account signature is never sent to an estimation endpoint.
+    const { sender, nonce, callData, callGasLimit, verificationGasLimit, preVerificationGas, maxFeePerGas,
+      maxPriorityFeePerGas, paymaster, paymasterVerificationGasLimit, paymasterPostOpGasLimit, paymasterData } = operation;
+    const operationForEstimate = { sender, nonce, callData, callGasLimit, verificationGasLimit, preVerificationGas,
+      maxFeePerGas, maxPriorityFeePerGas, paymaster, paymasterVerificationGasLimit, paymasterPostOpGasLimit,
+      paymasterData, signature: '0x' + 'ff'.repeat(65) };
+    try {
+      return await this.exchange(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_estimateUserOperationGas',
+        params: [operationForEstimate, baseWalletEntryPoint] }));
+    } catch {
+      throw Error('Base bundler gas estimate unavailable');
+    }
+  }
+
   private async exchange(body:string):Promise<unknown>{
       const signal=AbortSignal.timeout(this.timeoutMs);
       let response:Response;
@@ -464,13 +480,25 @@ export class HttpsBaseFeeReader implements ReserveReader {
 /** Capability diagnostics only; no estimation, sponsorship, signing or submission. */
 export class HttpsBundlerReader implements BundlerReader {
   readonly sourceId: string;
-  private readonly transport: ReadOnlyHttpsRpc;
+  protected readonly transport: ReadOnlyHttpsRpc;
   constructor(configuration: ChainRpcConfiguration, fetchImplementation: typeof fetch = fetch) {
     this.transport = new ReadOnlyHttpsRpc(configuration, fetchImplementation); this.sourceId = this.transport.sourceId;
   }
   async request(method: BundlerMethod, params: unknown[]): Promise<unknown> {
     if (!['eth_chainId','eth_supportedEntryPoints'].includes(method)) throw new Error('Unsupported read-only bundler RPC request');
     return this.transport.request(method, params);
+  }
+}
+
+export const baseWalletEntryPoint = '0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
+export type BaseBundlerGasOperation = Record<'sender' | 'nonce' | 'callData' | 'callGasLimit' | 'verificationGasLimit' |
+  'preVerificationGas' | 'maxFeePerGas' | 'maxPriorityFeePerGas' | 'paymaster' | 'paymasterVerificationGasLimit' |
+  'paymasterPostOpGasLimit' | 'paymasterData', string>;
+
+/** Only the Base deployed-account estimate; no state overrides or submission. */
+export class HttpsBaseBundlerGasReader extends HttpsBundlerReader {
+  async estimate(operation: BaseBundlerGasOperation): Promise<unknown> {
+    return this.transport.estimateBaseUserOperation(operation);
   }
 }
 
