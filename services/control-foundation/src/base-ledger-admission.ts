@@ -3,6 +3,7 @@ import { chainObject } from './chain-evidence.ts';
 import { gasDigest } from './gas-policy.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
 import { verifyBaseLaunchLegal, type BaseLaunchLegalDocuments } from './base-launch-legal.ts';
+import { verifyBaseLaunchRecovery, type BaseRecoveryDocuments } from './base-launch-recovery.ts';
 import { verifyActivatedBaseDeployment } from './base-settlement-observer.ts';
 import type { ActivatedBaseEvidenceInput, BaseSettlementReader } from './base-settlement-observer.ts';
 import type { Deployment } from './release.ts';
@@ -69,7 +70,7 @@ function parsePermit(input:unknown,now:number){
 export async function verifyBaseLedgerAdmission(input:{
  permit:unknown;writerTrustBytes:Buffer;expectedWriterTrustDigest:string;
  deployment:Deployment;approvals:unknown;gateEvidence:unknown;launchTrustBytes:Buffer;expectedLaunchTrustDigest:string;
- legalDocuments:BaseLaunchLegalDocuments;
+ legalDocuments:BaseLaunchLegalDocuments;recoveryDocuments:BaseRecoveryDocuments;
  activationArchiveBytes:Buffer;runtimeManifest:Buffer;first:BaseSettlementReader;second:BaseSettlementReader;clock?:()=>number;
 }){
  const clock=input.clock??Date.now,now=clock();
@@ -97,9 +98,13 @@ export async function verifyBaseLedgerAdmission(input:{
     archive.contractSetDigest!==permit.contractSetDigest)throw Error('Untrusted activation archive for ledger admission');
  const archivedActivation=chainObject(archive.activation);
  if(archivedActivation.approvalSetDigest!==permit.approvalSetDigest)throw Error('Installation permit activation mismatch');
- const legal=chainObject(input.gateEvidence).legal;
+ const {legal,operations}=chainObject(input.gateEvidence);
  if(!Buffer.isBuffer(legal))throw Error('Installation requires the signed launch legal manifest');
  const legalEvidence=verifyBaseLaunchLegal(deployment,legal,input.legalDocuments);
+ if(!Buffer.isBuffer(operations))throw Error('Installation requires the signed launch operations manifest');
+ const recoveryEvidence=verifyBaseLaunchRecovery(deployment,operations,input.recoveryDocuments,now);
+ if(recoveryEvidence.databaseResourceId!==permit.databaseResourceId)
+  throw Error('Installation database differs from the approved restore drill source');
  const observed=await verifyActivatedBaseDeployment({
   deployment:archive.deployment as ActivatedBaseEvidenceInput['deployment'],contractSetDigest:permit.contractSetDigest,
   activation:archivedActivation as unknown as ActivatedBaseEvidenceInput['activation'],runtimeManifest:input.runtimeManifest,
@@ -111,13 +116,15 @@ export async function verifyBaseLedgerAdmission(input:{
  if(approvalSetDigest!==permit.approvalSetDigest||gasDigest(observed.activation)!==permit.finalizedActivationDigest||
     String(Math.floor(earliestExpiryMs/1000))!==observed.activation.expiry||
     permit.issuedAt<Number(observed.activation.eventTime)*1000)throw Error('Finalized launch does not match the exact approved release');
+ if(recoveryEvidence.completedAt>Number(observed.activation.eventTime)*1000)
+  throw Error('Approved restore drill completed after the finalized launch');
  const finished=clock();
  if(!Number.isSafeInteger(finished)||finished<now||finished>=permit.expiresAt)throw Error('Installation approval expired during verification');
  return {status:'SIGNED_BASE_LEDGER_INSTALLATION_VERIFIED' as const,authorizationId:permit.authorizationId,
   authorizationDigest:sha(Buffer.concat([message,signature])),issuedAt:permit.issuedAt,expiresAt:permit.expiresAt,releaseDigest:permit.releaseDigest,
   contractSetDigest:permit.contractSetDigest,activationDigest:permit.finalizedActivationDigest,
   activationArchiveSha256:permit.activationArchiveSha256,
-  legalEvidence,
+  legalEvidence,recoveryEvidence,
   configuration:observed.configuration,
   cursor:{blockNumber:observed.activation.blockNumber,logIndex:observed.activation.logIndex,blockHash:observed.activation.blockHash},
   scope:{databaseArn:permit.databaseArn,databaseResourceId:permit.databaseResourceId,databaseHost:permit.databaseHost,

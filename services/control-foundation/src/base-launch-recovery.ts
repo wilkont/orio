@@ -46,14 +46,14 @@ export function verifyBaseLaunchRecovery(deployment:Deployment,operations:Buffer
     teardown.cloneResourceId!==restore.cloneResourceId||teardown.restoreReceiptSha256!==documentDigests.restore||
     teardown.checkpointDeleted!==true||teardown.originalInstanceAvailable!==true||
     [restore,audit,teardown].some(report=>report.financialExecutionEnabled!==false))throw Error();
-  const observation=[time(restore.observedAt),time(audit.checkedAt),time(teardown.observedAt)];
-  if(!observation.every(at=>Number.isSafeInteger(at)&&at>0&&at<=now)||
-    !(observation[0]!<=observation[1]!&&observation[1]!<=observation[2]!))throw Error();
+  const observedAt=time(restore.observedAt),checkedAt=time(audit.checkedAt),completedAt=time(teardown.observedAt);
+  if(![observedAt,checkedAt,completedAt].every(at=>Number.isSafeInteger(at)&&at>0&&at<=now)||
+    !(observedAt<=checkedAt&&checkedAt<=completedAt))throw Error();
   const snapshot=chainObject(audit.snapshot),head=chainObject(snapshot.head);
   const count=/^(?:0|[1-9][0-9]{0,19})(?![\s\S])/;
   if(![head.sequence,snapshot.accounts,snapshot.postings,snapshot.outbox].every(value=>text(value,count))||
     snapshot.outbox!==head.sequence||!text(head.eventHash,hash)||!text(snapshot.balancesDigest,hash))throw Error();
-  return {databaseResourceId:policy.databaseResourceId,documentDigests,completedAt:observation[2]};
+  return {databaseResourceId:policy.databaseResourceId,documentDigests,completedAt};
  }catch{
   throw Error('Signed operations evidence lacks the exact completed production ledger restore drill');
  }

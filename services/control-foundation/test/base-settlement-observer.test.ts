@@ -14,6 +14,7 @@ import { approvalBytes, gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 import type { HttpsBaseLedgerWriterReader } from '../src/chain-rpc.ts';
+import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
 
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
@@ -133,7 +134,7 @@ test('hosted writer requires an installed TLS scope, exact manifested runtime an
  await assert.rejects(AutonomousSettlement.forHostedBaseWriter(pool({},false),authorizationId,reader),/release binding/);
 });
 
-async function admittedFixture(){
+async function admittedFixture(recoveryTime=911000){
  const releaseKeys=generateKeyPairSync('ed25519'),writerKeys=generateKeyPairSync('ed25519');
  const authority=(pair:typeof releaseKeys,id:string,roles:readonly string[])=>Buffer.from(JSON.stringify([
   {id,principalId:id,roles,publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}),revoked:false},
@@ -149,8 +150,9 @@ async function admittedFixture(){
  const legal=Buffer.from(JSON.stringify({schemaVersion:1,chainId:release.chainId,projectId:release.projectId,
   releaseDigest:release.releaseDigest,contractSetDigest:release.contractSetDigest,company:'ORIO Inc.',termsVersion,
   documents:Object.fromEntries(Object.entries(legalDocuments).map(([role,bytes])=>[role,sha(bytes)]))}));
+ const {recoveryDocuments,baseLedgerRecovery}=syntheticRecoveryBundle(release,recoveryTime);
  const gateEvidence={legal,security:Buffer.from('Fixture security'),custody:Buffer.from('Fixture custody'),
-  financial:Buffer.from('Fixture financial'),operations:Buffer.from('Fixture operations')};
+  financial:Buffer.from('Fixture financial'),operations:Buffer.from(JSON.stringify({baseLedgerRecovery}))};
  const approvals=gates.map(gate=>{
   const body={...release,gate,signerId:'launch-owner',issuedAt:910000,expiresAt:950000,evidenceDigest:sha(gateEvidence[gate])};
   return {...body,signature:sign(null,approvalBytes(body),releaseKeys.privateKey).toString('base64')};
@@ -166,14 +168,14 @@ async function admittedFixture(){
   contractSetDigest:release.contractSetDigest,activationArchiveSha256:sha(activationArchiveBytes),
   finalizedActivationDigest:gasDigest(result.activation),approvalSetDigest,writerTrustDigest:expectedWriterTrustDigest,
   authorizationId:'b'.repeat(64),signerId:'writer-owner',issuedAt:959000,expiresAt:965000,
-  databaseArn:'arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod',databaseResourceId:'db-ABC123DEF456',
+  databaseArn:'arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod',databaseResourceId:baseLedgerRecovery.databaseResourceId,
   databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',databaseName:'orio_base_ledger',databaseLogin:'orio_base_ledger_worker',
   functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod:4',
   executionRoleArn:'arn:aws:iam::720232346199:role/orio-base-ledger-runtime',
   codeSha256Base64:Buffer.alloc(32,1).toString('base64'),providers:['first','second'],
  };
  const signed=(payload:BaseLedgerAdmission=p)=>({payload,signature:sign(null,baseLedgerAdmissionBytes(payload),writerKeys.privateKey).toString('base64')});
- const input={permit:signed(),writerTrustBytes,expectedWriterTrustDigest,deployment:release,approvals,gateEvidence,legalDocuments,launchTrustBytes,
+ const input={permit:signed(),writerTrustBytes,expectedWriterTrustDigest,deployment:release,approvals,gateEvidence,legalDocuments,recoveryDocuments,launchTrustBytes,
   expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,first:observed.first,second:observed.second,clock:()=>960000};
  return {input,p,signed,authority,writerKeys};
 }
@@ -185,10 +187,22 @@ test('production ledger installation pins a finalized historical launch and a di
  assert.deepEqual(result.cursor,{blockNumber:'11',logIndex:'2',blockHash:hash(11)});
  assert.equal(result.legalEvidence.termsVersion,'fixture-v1');
  assert.equal(result.legalEvidence.documentDigests.terms,sha(input.legalDocuments.terms));
+ assert.equal(result.recoveryEvidence.databaseResourceId,p.databaseResourceId);
+ assert.equal(result.recoveryEvidence.documentDigests.audit,sha(input.recoveryDocuments.audit));
  assert.equal(result.awsReadbackRequired,true);
  assert.equal(result.authorizationConsumed,false);
  assert.equal(result.ledgerPosted,false);
  assert.equal(result.financialExecutionEnabled,false);
+});
+test('installation binds the exact restored source and rejects a drill completed after activation',async()=>{
+ const {input,p,signed}=await admittedFixture();
+ const first={sourceId:input.first.sourceId,request:async()=>assert.fail('No chain reads expected')};
+ await assert.rejects(verifyBaseLedgerAdmission({...input,first,permit:signed({...p,databaseResourceId:'db-OTHERINSTANCE'})}),
+  /differs from the approved restore drill source/);
+ await assert.rejects(verifyBaseLedgerAdmission({...input,first,recoveryDocuments:{...input.recoveryDocuments,
+  teardown:Buffer.concat([input.recoveryDocuments.teardown,Buffer.from(' ')])}}),/completed production ledger restore drill/);
+ const late=await admittedFixture(915000);
+ await assert.rejects(verifyBaseLedgerAdmission(late.input),/completed after the finalized launch/);
 });
 test('installation refuses changed customer rights or absent legal evidence before chain observation',async()=>{
  const {input}=await admittedFixture();
