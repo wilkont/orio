@@ -36,7 +36,7 @@ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453'
  Object.entries({'controller':deployment.controller,'currency':deployment.currency,'reserve-vault':deployment.vault,
  'withdrawal-claims':deployment.claims,'master':deployment.master,'launch-authority':authority}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
 
-function fixture(opts:{expiry?:number;payoutBlock?:number;differentUnits?:boolean;wrongCommitment?:boolean;
+function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number;differentUnits?:boolean;wrongCommitment?:boolean;
  badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean;approvalSetDigest?:string}={}){
  const expiry=opts.expiry??950,expiryWord=hash(expiry);
  const approved=opts.approvalSetDigest??activation.approvalSetDigest;
@@ -61,6 +61,7 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;differentUnits?:boolea
   const tx=params[0],isLaunch=tx===activation.transactionHash,n=isLaunch?11:opts.payoutBlock??12;
   const identity={transactionHash:tx,blockNumber:quantity(n),blockHash:hash(n)};
   const log=(i:number,address:string,topics:string[],data:string)=>({...identity,logIndex:quantity(i),address,topics,data,removed:false});
+  const payoutLogIndex=opts.payoutLogIndex??4;
   const units=hash(opts.differentUnits&&sourceId==='second'?101:100),recipient=addrWord(address(50));
   const payload='f5a8fbfb'+approved.slice(2)+expiryWord.slice(2);
   const executionData=addrWord(deployment.controller)+[opts.badExecutionData?1:0,96,68].map(n=>hash(n).slice(2)).join('')+payload.padEnd(192,'0');
@@ -68,11 +69,11 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;differentUnits?:boolea
    [log(2,deployment.controller,['0x5926150a0070f9d523bfbd0d8ad9be3d6806e99f6636adbc8e05ec4828593a9b',approved],
     opts.wrongExpiry?hash(expiry+1):expiryWord),log(3,authority,['0xc2617efa69bab66782fa219543714338489c4e9e178271560a91b82c3f612b58',
      opts.badOperation?hash(52):activation.operationId,hash(0)],executionData)]:
-   [log(3,deployment.master,[autonomousTopics.transfer,addrWord(deployment.claims),recipient],units),
-    log(4,deployment.claims,[autonomousTopics.claim,recipient],units)]};
+   [log(payoutLogIndex-1,deployment.master,[autonomousTopics.transfer,addrWord(deployment.claims),recipient],units),
+    log(payoutLogIndex,deployment.claims,[autonomousTopics.claim,recipient],units)]};
  }});
- return {deployment,contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...activation,approvalSetDigest:approved,authorizationExpiresAt:String(expiry)},receipt,
-  first:reader('first'),second:reader('second'),nowSeconds:940};
+ return {deployment,contractSetDigest:sha(runtimeManifest),runtimeManifest,activation:{...activation,approvalSetDigest:approved,authorizationExpiresAt:String(expiry)},
+  receipt:{...receipt,logIndex:String(opts.payoutLogIndex??4)},first:reader('first'),second:reader('second'),nowSeconds:940};
 }
 
 test('verifies both finalized launch and Base payout while exposing no customer wallet data and posting nothing',async()=>{
@@ -94,6 +95,14 @@ test('rejects stale activation, wrong release commitment, pre-activation and dis
  ] as const)await assert.rejects(observeBaseSettlement(fixture(options)),message);
  const f=fixture();
  await assert.rejects(observeBaseSettlement({...f,deployment:{...deployment,claims:address(99)}}),/manifest/);
+});
+test('accepts a receipt later in the activation block from the exact log cursor',async()=>{
+ const result=await observeBaseSettlement(fixture({payoutBlock:11,payoutLogIndex:6}));
+ assert.equal(result.activation.blockNumber,result.receipt.blockNumber);
+ assert.equal(result.activation.logIndex,'2');
+ assert.equal(result.receipt.logIndex,'6');
+ assert.equal(result.ledgerPosted,false);
+ await assert.rejects(observeBaseSettlement(fixture({payoutBlock:11,payoutLogIndex:1})),/precedes|outside|before/);
 });
 test('allowing Base receipt observations does not allow the database writer to start on mainnet',()=>{
  const f=fixture(),unused={} as Pool;
