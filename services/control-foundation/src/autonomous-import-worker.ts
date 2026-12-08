@@ -42,7 +42,19 @@ export class AutonomousImportWorker {
    return {number:chainQuantity(h.number),hash:chainHash(h.hash)};
   }));
   const final=heads[0]!.number<heads[1]!.number?heads[0]!.number:heads[1]!.number;
-  if(final<from||final===from&&after===last)return {state:'WAITING',throughBlock:cursor.blockNumber};
+  if(final<from)return {state:'WAITING',throughBlock:cursor.blockNumber};
+  if(final===from&&after===last){
+   // A fully processed height still requires agreement on its finalized identity.
+   const hashes=await Promise.all([this.first,this.second].map(async (source,i)=>{
+    const head=heads[i]!;
+    if(head.number===final)return head.hash;
+    const block=chainObject(await source.request('eth_getBlockByNumber',[hex(final),false]));
+    if(chainQuantity(block.number)!==final)throw Error('Autonomous worker completed block height mismatch');
+    return chainHash(block.hash);
+   }));
+   if(hashes[0]!==hashes[1])throw Error('Autonomous worker sources disagree on the completed finalized block');
+   return {state:'WAITING',throughBlock:cursor.blockNumber};
+  }
   const windowEnd=from+this.maxBlocksPerStep-1n;
   const to=final<windowEnd?final:windowEnd;
   const read=async(source:AutonomousReader,head:{number:bigint;hash:string})=>{

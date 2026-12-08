@@ -168,6 +168,23 @@ test('uses the lower finalized head, bounds catch-up and waits after the complet
  lag.target.cursor=async()=>({blockNumber:'1',logIndex:((1n<<256n)-1n).toString()});
  assert.equal((await lag.worker().step()).state,'WAITING');assert.equal(lag.calls.length,1);
 });
+test('a fully processed cursor must not hide a finalized block disagreement',async()=>{
+ const complete=((1n<<256n)-1n).toString();
+ const sameHeight=fixture([], (s,m,p,v)=>s==='second'&&m==='eth_getBlockByNumber'&&p[0]==='finalized'
+  ?{number:'0x2',hash:hash(99)}:v);
+ sameHeight.target.cursor=async()=>({blockNumber:'2',logIndex:complete});
+ await assert.rejects(sameHeight.worker().step(),/sources disagree on the completed finalized block/);
+ assert.deepEqual(sameHeight.calls,[]);
+
+ const differentHeights=fixture([], (s,m,p,v)=>{
+  if(m==='eth_getLogs')assert.fail('A completed block needs only a canonical anchor check');
+  if(m==='eth_getBlockByNumber'&&s==='first'&&p[0]==='0x1')return {number:'0x1',hash:hash(99)};
+  return m==='eth_getBlockByNumber'&&s==='second'&&p[0]==='finalized'?{number:'0x1',hash:hash(1)}:v;
+ });
+ differentHeights.target.cursor=async()=>({blockNumber:'1',logIndex:complete});
+ await assert.rejects(differentHeights.worker().step(),/sources disagree on the completed finalized block/);
+ assert.deepEqual(differentHeights.calls,[]);
+});
 test('respects the hosted provider log range on both sources',async()=>{
  const ranges:{fromBlock:string;toBlock:string}[]=[];
  const f=fixture([],(_source,method,params,value)=>{
