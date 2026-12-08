@@ -8,13 +8,27 @@ const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const count=/^(?:0|[1-9][0-9]{0,19})(?![\s\S])/;
 const hash=/^[a-f0-9]{64}(?![\s\S])/;
 const resource=/^db-[A-Z0-9]{8,64}(?![\s\S])/;
+const managedRdsSecret=/^arn:aws:secretsmanager:us-east-1:720232346199:secret:rds!db-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-[a-zA-Z0-9]{6}(?![\s\S])/;
 
 interface RestoreSnapshot {
  head:Checkpoint;accounts:string;postings:string;outbox:string;balancesDigest:string;
 }
 
 export interface BaseLedgerRestoreBaseline {
- status:'BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED';sourceResourceId:string;checkpointArn:string;snapshot:RestoreSnapshot;
+ status:'BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED';sourceResourceId:string;checkpointArn:string;
+ sourceCredentialArnSha256:string;snapshot:RestoreSnapshot;
+}
+
+/** Admit metadata for the exact database after its physical identity has verified. */
+export function requireBaseLedgerManagedCredential(secret:unknown,sourceCredentialArnSha256?:string) {
+ const info=secret as {SecretArn?:unknown;SecretStatus?:unknown}|undefined;
+ const arn=info?.SecretArn;
+ if(info?.SecretStatus!=='active'||typeof arn!=='string'||!managedRdsSecret.test(arn))
+  throw Error('Expected an active, account-bound RDS managed credential');
+ const arnSha256=sha(Buffer.from(arn));
+ if(sourceCredentialArnSha256!==undefined&&(!hash.test(sourceCredentialArnSha256)||arnSha256===sourceCredentialArnSha256))
+  throw Error('Restore credential must differ from the exact source credential');
+ return {arn,arnSha256};
 }
 
 /** Runs on the caller's read-only SQL snapshot after its physical DB identity and TLS are verified.
@@ -43,7 +57,8 @@ export function readBaseLedgerRestoreBaseline(bytes:Buffer,expectedDigest:string
   throw Error('Expected an independently pinned production ledger checkpoint baseline');
  const baseline=JSON.parse(bytes.toString('utf8')) as BaseLedgerRestoreBaseline;
  const s=baseline?.snapshot;
- if(baseline?.status!=='BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED'||baseline.sourceResourceId!==sourceResourceId||baseline.checkpointArn!==checkpointArn||!s||!s.head||
+ if(baseline?.status!=='BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED'||baseline.sourceResourceId!==sourceResourceId||baseline.checkpointArn!==checkpointArn||
+  typeof baseline.sourceCredentialArnSha256!=='string'||!hash.test(baseline.sourceCredentialArnSha256)||!s||!s.head||
   ![s.head.sequence,s.accounts,s.postings,s.outbox].every(v=>typeof v==='string'&&count.test(v))||
   ![s.head.eventHash,s.balancesDigest].every(v=>typeof v==='string'&&hash.test(v))||s.outbox!==s.head.sequence)
   throw Error('Baseline identity or digest data does not match the reviewed checkpoint');

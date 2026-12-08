@@ -13,6 +13,7 @@ const hash=/^[a-f0-9]{64}(?![\s\S])/;
 const base='arn:aws:cloudformation:us-east-1:720232346199:stack/';
 const checkpoint=/^arn:aws:rds:us-east-1:720232346199:snapshot:orio-base-ledger-checkpoint-([a-f0-9]{12})(?![\s\S])/;
 const uuid='[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\\s\\S])';
+const managedRdsSecret=/^arn:aws:secretsmanager:us-east-1:720232346199:secret:rds!db-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-[a-zA-Z0-9]{6}(?![\s\S])/;
 const text=(value:unknown,pattern:RegExp):value is string=>typeof value==='string'&&pattern.test(value);
 const time=(value:unknown)=>typeof value==='string'?Date.parse(value):NaN;
 
@@ -41,9 +42,12 @@ export function verifyBaseLaunchRecovery(deployment:Deployment,operations:Buffer
     audit.status!=='BASE_LEDGER_RESTORED_JOURNAL_MATCHED'||audit.sourceResourceId!==restore.sourceResourceId||
     audit.cloneResourceId!==restore.cloneResourceId||audit.checkpointArn!==restore.snapshotArn||
     audit.metadataSha256!==documentDigests.restore||!text(audit.baselineSha256,hash)||
+    !text(audit.cloneManagedSecretArn,managedRdsSecret)||!text(audit.sourceCredentialArnSha256,hash)||
+    sha(Buffer.from(audit.cloneManagedSecretArn))===audit.sourceCredentialArnSha256||
     teardown.status!=='PRIVATE_BASE_LEDGER_RESTORE_TEARDOWN_VERIFIED'||teardown.sourceStackArn!==restore.sourceStackArn||
     teardown.restoreStackArn!==restore.restoreStackArn||teardown.sourceResourceId!==restore.sourceResourceId||
     teardown.cloneResourceId!==restore.cloneResourceId||teardown.restoreReceiptSha256!==documentDigests.restore||
+    teardown.restoreAuditSha256!==documentDigests.audit||teardown.cloneCredentialRemoved!==true||
     teardown.checkpointDeleted!==true||teardown.originalInstanceAvailable!==true||
     [restore,audit,teardown].some(report=>report.financialExecutionEnabled!==false))throw Error();
   const observedAt=time(restore.observedAt),checkedAt=time(audit.checkedAt),completedAt=time(teardown.observedAt);

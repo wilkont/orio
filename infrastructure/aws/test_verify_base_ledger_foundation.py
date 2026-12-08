@@ -3,6 +3,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
 import unittest
 
 
@@ -22,6 +23,8 @@ TEMPLATE = Path(__file__).with_name("base-ledger-production-foundation.yaml").re
 CLONE = f"orio-base-ledger-restore-{RUN_ID}"
 RESTORE_STACK = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{CLONE}/a3e2c6e5-ec50-49b0-af1f-30e1a77be561"
 RESTORE_GROUP = "sg-123456789abcdef01"
+SOURCE_SECRET = f"arn:aws:secretsmanager:us-east-1:{ACCOUNT}:secret:rds!db-12345678-1234-1234-1234-123456789abc-AbC123"
+CLONE_SECRET = f"arn:aws:secretsmanager:us-east-1:{ACCOUNT}:secret:rds!db-12345678-1234-1234-1234-123456789abd-DeF456"
 
 
 def preview_fixture():
@@ -66,7 +69,7 @@ def aws_fixture():
              DBName="orio_base_ledger", DBInstanceStatus="available", Engine="postgres", EngineVersion="17.5", KmsKeyId=ENCRYPTION_KEY,
               DBInstanceClass="db.t4g.medium", StorageType="gp3", AllocatedStorage=20, PubliclyAccessible=False,
               StorageEncrypted=True, MultiAZ=True, BackupRetentionPeriod=14, IAMDatabaseAuthenticationEnabled=True,
-              MasterUsername="orio_base_admin", MasterUserSecret={"SecretStatus": "active", "SecretArn": "unreported"},
+              MasterUsername="orio_base_admin", MasterUserSecret={"SecretStatus": "active", "SecretArn": SOURCE_SECRET},
               Endpoint={"Address": f"{DATABASE}.example.us-east-1.rds.amazonaws.com", "Port": 5432},
               DBSubnetGroup={"VpcId": VPC, "DBSubnetGroupName": "DatabaseSubnets",
                              "Subnets": [{"SubnetIdentifier": name} for name in subnets[:2]]},
@@ -154,35 +157,63 @@ def restore_teardown_fixture():
         ("ec2", "describe-network-interfaces", f"Name=group-id,Values={RESTORE_GROUP}", "NetworkInterfaces"),
     ):
         fixture[(service, operation, "--filters", selector, "--no-paginate")] = {key: []}
-    return body, fixture
+    audit = json.dumps({"status": "BASE_LEDGER_RESTORED_JOURNAL_MATCHED", "sourceResourceId": receipt["sourceResourceId"],
+                        "cloneResourceId": receipt["cloneResourceId"], "metadataSha256": sha256(body).hexdigest(),
+                        "checkpointArn": SNAPSHOT, "financialExecutionEnabled": False,
+                        "sourceCredentialArnSha256": sha256(SOURCE_SECRET.encode()).hexdigest(),
+                        "cloneManagedSecretArn": CLONE_SECRET}).encode()
+    return body, audit, fixture
+
+
+def inspect_teardown(body, audit, fixture, secret_error=b"(ResourceNotFoundException) when calling the DescribeSecret operation"):
+    def aws(*args):
+        if args == ("secretsmanager", "describe-secret", "--secret-id", CLONE_SECRET):
+            if secret_error is None:
+                return {"ARN": CLONE_SECRET, "DeletedDate": "future"}
+            raise subprocess.CalledProcessError(254, "aws", stderr=secret_error)
+        return fixture.pop(args)
+
+    return FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(), audit,
+                                                          sha256(audit).hexdigest(), aws)
 
 
 class BaseLedgerFoundationTest(unittest.TestCase):
     def test_teardown_checks_stack_and_physical_absence_and_source_availability(self):
-        body, fixture = restore_teardown_fixture()
-        report = FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(),
-                                                               lambda *args: fixture.pop(args))
+        body, audit, fixture = restore_teardown_fixture()
+        report = inspect_teardown(body, audit, fixture)
         self.assertEqual(fixture, {})
         self.assertTrue(report["checkpointDeleted"] and report["originalInstanceAvailable"])
+        self.assertTrue(report["cloneCredentialRemoved"])
+        self.assertEqual(report["restoreAuditSha256"], sha256(audit).hexdigest())
         self.assertFalse(report["financialExecutionEnabled"])
         self.assertEqual(report["restoreStackArn"], RESTORE_STACK)
 
     def test_teardown_rejects_each_leftover_partial_read_and_replaced_source(self):
-        body, shape = restore_teardown_fixture()
+        body, audit, shape = restore_teardown_fixture()
         for key, page in shape.items():
             if "--filters" not in key:
                 continue
             for changed in ({next(iter(page)): ["present"]}, {**page, "Marker": "more"}):
                 fixture = {**shape, key: changed}
                 with self.subTest(key=key, changed=changed), self.assertRaisesRegex(ValueError, "may still exist"):
-                    FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(), lambda *args: fixture[args])
-        _, fixture = restore_teardown_fixture()
+                    inspect_teardown(body, audit, fixture)
+        _, _, fixture = restore_teardown_fixture()
         fixture[("rds", "describe-db-instances", "--db-instance-identifier", DATABASE)]["DBInstances"][0]["DbiResourceId"] = "db-REPLACEMENT"
         with self.assertRaisesRegex(ValueError, "Original private ledger"):
-            FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(), lambda *args: fixture[args])
+            inspect_teardown(body, audit, fixture)
         with self.assertRaisesRegex(ValueError, "independently pinned"):
-            FOUNDATION.verify_foundation_restore_teardown(STACK, body + b"\n", sha256(body).hexdigest(),
+            FOUNDATION.verify_foundation_restore_teardown(STACK, body + b"\n", sha256(body).hexdigest(), audit, sha256(audit).hexdigest(),
                                                           lambda *_: self.fail("Unexpected AWS access"))
+
+    def test_teardown_rejects_pending_deletion_permission_denial_and_source_credential_reuse(self):
+        for error, message in [(None, "pending deletion"), (b"(AccessDeniedException) when calling the DescribeSecret operation", "did not confirm")]:
+            body, audit, fixture = restore_teardown_fixture()
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, message):
+                inspect_teardown(body, audit, fixture, error)
+        body, audit, fixture = restore_teardown_fixture()
+        reused = json.dumps({**json.loads(audit), "cloneManagedSecretArn": SOURCE_SECRET}).encode()
+        with self.assertRaisesRegex(ValueError, "reused restore credential"):
+            inspect_teardown(body, reused, fixture)
 
     def test_restore_readback_pins_exact_physical_clone_and_keeps_integrity_pending(self):
         source, clone, _, pin = restore_readback_fixture()

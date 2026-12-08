@@ -203,7 +203,7 @@ test('approval CLI prepares and collects private release files offline without o
 
 test('launch drafts require the exact signed restore, SQL and teardown evidence before any chain reads',async()=>{
  const noRead={sourceId:'unreachable',async request(){assert.fail('read chain with invalid restore evidence');}};
- for(const recovery of ['missing-teardown','wrong-clone','different-release','future-report','different-receipt'] as const)
+ for(const recovery of ['missing-teardown','wrong-clone','different-release','future-report','different-receipt','reused-credential','retained-credential'] as const)
   await assert.rejects(prepareBaseActivation({...fixture({recovery}),first:noRead,second:noRead}),/completed production ledger restore drill/);
  const f=fixture();
  await assert.rejects(prepareBaseActivation({...f,first:noRead,second:noRead,
