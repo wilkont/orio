@@ -7,6 +7,7 @@ import {createTxFromRLP} from '@ethereumjs/tx';
 import {createBlock} from '@ethereumjs/block';
 import {runTx} from '@ethereumjs/vm';
 import { compileContracts } from '../scripts/compile.mjs';
+import { observeBaseWalletReceipt } from '../scripts/observe-base-wallet-receipt.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
@@ -404,6 +405,26 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  }});
  const creationEvidence={...archivedCreation,first:reply('enroll-one'),second:reply('enroll-two')};
  const creationReceipt=await verifyFinalizedBaseWalletEnrollment(creationEvidence);
+ const receiptConfigs=['first','second'].map(sourceId=>({sourceId,endpoint:`https://${sourceId}.wallet-fixture.invalid/rpc`}));
+ const transport=(readers,requests)=>async(url,options)=>{
+  const host=new URL(url).hostname;
+  const reader=host==='first.wallet-fixture.invalid'?readers[0]:readers[1];
+  const {id,method,params}=JSON.parse(options.body);
+  requests.push({method,params});
+  return Response.json({id,jsonrpc:'2.0',result:await reader.request(method,params)});
+ };
+ const requests=[];
+ const observed=await observeBaseWalletReceipt('enrollment','success',archivedCreation,...receiptConfigs,
+  transport([creationEvidence.first,creationEvidence.second],requests));
+ assert.deepEqual(observed,creationReceipt);
+ assert.deepEqual(new Set(requests.map(row=>row.method)),new Set([
+  'eth_chainId','eth_getTransactionReceipt','eth_getBlockByNumber','eth_getTransactionByHash','eth_getCode','eth_call',
+ ]));
+ assert.ok(!JSON.stringify(requests).includes(signedCreation));
+ await assert.rejects(observeBaseWalletReceipt('enrollment','success',archivedCreation,receiptConfigs[0],
+  {...receiptConfigs[0],sourceId:'other-name'},()=>assert.fail('RPC reached before the provider identity check')),/distinct wallet receipt provider/);
+ await assert.rejects(observeBaseWalletReceipt('enrollment','success',{...archivedCreation,expectedArchiveDigest:sha(Buffer.from('other'))},
+  ...receiptConfigs,()=>assert.fail('RPC reached before the archive check')),/Untrusted wallet enrollment archive/);
  assert.equal(creationReceipt.receipt.walletRuntimeSha256,sha(await runtime(predicted)));
  assert.equal(creationReceipt.receipt.outerExecutionWei,String(creation.totalGasSpent*9n));
  assert.equal(creationReceipt.cost.outcome,'SUCCESS');
@@ -620,6 +641,15 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(fees.cost.outcome,'SUCCESS');
  assert.equal(fees.cost.executionRef,'eip155:8453:tx:'+submission.transactionHash);
  assert.equal(fees.ledgerPosted,false);
+ const recoveredRequests=[];
+ assert.deepEqual(await observeBaseWalletReceipt('recovery','success',receiptInput,...receiptConfigs,
+  transport([receiptInput.first,receiptInput.second],recoveredRequests)),fees);
+ assert.ok(!JSON.stringify(recoveredRequests).includes(raw));
+ const sameSecondConsent=new Date(Number(f.time())*1000+600).toISOString();
+ const sameSecondArchive=archive({...seal,consentVerifiedAt:sameSecondConsent});
+ const sameSecondReceipt=await observeBaseWalletReceipt('recovery','success',{...receiptInput,...sameSecondArchive},...receiptConfigs,
+  transport([receiptInput.first,receiptInput.second],[]));
+ assert.equal(sameSecondReceipt.cost.executionRef,fees.cost.executionRef);
  const failed=await verifyFinalizedBaseRecoveryFailure({...receiptInput,first:chain('one','late-failure'),second:chain('two','late-failure')});
  assert.equal(failed.cost.outcome,'REVERT');
  assert.equal(failed.cost.executionRef,fees.cost.executionRef);
@@ -627,5 +657,7 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(failed.outsideQuotedFees,true);
  assert.equal(failed.customerChargeAllowed,false);
  assert.equal(failed.networkWei,String(reverted.totalGasSpent*9n+23n));
+ assert.deepEqual(await observeBaseWalletReceipt('recovery','revert',receiptInput,...receiptConfigs,
+  transport([chain('one','late-failure'),chain('two','late-failure')],[])),failed);
  await assert.rejects(verifyFinalizedBaseRecoveryFailure(receiptInput),/failed or receipt mismatch/);
 });

@@ -31,6 +31,11 @@ function verifiedArchive({archiveBytes,expectedArchiveDigest}){
  return {intent,quote,authorizationDigest,consentVerifiedAt,signed};
 }
 
+export function baseWalletEnrollmentReceiptScope(input){
+ const {intent,signed}=verifiedArchive(input);
+ return {sender:intent.relayer,transactionHash:signed.hash,runtimeAddresses:[intent.transaction.to,intent.account]};
+}
+
 /** Prepare an immutable submission binding. This checks signed bytes but does not authorize or attempt broadcast. */
 export function verifySignedBaseWalletEnrollmentSubmission(input){
  const {intent,quote,authorizationDigest,consentVerifiedAt,signed}=verifiedArchive(input);

@@ -24,10 +24,8 @@ export async function verifyFinalizedBaseRecoveryFailure(input){
  return verifyFinalized(input,true);
 }
 
-async function verifyFinalized(input,failed){
- const {first,second,archiveBytes,expectedArchiveDigest}=input;
- if(first===second)throw Error('Two independent recovery receipt providers are required');
- requireChainSources(first,second);
+function verifiedRecoveryArchive(input){
+ const {archiveBytes,expectedArchiveDigest}=input;
  if(!Buffer.isBuffer(archiveBytes)||!archiveBytes.length||archiveBytes.length>32_768||
   !digest(expectedArchiveDigest)||sha(archiveBytes)!==expectedArchiveDigest)
   throw Error('Untrusted recovery submission archive');
@@ -48,6 +46,20 @@ async function verifyFinalized(input,failed){
   signed.gasLimit!==gasUnits(operation.executionGasLimit)||signed.maxFeePerGas!==gasUnits(operation.maxFeePerGasWei)||
   signed.maxPriorityFeePerGas===null||signed.maxPriorityFeePerGas>signed.maxFeePerGas||!signed.hash)
   throw Error('Signed transaction differs from the guarded recovery quote');
+ return {intent,quote,authorization,authorizationDigest,consentVerifiedAt,wallet,signed};
+}
+
+export function baseWalletRecoveryReceiptScope(input){
+ const {intent,signed}=verifiedRecoveryArchive(input);
+ return {sender:intent.relayer,transactionHash:signed.hash,runtimeAddresses:[intent.account]};
+}
+
+async function verifyFinalized(input,failed){
+ const {first,second,expectedArchiveDigest}=input;
+ if(first===second)throw Error('Two independent recovery receipt providers are required');
+ requireChainSources(first,second);
+ const {intent,quote,authorization,authorizationDigest,consentVerifiedAt,wallet,signed}=verifiedRecoveryArchive(input);
+ const operation=quote.operations[0];
  const hash=signed.hash;
  const peers=await Promise.allSettled([first,second].map(async reader=>{
   const seen=await finalizedReceipt(reader,'8453',hash,failed?'0x0':'0x1'),receipt=seen.receipt;
@@ -63,7 +75,7 @@ async function verifyFinalized(input,failed){
   const block=chainObject(await reader.request('eth_getBlockByNumber',[hex(seen.blockNumber),false]));
   const time=chainQuantity(block.timestamp);
   if(chainHash(block.hash)!==seen.blockHash||chainQuantity(block.number)!==BigInt(seen.blockNumber)||
-   time<BigInt(intent.readyAt)||(!failed&&time>=BigInt(intent.validUntil))||time*1000n<BigInt(Date.parse(consentVerifiedAt)))
+   time<BigInt(intent.readyAt)||(!failed&&time>=BigInt(intent.validUntil))||time<BigInt(Math.floor(Date.parse(consentVerifiedAt)/1000)))
    throw Error('Finalized recovery occurred outside the authorized time window');
   const pin={blockHash:seen.blockHash,requireCanonical:true};
   const bytecode=await reader.request('eth_getCode',[intent.account,pin]);
