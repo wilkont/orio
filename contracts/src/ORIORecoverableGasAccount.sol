@@ -9,9 +9,9 @@ import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/Signa
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-/// @notice Separate qualification candidate: delayed threshold recovery, no privileged asset transfer.
+/// @notice Shared delayed threshold recovery, no privileged asset transfer.
 /// @dev Guardian independence, passkey enrollment and relayer gas collection are operational qualification inputs.
-contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyGuard {
+abstract contract ORIORecoverableGasAccountCore is BaseAccount, IERC1271, EIP712, ReentrancyGuard {
     struct Approval { address guardian; bytes signature; }
     struct Recovery { address nextOwner; uint48 readyAt; bytes32 authorization; }
     bytes32 private constant AUTHORIZATION = keccak256("AccountAuthorization(bytes32 digest,uint256 ownerRevision)");
@@ -36,7 +36,7 @@ contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyG
     constructor(IEntryPoint entry, address approvedPaymaster, address initialOwner, address[] memory recoveryGuardians,
         uint256 requiredApprovals, uint48 delay) EIP712("ORIO Recoverable Account", "1")
     {
-        require((block.chainid == 84532 || block.chainid == 31337) && address(entry).code.length > 0
+        require(address(entry).code.length > 0
             && approvedPaymaster.code.length > 0 && initialOwner != address(0) && initialOwner != address(this)
             && recoveryGuardians.length >= 2 && recoveryGuardians.length <= 5 && requiredApprovals >= 2
             && requiredApprovals <= recoveryGuardians.length && delay >= 2 days && delay <= 30 days, InvalidConfiguration());
@@ -53,9 +53,13 @@ contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyG
         return _hashTypedDataV4(keccak256(abi.encode(AUTHORIZATION,digest,ownerRevision)));
     }
     function isValidSignature(bytes32 digest,bytes memory signature) public view override returns(bytes4){
-        return pendingRecovery.nextOwner == address(0) && SignatureChecker.isValidSignatureNow(owner,authorizationHash(digest),signature)
+        return pendingRecovery.nextOwner == address(0) && _validOwnerSignature(authorizationHash(digest),signature)
             ? IERC1271.isValidSignature.selector : bytes4(0xffffffff);
     }
+    function _validOwnerSignature(bytes32 digest, bytes memory signature) internal view virtual returns (bool) {
+        return SignatureChecker.isValidSignatureNow(owner, digest, signature);
+    }
+    function _afterOwnerRecovery(address newOwner) internal virtual {}
     function recoveryHash(address nextOwner,uint48 validUntil) public view returns(bytes32){
         return _hashTypedDataV4(keccak256(abi.encode(RECOVERY,nextOwner,ownerRevision,recoveryNonce,validUntil)));
     }
@@ -80,13 +84,14 @@ contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyG
     /// @dev A separately gas-authorized relayer may submit this while account execution is frozen.
     function cancelRecovery(uint48 validUntil,bytes calldata ownerSignature) external nonReentrant {
         require(pendingRecovery.nextOwner != address(0) && validUntil >= block.timestamp && validUntil <= block.timestamp+1 days
-            && SignatureChecker.isValidSignatureNow(owner,cancellationHash(validUntil),ownerSignature), Unauthorized());
+            && _validOwnerSignature(cancellationHash(validUntil),ownerSignature), Unauthorized());
         bytes32 digest=pendingRecovery.authorization;delete pendingRecovery;emit RecoveryCancelled(digest);
     }
     function finalizeRecovery() external nonReentrant {
         Recovery memory recovery=pendingRecovery;
         require(recovery.nextOwner != address(0) && block.timestamp >= recovery.readyAt, InvalidRecovery());
         address previous=owner;owner=recovery.nextOwner;ownerRevision++;delete pendingRecovery;
+        _afterOwnerRecovery(owner);
         emit OwnerRecovered(previous,owner,ownerRevision);
     }
     function _requireForExecute() internal view override {
@@ -107,4 +112,14 @@ contract ORIORecoverableGasAccount is BaseAccount, IERC1271, EIP712, ReentrancyG
         return isValidSignature(userOpHash,operation.signature) == IERC1271.isValidSignature.selector ? 0 : 1;
     }
     function _payPrefund(uint256 missingAccountFunds) internal pure override {require(missingAccountFunds==0,Unauthorized());}
+}
+
+/// @notice Qualification-only network surface.
+contract ORIORecoverableGasAccount is ORIORecoverableGasAccountCore {
+    constructor(IEntryPoint entry, address approvedPaymaster, address initialOwner, address[] memory recoveryGuardians,
+        uint256 requiredApprovals, uint48 delay)
+        ORIORecoverableGasAccountCore(entry, approvedPaymaster, initialOwner, recoveryGuardians, requiredApprovals, delay)
+    {
+        if (block.chainid != 84532 && block.chainid != 31337) revert InvalidConfiguration();
+    }
 }

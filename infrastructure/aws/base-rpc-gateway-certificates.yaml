@@ -1,0 +1,38 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Separate non-exportable TLS certificates for the two private ORIO Base RPC listeners.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  PrimaryCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Condition: Target
+    Properties:
+      DomainName: base-rpc-primary.orio.io
+      KeyAlgorithm: EC_prime256v1
+      CertificateExport: DISABLED
+      CertificateTransparencyLoggingPreference: ENABLED
+      ValidationMethod: DNS
+      Tags:
+        - {Key: Project, Value: ORIO-SPC-3}
+        - {Key: Gateway, Value: primary}
+  SecondaryCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Condition: Target
+    Properties:
+      DomainName: base-rpc-secondary.orio.io
+      KeyAlgorithm: EC_prime256v1
+      CertificateExport: DISABLED
+      CertificateTransparencyLoggingPreference: ENABLED
+      ValidationMethod: DNS
+      Tags:
+        - {Key: Project, Value: ORIO-SPC-3}
+        - {Key: Gateway, Value: secondary}
+Outputs:
+  PrimaryCertificateArn:
+    Condition: Target
+    Value: !Ref PrimaryCertificate
+  SecondaryCertificateArn:
+    Condition: Target
+    Value: !Ref SecondaryCertificate

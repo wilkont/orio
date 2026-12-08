@@ -1,0 +1,425 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Paused private ORIO Base settlement writer with two isolated RPC PrivateLink endpoints.",
+  "Parameters": {
+    "ArtifactBucket": {
+      "Type": "String",
+      "AllowedPattern": "orio-base-ledger-artifacts-720232346199(-[a-z0-9]{1,12})?"
+    },
+    "ArtifactVersion": {
+      "Type": "String",
+      "MinLength": 1,
+      "MaxLength": 1024
+    },
+    "ArtifactSha256": {
+      "Type": "String",
+      "AllowedPattern": "[0-9a-f]{64}"
+    },
+    "CodeSha256": {
+      "Type": "String",
+      "AllowedPattern": "[A-Za-z0-9+/]{43}="
+    },
+    "Vpc": {
+      "Type": "AWS::EC2::VPC::Id"
+    },
+    "PrivateComputeSubnets": {
+      "Type": "List<AWS::EC2::Subnet::Id>"
+    },
+    "DatabaseGroup": {
+      "Type": "AWS::EC2::SecurityGroup::Id"
+    },
+    "DatabaseResourceId": {
+      "Type": "String",
+      "AllowedPattern": "db-[A-Z0-9]{8,64}"
+    },
+    "DatabaseHost": {
+      "Type": "String",
+      "AllowedPattern": "orio-base-ledger-prod\\.[a-z0-9]+\\.us-east-1\\.rds\\.amazonaws\\.com"
+    },
+    "AuthorizationId": {
+      "Type": "String",
+      "AllowedPattern": "[0-9a-f]{64}"
+    },
+    "PrimaryRpcService": {
+      "Type": "String",
+      "AllowedPattern": "com\\.amazonaws\\.vpce\\.us-east-1\\.vpce-svc-[a-f0-9]{17}"
+    },
+    "SecondaryRpcService": {
+      "Type": "String",
+      "AllowedPattern": "com\\.amazonaws\\.vpce\\.us-east-1\\.vpce-svc-[a-f0-9]{17}"
+    }
+  },
+  "Conditions": {
+    "Target": {
+      "Fn::And": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "AWS::AccountId"
+            },
+            "720232346199"
+          ]
+        },
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "AWS::Region"
+            },
+            "us-east-1"
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Condition": "Target",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/orio-base-ledger-prod",
+        "RetentionInDays": 30
+      }
+    },
+    "WorkerGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Condition": "Target",
+      "Properties": {
+        "GroupDescription": "Only bound PostgreSQL and Base RPC interface endpoint egress",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 5432,
+            "ToPort": 5432,
+            "DestinationSecurityGroupId": {
+              "Ref": "DatabaseGroup"
+            }
+          },
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "DestinationSecurityGroupId": {
+              "Ref": "RpcEndpointGroup"
+            }
+          }
+        ]
+      }
+    },
+    "DatabaseIngress": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Condition": "Target",
+      "Properties": {
+        "GroupId": {
+          "Ref": "DatabaseGroup"
+        },
+        "SourceSecurityGroupId": {
+          "Ref": "WorkerGroup"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 5432,
+        "ToPort": 5432
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "Target",
+      "DependsOn": "Logs",
+      "Properties": {
+        "RoleName": "orio-base-ledger-runtime",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "OrioBaseLedgerExactRuntime",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ConnectOnlyExactDatabaseLogin",
+                  "Effect": "Allow",
+                  "Action": "rds-db:connect",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_ledger_worker"
+                  }
+                },
+                {
+                  "Sid": "WriteOnlyExactPrecreatedLogGroup",
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": "arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-ledger-prod:log-stream:*"
+                },
+                {
+                  "Sid": "LambdaVpcServiceRequired",
+                  "Effect": "Allow",
+                  "Resource": "*",
+                  "Action": [
+                    "ec2:CreateNetworkInterface",
+                    "ec2:DescribeNetworkInterfaces",
+                    "ec2:DescribeSubnets",
+                    "ec2:DeleteNetworkInterface",
+                    "ec2:AssignPrivateIpAddresses",
+                    "ec2:UnassignPrivateIpAddresses"
+                  ]
+                },
+                {
+                  "Sid": "DenyVpcNetworkApisFromFunctionCode",
+                  "Effect": "Deny",
+                  "Resource": "*",
+                  "Action": [
+                    "ec2:CreateNetworkInterface",
+                    "ec2:DescribeNetworkInterfaces",
+                    "ec2:DescribeSubnets",
+                    "ec2:DeleteNetworkInterface",
+                    "ec2:AssignPrivateIpAddresses",
+                    "ec2:UnassignPrivateIpAddresses"
+                  ],
+                  "Condition": {
+                    "ArnEquals": {
+                      "lambda:SourceFunctionArn": "arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod"
+                    }
+                  }
+                },
+                {
+                  "Sid": "DenySensitiveControlPlane",
+                  "Effect": "Deny",
+                  "Resource": "*",
+                  "Action": [
+                    "iam:*",
+                    "kms:Sign",
+                    "kms:CreateGrant",
+                    "lambda:*",
+                    "rds:*",
+                    "s3:*",
+                    "secretsmanager:*",
+                    "sts:AssumeRole*"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Version": {
+      "Type": "AWS::Lambda::Version",
+      "Condition": "Target",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "Writer"
+        },
+        "CodeSha256": {
+          "Ref": "CodeSha256"
+        },
+        "Description": {
+          "Fn::Sub": "ORIO Base ledger writer ${AuthorizationId} ${PrimaryRpcService} ${SecondaryRpcService}"
+        }
+      }
+    },
+    "Writer": {
+      "Type": "AWS::Lambda::Function",
+      "Condition": "Target",
+      "DependsOn": [
+        "DatabaseIngress",
+        "RpcEndpointIngress",
+        "PrimaryRpcEndpoint",
+        "SecondaryRpcEndpoint"
+      ],
+      "Properties": {
+        "FunctionName": "orio-base-ledger-prod",
+        "Runtime": "nodejs24.x",
+        "Handler": "src/base-ledger-writer-lambda-entry.handler",
+        "ReservedConcurrentExecutions": 0,
+        "MemorySize": 512,
+        "Timeout": 240,
+        "Role": {
+          "Fn::GetAtt": [
+            "Role",
+            "Arn"
+          ]
+        },
+        "VpcConfig": {
+          "SubnetIds": {
+            "Ref": "PrivateComputeSubnets"
+          },
+          "SecurityGroupIds": [
+            {
+              "Ref": "WorkerGroup"
+            }
+          ]
+        },
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ArtifactBucket"
+          },
+          "S3ObjectVersion": {
+            "Ref": "ArtifactVersion"
+          },
+          "S3Key": {
+            "Fn::Sub": "base-ledger-writer/${ArtifactSha256}.zip"
+          }
+        },
+        "Environment": {
+          "Variables": {
+            "ORIO_LEDGER_MODE": "BASE_LEDGER_PAUSED",
+            "ORIO_DATABASE_NAME": "orio_base_ledger",
+            "ORIO_DATABASE_USER": "orio_base_ledger_worker",
+            "ORIO_DATABASE_HOST": {
+              "Ref": "DatabaseHost"
+            },
+            "ORIO_LEDGER_INSTALL_AUTHORIZATION_ID": {
+              "Ref": "AuthorizationId"
+            }
+          }
+        }
+      }
+    },
+    "RpcEndpointGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Condition": "Target",
+      "Properties": {
+        "GroupDescription": "Stateful HTTPS replies for the private Base RPC interfaces",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": "10.79.0.64/26"
+          }
+        ]
+      }
+    },
+    "RpcEndpointIngress": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Condition": "Target",
+      "Properties": {
+        "GroupId": {
+          "Ref": "RpcEndpointGroup"
+        },
+        "SourceSecurityGroupId": {
+          "Ref": "WorkerGroup"
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 443,
+        "ToPort": 443
+      }
+    },
+    "PrimaryRpcEndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Condition": "Target",
+      "Properties": {
+        "VpcEndpointType": "Interface",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "ServiceName": {
+          "Ref": "PrimaryRpcService"
+        },
+        "PrivateDnsEnabled": true,
+        "SubnetIds": {
+          "Ref": "PrivateComputeSubnets"
+        },
+        "SecurityGroupIds": [
+          {
+            "Ref": "RpcEndpointGroup"
+          }
+        ]
+      }
+    },
+    "SecondaryRpcEndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Condition": "Target",
+      "Properties": {
+        "VpcEndpointType": "Interface",
+        "VpcId": {
+          "Ref": "Vpc"
+        },
+        "ServiceName": {
+          "Ref": "SecondaryRpcService"
+        },
+        "PrivateDnsEnabled": true,
+        "SubnetIds": {
+          "Ref": "PrivateComputeSubnets"
+        },
+        "SecurityGroupIds": [
+          {
+            "Ref": "RpcEndpointGroup"
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "WriterVersionArn": {
+      "Condition": "Target",
+      "Value": {
+        "Ref": "Version"
+      }
+    },
+    "PrimaryRpcEndpointId": {
+      "Condition": "Target",
+      "Value": {
+        "Ref": "PrimaryRpcEndpoint"
+      }
+    },
+    "SecondaryRpcEndpointId": {
+      "Condition": "Target",
+      "Value": {
+        "Ref": "SecondaryRpcEndpoint"
+      }
+    },
+    "WorkerGroupId": {
+      "Condition": "Target",
+      "Value": {
+        "Ref": "WorkerGroup"
+      }
+    },
+    "RpcEndpointGroupId": {
+      "Condition": "Target",
+      "Value": {
+        "Ref": "RpcEndpointGroup"
+      }
+    }
+  },
+  "Rules": {
+    "DistinctRpcServices": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "PrimaryRpcService"
+                  },
+                  {
+                    "Ref": "SecondaryRpcService"
+                  }
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "Use two distinct reviewed Base RPC endpoint services."
+        }
+      ]
+    }
+  }
+}

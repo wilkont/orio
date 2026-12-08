@@ -2,19 +2,25 @@ import {chainAddress,chainHash,chainObject,chainQuantity,finalizedReceipt,finali
 import type {ChainReader} from './chain-evidence.ts';
 import {gasDigest} from './gas-policy.ts';
 export interface AutonomousDeployment {
- id:string;chainId:'84532'|'31337';deploymentBlock:string;controller:string;currency:string;vault:string;master:string;claims:string;companyRecipient:string;masterDecimals:number;
+ id:string;chainId:'8453'|'84532'|'31337';deploymentBlock:string;controller:string;currency:string;vault:string;master:string;claims:string;companyRecipient:string;masterDecimals:number;
 }
 export interface AutonomousReader extends ChainReader {
  request(method:'eth_chainId'|'eth_getTransactionReceipt'|'eth_getBlockByNumber'|'eth_getLogs',params:unknown[]):Promise<unknown>;
 }
 export function autonomousConfiguration(input:AutonomousDeployment):AutonomousDeployment {
+ return validateAutonomousConfiguration(input,false);
+}
+function validateAutonomousConfiguration(input:AutonomousDeployment,replacementScope:boolean):AutonomousDeployment {
  const c=structuredClone(input);
- if(!/^[a-z][a-z0-9_-]{0,63}$/.test(c.id)||!['84532','31337'].includes(c.chainId)||!Number.isInteger(c.masterDecimals)||c.masterDecimals<0||c.masterDecimals>18)
+ if(!/^[a-z][a-z0-9_-]{0,63}$/.test(c.id)||!['8453','84532','31337'].includes(c.chainId)||!Number.isInteger(c.masterDecimals)||c.masterDecimals<0||c.masterDecimals>18)
   throw Error('Invalid autonomous qualification deployment');
  if(typeof c.deploymentBlock!=='string'||!/^(0|[1-9][0-9]{0,77})$/.test(c.deploymentBlock))throw Error('Invalid autonomous deployment block');
  const keys=['controller','currency','vault','master','claims'] as const;
  for(const key of keys)c[key]=chainAddress(c[key]);
  c.companyRecipient=chainAddress(c.companyRecipient);
+ if(c.chainId==='8453'&&(c.deploymentBlock==='0'||!replacementScope&&
+  (c.master!=='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||c.masterDecimals!==6)))
+  throw Error('Base mainnet observation requires native USDC and a deployment block');
  if(new Set(keys.map(key=>c[key])).size!==5||keys.some(key=>c[key]===zero)||c.companyRecipient===zero||keys.some(key=>c[key]===c.companyRecipient))throw Error('Invalid autonomous identities');
  return c;
 }
@@ -28,6 +34,13 @@ export const autonomousTopics={
  transfer:'0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
 };
 const zero='0x'+'0'.repeat(40);
+const zeroWord='0x'+'0'.repeat(64);
+// ERC-20 allows zero-value wallet transfers. Keep their logs in provider
+// agreement and position checks, but never require a monetary posting for them.
+export function isZeroWalletTransfer(currency:string,address:string,eventTopics:string[],data:unknown):boolean {
+ return address===currency&&eventTopics[0]===autonomousTopics.transfer&&eventTopics.length===3&&data===zeroWord&&
+  indexedAddress(eventTopics[1])!==zero&&indexedAddress(eventTopics[2])!==zero;
+}
 const topics=(l:Record<string,unknown>)=>{if(!Array.isArray(l.topics))throw Error('Missing event topics');return l.topics.map(chainHash);};
 function words(data:unknown,n:number):string[]{
  if(typeof data!=='string'||data.length!==2+n*64||!new RegExp('^0x[0-9a-fA-F]{'+n*64+'}$').test(data))throw Error('Invalid autonomous event encoding');
@@ -104,6 +117,20 @@ export async function verifyAutonomousExecution(first:ChainReader,second:ChainRe
  const [a,b]=await Promise.all([execution(first,c,tx,checkpointLogIndex),execution(second,c,tx,checkpointLogIndex)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Autonomous chain sources disagree');return a;
 }
+
+/** Narrow primitive for a separately authenticated replacement release. Current
+ * hosted/import paths continue to call verifyAutonomousExecution above. */
+export async function verifyReplacementAutonomousExecution(first:ChainReader,second:ChainReader,
+ input:AutonomousDeployment,transactionHash:string,checkpointLogIndex:string){
+ requireChainSources(first,second);
+ const c=validateAutonomousConfiguration(input,true),tx=chainHash(transactionHash);
+ if(c.chainId!=='8453'||c.master==='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
+    typeof checkpointLogIndex!=='string'||!/^(0|[1-9][0-9]{0,77})(?![\s\S])/.test(checkpointLogIndex))
+  throw Error('Invalid specialized Base replacement evidence scope');
+ const [a,b]=await Promise.all([execution(first,c,tx,checkpointLogIndex),execution(second,c,tx,checkpointLogIndex)]);
+ if(gasDigest(a)!==gasDigest(b))throw Error('Replacement settlement sources disagree');
+ return a;
+}
 export async function verifyAutonomousClaim(first:ChainReader,second:ChainReader,input:AutonomousDeployment,transactionHash:string,logIndex:string){
  requireChainSources(first,second);const c=autonomousConfiguration(input),tx=chainHash(transactionHash);
  if(typeof logIndex!=='string'||!/^(0|[1-9][0-9]*)$/.test(logIndex))throw Error('Invalid claim index');
@@ -123,7 +150,7 @@ export async function verifyAutonomousClaim(first:ChainReader,second:ChainReader
  * Large offline gaps fail closed rather than silently choosing a new starting point.
  */
 export async function verifyAutonomousCoverage(first:AutonomousReader,second:AutonomousReader,c:AutonomousDeployment,
- cursor:{block_number:string;log_index:string},target:{blockNumber:string;logIndex:string;transactionHash:string},ownedIndexes:string[]|null){
+ cursor:{block_number:string;log_index:string},target:{blockNumber:string;logIndex:string;transactionHash:string;blockHash?:string},ownedIndexes:string[]|null){
  const from=BigInt(cursor.block_number),to=BigInt(target.blockNumber);
  if(to<from||to-from>10000n)throw Error('Autonomous history requires bounded catch-up before import');
  const read=async(source:AutonomousReader)=>{
@@ -150,7 +177,10 @@ export async function verifyAutonomousCoverage(first:AutonomousReader,second:Aut
  const seen=new Set<string>(),owned=new Set(ownedIndexes??[]);
  for(const l of a){
   const position=l.blockNumber+':'+l.logIndex;if(seen.has(position))throw Error('Duplicate autonomous history position');seen.add(position);
+  if(isZeroWalletTransfer(c.currency,l.address,l.topics,l.data))continue;
   if(l.transactionHash!==target.transactionHash||!owned.has(l.logIndex))throw Error('Missing preceding autonomous event; import it first');
+  if(l.blockNumber!==target.blockNumber||target.blockHash!==undefined&&l.blockHash!==target.blockHash)
+   throw Error('Autonomous history position disagrees with finalized receipt');
  }
  if(ownedIndexes!==null&&!a.some(l=>l.transactionHash===target.transactionHash&&l.logIndex===target.logIndex))throw Error('Target missing from autonomous history');
 }

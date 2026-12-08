@@ -1,13 +1,32 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {spawnSync} from 'node:child_process';
+import {execFileSync,spawnSync} from 'node:child_process';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {Interface,keccak256,getCreateAddress} from 'ethers';
 import {manifest,decodeManifest,operationIds,unsigned,signed} from '../sdk/remaining-sepolia.ts';
 import {compileContracts} from '../scripts/compile.mjs';
 const path=new URL('../../infrastructure/aws/REMAINING_SEPOLIA_PLAN_2026-11-14.json',import.meta.url);
-test('approved batch binds current source, constructors, consecutive testnet nonces and child addresses',async()=>{
- const m=await manifest(),artifacts=compileContracts();let cap=0n;
+// This approval precedes later wallet and paymaster changes. Reproduce the actual
+// approval from its refreshed source commit; never repoint its signing manifest.
+const approvedSource='68b2fc36d4e5a2302910459708b32530307a5446';
+const root=fileURLToPath(new URL('../../',import.meta.url));
+const sourceRoot=new URL('../src/',import.meta.url).href;
+function historicalSource(url) {
+ if(!url.href.startsWith(sourceRoot))return readFileSync(url,'utf8');
+ const name=url.href.slice(sourceRoot.length);
+ assert.match(name,/^[A-Za-z0-9]+\.sol$/);
+ try{
+  return execFileSync('git',['show',`${approvedSource}:contracts/src/${name}`],{cwd:root,encoding:'utf8',timeout:10000});
+ }catch{
+  throw Error('Historical Sepolia sources unavailable: fetch the exact approval commit '+approvedSource);
+ }
+}
+test('approved historical batch binds archived bytecode, constructors, testnet nonces and child addresses',async()=>{
+ const approvedManifest=execFileSync('git',['show',approvedSource+':infrastructure/aws/REMAINING_SEPOLIA_PLAN_2026-11-14.json'],
+  {cwd:root,encoding:'utf8',timeout:10000});
+ assert.deepEqual(JSON.parse(readFileSync(path,'utf8')),JSON.parse(approvedManifest));
+ const m=await manifest(),artifacts=compileContracts(false,historicalSource);let cap=0n;
  for(let i=0;i<m.plans.length;i++){
   const p=m.plans[i],tx=await unsigned(p.operationId),a=artifacts['src/'+p.contract+'.sol'][p.contract];
   assert.equal(keccak256('0x'+a.evm.bytecode.object),p.creationBytecodeHash);

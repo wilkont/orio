@@ -22,6 +22,14 @@ test('empty catch-up requires an actually empty interval and range limits cannot
  await assert.rejects(verifyAutonomousCoverage(reader('a',[event(2,2,2)]),reader('b',[event(2,2,2)]),c,cursor,target,null),/Missing preceding/);
  await assert.rejects(verifyAutonomousCoverage(reader('a',[]),reader('b',[]),c,cursor,{...target,blockNumber:'10002'},null),/bounded catch-up/);
 });
+test('matching zero wallet transfers require no journal but still participate in history agreement',async()=>{
+ const noop={...event(1,1,1,autonomousTopics.transfer,c.currency),topics:[autonomousTopics.transfer,hash(7),hash(8)],data:hash(0)};
+ await verifyAutonomousCoverage(reader('a',[noop]),reader('b',[noop]),c,cursor,target,null);
+ await assert.rejects(verifyAutonomousCoverage(reader('a',[noop]),reader('b',[]),c,cursor,target,null),/sources disagree/);
+ await assert.rejects(verifyAutonomousCoverage(reader('a',[noop,noop]),reader('b',[noop,noop]),c,cursor,target,null),/Duplicate/);
+ const mint={...noop,topics:[autonomousTopics.transfer,hash(0),hash(8)]};
+ await assert.rejects(verifyAutonomousCoverage(reader('a',[mint]),reader('b',[mint]),c,cursor,target,null),/Missing preceding/);
+});
 test('autonomous HTTPS transport allows bounded event reads while ordinary chain reader and unsafe ranges reject',async()=>{
  let sent=0;
  const fetcher:typeof fetch=async()=>{sent++;return new Response(JSON.stringify({jsonrpc:'2.0',id:1,result:[]}));};
@@ -32,4 +40,27 @@ test('autonomous HTTPS transport allows bounded event reads while ordinary chain
  await assert.rejects(reader.request('eth_getLogs',[{...filter,address:[c.currency,c.currency,c.claims]}]));
  // Deliberately probe the runtime allowlist, outside the narrower static method type.
  await assert.rejects(Reflect.apply(old.request,old,['eth_getLogs',[filter]]));assert.equal(sent,1);
+});
+
+test('qualification RPC recovers throttled and unavailable providers without substituting a source',async()=>{
+ const requests:string[]=[];
+ const responses=[new Response('private provider details',{status:429,headers:{'Retry-After':'0'}}),
+  new Response('temporary upstream outage',{status:503}),Response.json({jsonrpc:'2.0',id:1,result:'0x14a34'})];
+ const fetcher:typeof fetch=async(input)=>{requests.push(String(input));return responses.shift()!;};
+ const reader=new HttpsAutonomousReader({sourceId:'one',endpoint:'https://example.com/rpc'},fetcher,true);
+ assert.equal(await reader.request('eth_chainId',[]),'0x14a34');
+ assert.deepEqual(requests,Array(3).fill('https://example.com/rpc'));
+});
+
+test('qualification RPC stops on permanent RPC errors and long provider cooldowns',async()=>{
+ for(const response of [
+  Response.json({jsonrpc:'2.0',id:1,error:{code:-32005,message:'block range over 100'}}),
+  new Response('private endpoint',{status:429,headers:{'Retry-After':'60'}}),
+  new Response('payload exceeds provider history range',{status:413}),
+ ]){
+  let calls=0;
+  const reader=new HttpsAutonomousReader({sourceId:'one',endpoint:'https://example.com/rpc'},async()=>{calls++;return response;},true);
+  await assert.rejects(reader.request('eth_chainId',[]),{message:'Chain RPC request failed'});
+  assert.equal(calls,1);
+ }
 });

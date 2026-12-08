@@ -6,11 +6,7 @@ import {auditHostedSchema} from './schema-audit.ts';
 const manifestHash='94eb5ab25c6bcbdd90d3fa3344e33d2bd166d25ae53d19422a1f614acbcc8224';
 const hash=(text:string)=>createHash('sha256').update(text,'utf8').digest('hex');
 interface Migration {readonly file:string;readonly sha256:string;readonly body:string}
-export class ReviewedUpgrade {
- readonly #entries:readonly Migration[];
- private constructor(entries:Migration[]){this.#entries=Object.freeze(entries.map(e=>Object.freeze(e)));}
- get entries(){return this.#entries;}
- static async load(directory:URL,manifest:URL):Promise<ReviewedUpgrade>{
+export async function readReviewedLedgerMigrations(directory:URL,manifest:URL):Promise<readonly Migration[]>{
   const text=(await readFile(manifest,'utf8')).replaceAll('\r\n','\n');
   if(hash(text)!==manifestHash)throw new Error('Unreviewed migration manifest');
   const checksums:unknown=JSON.parse(text);
@@ -23,9 +19,17 @@ export class ReviewedUpgrade {
    if(file.slice(0,3)!==String(index+1).padStart(3,'0')||typeof wanted!=='string'||hash(source)!==wanted)throw new Error('Migration source mismatch');
    const envelope=/^(?:\s|--[^\n]*(?:\n|$))*BEGIN;([\s\S]*)COMMIT;\s*$/.exec(source);
    if(!envelope?.[1])throw new Error('Unexpected migration transaction envelope');
-   if(index>=2)entries.push({file,sha256:wanted,body:envelope[1]});
+   entries.push({file,sha256:wanted,body:envelope[1]});
   }
-  return new ReviewedUpgrade(entries);
+  return Object.freeze(entries.map(entry=>Object.freeze(entry)));
+}
+
+export class ReviewedUpgrade {
+ readonly #entries:readonly Migration[];
+ private constructor(entries:readonly Migration[]){this.#entries=Object.freeze(entries);}
+ get entries(){return this.#entries;}
+ static async load(directory:URL,manifest:URL):Promise<ReviewedUpgrade>{
+  return new ReviewedUpgrade((await readReviewedLedgerMigrations(directory,manifest)).slice(2));
  }
 }
 const preservedTables=['orio_ledger.accounts','orio_ledger.chain_head','orio_ledger.journals','orio_ledger.postings','orio_ledger.outbox',

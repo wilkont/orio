@@ -1,29 +1,133 @@
 import type {Pool,PoolClient} from 'pg';
+import {createHash} from 'node:crypto';
 import {autonomousConfiguration,verifyAutonomousExecution,verifyAutonomousClaim,verifyAutonomousCoverage} from './finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from './finalized-autonomous.ts';
-import {initialMonetaryState,planPurchaseEpoch,planRedemptionEpoch,reconcileZeroSupply} from './monetary-engine.ts';
-import type {MonetaryState,Ratio} from './monetary-engine.ts';
+import {initialMonetaryState} from './monetary-engine.ts';
+import type {MonetaryState} from './monetary-engine.ts';
+import {applyAutonomousExecution,applyAutonomousPayout} from './autonomous-accounting.ts';
+import type {AutonomousJournalSink} from './autonomous-accounting.ts';
 import {gasDigest} from './gas-policy.ts';
 import type {Posting,Account} from './ledger.ts';
 import {verifyFinalizedTokenTransfer} from './finalized-transfer.ts';
-import {chainHash,chainObject,chainQuantity} from './chain-evidence.ts';
+import {ChainFinalityPending,chainHash,chainObject,chainQuantity} from './chain-evidence.ts';
+import {verifyActivatedBaseDeployment} from './base-settlement-observer.ts';
+import type {ActivatedBaseEvidenceInput} from './base-settlement-observer.ts';
+import {HttpsBaseLedgerWriterReader} from './chain-rpc.ts';
 const same=(a:unknown,b:unknown)=>gasDigest(a)===gasDigest(b);
-function ratio(n:bigint,d:bigint):Ratio{let a=n,b=d;while(b)[a,b]=[b,a%b];return {numerator:String(n/a),denominator:String(d/a)};}
+const verifiedBaseScope=Symbol('verified Base ledger scope');
+const baseDb='orio_base_ledger_qualification',baseLogin='orio_base_ledger_worker';
+export const hostedBaseLedgerDatabase='orio_base_ledger';
+const lastLog=((1n<<256n)-1n).toString();
+const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+type BaseScope={proof:ReturnType<typeof gasDigest>;contractSet:string;block:string;log:string;hash:string;authorizationId?:string};
+type HostedWriterReader=AutonomousReader & ActivatedBaseEvidenceInput['first'];
+type WriterEvidence={authorization_id:string;activation_archive:Buffer;activation_archive_sha256:string;
+ runtime_manifest:Buffer;runtime_manifest_sha256:string;first_provider:string;second_provider:string;
+ database:string;login:string;effective:string;tls:boolean};
 interface StateRow {configuration:AutonomousDeployment;state:MonetaryState;version:string;pending_units:string;company_units:string;block_number:string;log_index:string}
-interface Position {transactionHash:string;blockNumber:string;logIndex:string}
-/** Qualification-only trusted importer. It never signs, sends or grants access.
+interface Position {transactionHash:string;blockNumber:string;logIndex:string;blockHash:string}
+/** Trusted qualification importer. It never signs, sends or grants access.
  * Finalized two-source facts, receipt ownership, cash/claim journals and cursor commit atomically.
  * Facts must arrive in chain log order; missing transfers/distributions fail reconciliation.
  */
 export class AutonomousSettlement {
  private readonly c:AutonomousDeployment;private readonly pool:Pool;private readonly first:AutonomousReader;private readonly second:AutonomousReader;
- private readonly access:'maintenance'|'scoped';
- constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'='maintenance'){
-  this.pool=pool;this.first=first;this.second=second;this.c=autonomousConfiguration(input);this.access=access;
+ private readonly functions:'import_'|'base_import_'|null;
+ private baseScope?:BaseScope;
+ constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'|typeof verifiedBaseScope='maintenance'){
+  this.pool=pool;this.first=first;this.second=second;this.c=autonomousConfiguration(input);
+  this.functions=access===verifiedBaseScope?'base_import_':access==='scoped'?'import_':null;
+  if(this.c.chainId==='8453'&&access!==verifiedBaseScope)throw Error('Autonomous mainnet database writes are disabled');
   if(access==='scoped'&&this.c.chainId!=='84532')throw Error('Scoped autonomous import requires Base Sepolia');
  }
+ /** Rehearse the production proof/accounting path without granting any hosted write access. */
+ static async forLocalBaseRehearsal(pool:Pool,input:ActivatedBaseEvidenceInput&{first:AutonomousReader;second:AutonomousReader}){
+  const url=new URL(pool.options.connectionString??'about:blank');
+  if(url.protocol!=='postgresql:'||url.hostname!=='127.0.0.1'||!url.port||url.pathname!=='/'+baseDb||
+    url.username!==baseLogin||url.search||url.hash||process.env.ORIO_TEST_DATABASE_URL===undefined)
+   throw Error('Base settlement rehearsal requires the disposable loopback database and scoped login');
+  const testUrl=new URL(process.env.ORIO_TEST_DATABASE_URL);
+  if(testUrl.hostname!==url.hostname||testUrl.port!==url.port||testUrl.pathname!=='/orio_test')
+   throw Error('Unexpected isolated test harness database identity');
+  const {first,second}=input;
+  const verified=await verifyActivatedBaseDeployment({...input,first,second});
+  const role=new AutonomousSettlement(pool,first,second,verified.configuration,verifiedBaseScope);
+  role.baseScope={contractSet:verified.runtime.contractSetDigest,proof:gasDigest(verified.activation),
+   block:verified.activation.blockNumber,log:verified.activation.logIndex,hash:verified.activation.blockHash};
+  await role.cursor(); // Check the immutable role/release fence and canonical starting point.
+  return role;
+ }
+
+ /** Bind a production writer to the exact session and immutable SQL evidence before reading chain data. */
+ static async forHostedBaseWriter(pool:Pool,authorizationId:string,
+   reader:(host:string)=>HostedWriterReader=host=>new HttpsBaseLedgerWriterReader({sourceId:host,endpoint:`https://${host}/`})){
+  if(!/^[a-f0-9]{64}(?![\s\S])/.test(authorizationId)||authorizationId==='0'.repeat(64))throw Error('Invalid Base writer authorization');
+  const result=await pool.query<WriterEvidence>(`SELECT s.*, current_database() AS database,
+   session_user AS login,current_user AS effective,
+   coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls
+   FROM orio_autonomous.base_writer_scope() s WHERE s.authorization_id=$1`,[authorizationId]);
+  const row=result.rows[0];
+  if(result.rowCount!==1||!row||row.authorization_id!==authorizationId||row.database!==hostedBaseLedgerDatabase||
+     row.login!==baseLogin||row.effective!==baseLogin||row.tls!==true||
+     !Buffer.isBuffer(row.activation_archive)||!row.activation_archive.length||row.activation_archive.length>1_048_576||
+     sha(row.activation_archive)!==row.activation_archive_sha256||!Buffer.isBuffer(row.runtime_manifest)||
+     !row.runtime_manifest.length||row.runtime_manifest.length>65_536||sha(row.runtime_manifest)!==row.runtime_manifest_sha256)
+   throw Error('Base writer session or release evidence did not verify');
+  const hosts=[row.first_provider,row.second_provider];
+  if(hosts.some(host=>typeof host!=='string'||!(/^[a-z0-9](?:[a-z0-9.-]{0,125}[a-z0-9])?(?![\s\S])/).test(host)||
+     !host.includes('.')||new URL(`https://${host}/`).hostname!==host)||hosts[0]===hosts[1])
+   throw Error('Two distinct approved Base writer DNS identities required');
+  const archive=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(row.activation_archive)));
+  if(Object.keys(archive).sort().join(',')!=='activation,contractSetDigest,deployment'||archive.contractSetDigest!==row.runtime_manifest_sha256)
+   throw Error('Base writer archive and release manifest differ');
+  const first=reader(row.first_provider),second=reader(row.second_provider);
+  if(first.sourceId!==row.first_provider||second.sourceId!==row.second_provider)throw Error('Base writer provider identity differs');
+  const verified=await verifyActivatedBaseDeployment({deployment:archive.deployment as AutonomousDeployment,
+   activation:archive.activation as ActivatedBaseEvidenceInput['activation'],contractSetDigest:row.runtime_manifest_sha256,
+   runtimeManifest:row.runtime_manifest,first,second});
+  const target=new AutonomousSettlement(pool,first,second,verified.configuration,verifiedBaseScope);
+  target.baseScope={contractSet:verified.runtime.contractSetDigest,proof:gasDigest(verified.activation),authorizationId,
+   block:verified.activation.blockNumber,log:verified.activation.logIndex,hash:verified.activation.blockHash};
+  await target.cursor();
+  return {target,first,second,deployment:verified.configuration};
+ }
+ private async checkBaseAnchor(client:Pool|PoolClient,row:Pick<StateRow,'block_number'|'log_index'>){
+  const b=this.baseScope;if(!b)return;
+  const hosted=b.authorizationId!==undefined;
+  const identity=(await client.query<{database:string;login:string;effective:string;deployment_id:string;contract_set_digest:string;activation_digest:string;tls:boolean;approved:boolean}>(
+   `SELECT current_database() AS database,session_user AS login,current_user AS effective,b.*,
+     coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
+     ${hosted?'EXISTS(SELECT FROM orio_autonomous.base_writer_scope() s WHERE s.authorization_id=$1)':'false'} AS approved
+     FROM orio_autonomous.base_release_binding() b`,hosted?[b.authorizationId]:[])).rows[0];
+  if(identity?.database!==(hosted?hostedBaseLedgerDatabase:baseDb)||identity.login!==baseLogin||identity.effective!==baseLogin||
+    hosted&&(identity.tls!==true||identity.approved!==true)||
+    identity.deployment_id!==this.c.id||identity.contract_set_digest!==b.contractSet||identity.activation_digest!==b.proof)
+   throw Error('Unexpected Base ledger login or release binding');
+  const height=BigInt(row.block_number),log=BigInt(row.log_index);
+  if(height<BigInt(b.block)||height===BigInt(b.block)&&log<BigInt(b.log))
+   throw Error('Base rehearsal cursor precedes verified activation');
+  let expected=b.hash;
+  if(row.block_number!==b.block||row.log_index!==b.log){
+   const witnesses=(await client.query<{hash:string}>(`SELECT proof->>'blockHash' AS hash FROM orio_autonomous.facts
+    WHERE deployment_id=$1 AND ((proof->>'blockNumber'=$2 AND coalesce(
+      proof->>'checkpointLogIndex',proof->>'logIndex')=$3) OR
+      (proof->>'kind'='EMPTY_RANGE' AND proof->>'throughBlock'=$2 AND $3=$4)) LIMIT 2`,
+    [this.c.id,row.block_number,row.log_index,lastLog])).rows;
+   if(witnesses.length!==1)throw Error('Base rehearsal cursor lacks a unique receipt witness');
+   expected=chainHash(witnesses[0]!.hash);
+  }
+  await Promise.all([this.first,this.second].map(async source=>{
+   if(chainQuantity(await source.request('eth_chainId',[]))!==8453n)throw Error('Base rehearsal source chain changed');
+   const final=chainObject(await source.request('eth_getBlockByNumber',['finalized',false]));
+   if(chainQuantity(final.number)<height)throw new ChainFinalityPending('Base rehearsal cursor is not finalized');
+   const anchor=chainObject(await source.request('eth_getBlockByNumber',['0x'+height.toString(16),false]));
+   if(chainQuantity(anchor.number)!==height||chainHash(anchor.hash)!==expected||
+      chainQuantity(final.number)===height&&chainHash(final.hash)!==expected)
+    throw Error('Base rehearsal durable cursor no longer canonical');
+  }));
+ }
  async initialize(){
-  if(this.access==='scoped')throw Error('Scoped importer cannot initialize a deployment');
+  if(this.functions)throw Error('Scoped importer cannot initialize a deployment');
   const state=initialMonetaryState(`erc20:${this.c.chainId}:${this.c.master}`,'autonomous:fixed-master',this.c.masterDecimals);
   await this.pool.query('INSERT INTO orio_autonomous.deployments(id,configuration,state,block_number) VALUES($1,$2::jsonb,$3::jsonb,$4) ON CONFLICT DO NOTHING',[this.c.id,JSON.stringify(this.c),JSON.stringify(state),this.c.deploymentBlock]);
   const row=(await this.pool.query<{configuration:AutonomousDeployment}>('SELECT configuration FROM orio_autonomous.deployments WHERE id=$1',[this.c.id])).rows[0];
@@ -32,25 +136,33 @@ export class AutonomousSettlement {
  async cursor(){
   const row=(await this.pool.query<StateRow>('SELECT configuration,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1',[this.c.id])).rows[0];
   if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
+  await this.checkBaseAnchor(this.pool,row);
   return {blockNumber:row.block_number,logIndex:row.log_index};
  }
  private ref(tx:string,index:string){return `eip155:${this.c.chainId}/tx:${tx}/log:${index}`;}
  private async claim(client:PoolClient,ref:string,empty=false){
-  if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_claim($1)',[ref]);
+  if(this.functions)await client.query(`SELECT orio_autonomous.${this.functions}claim($1)`,[ref]);
   else await client.query('INSERT INTO orio_settlement.receipt_claims VALUES($1,$2,$3)',[ref,'monetary',(empty?'autonomous-empty:':'autonomous:')+this.c.id]);
  }
  private async record(client:PoolClient,ref:string,fact:unknown,sequence:string|null){
-  if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_fact($1,$2::jsonb,$3::bigint)',[ref,JSON.stringify(fact),sequence]);
+  if(this.functions)await client.query(`SELECT orio_autonomous.${this.functions}fact($1,$2::jsonb,$3::bigint)`,[ref,JSON.stringify(fact),sequence]);
   else await client.query('INSERT INTO orio_autonomous.facts VALUES($1,$2,$3::jsonb,$4)',[ref,this.c.id,JSON.stringify(fact),sequence]);
  }
- private async apply(proof:Position,indices:string[],fact:unknown,transition:(row:StateRow,post:(label:string,token:boolean|'USD54_MONETARY_MEMO',normal:'debit'|'credit',side:'debit'|'credit',units:bigint)=>void)=>StateRow){
+ private async apply(proof:Position,indices:string[],fact:unknown,transition:(row:StateRow,post:AutonomousJournalSink)=>StateRow,committedOnly=false){
   const client=await this.pool.connect(),ref=this.ref(proof.transactionHash,proof.logIndex);
   try{
    await client.query('BEGIN');
    const row=(await client.query<StateRow>('SELECT configuration,state,version::text,pending_units::text,company_units::text,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1 FOR UPDATE',[this.c.id])).rows[0];
    if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
-   const prior=(await client.query<{proof:unknown;journal_sequence:string|null}>('SELECT proof,journal_sequence::text FROM orio_autonomous.facts WHERE external_ref=$1',[ref])).rows[0];
-   if(prior){if(!same(prior.proof,fact))throw Error('Autonomous replay conflict');await client.query('COMMIT');return prior.journal_sequence;}
+   await this.checkBaseAnchor(client,row);
+   if(committedOnly&&(row.block_number!==proof.blockNumber||row.log_index!==proof.logIndex))
+    throw Error('Committed payout journal required at the current cursor');
+   const prior=(await client.query<{proof:unknown;journal_sequence:string|null}>('SELECT proof,journal_sequence::text FROM orio_autonomous.facts WHERE external_ref=$1 AND deployment_id=$2',[ref,this.c.id])).rows[0];
+   if(prior){
+    if(!same(prior.proof,fact)||committedOnly&&prior.journal_sequence===null)throw Error('Autonomous replay conflict');
+    await client.query('COMMIT');return prior.journal_sequence;
+   }
+   if(committedOnly)throw Error('Committed payout journal required for replay probe');
    if(BigInt(proof.blockNumber)<BigInt(row.block_number)||BigInt(proof.blockNumber)===BigInt(row.block_number)&&BigInt(proof.logIndex)<=BigInt(row.log_index))throw Error('Autonomous history is out of order');
    await verifyAutonomousCoverage(this.first,this.second,this.c,row,proof,indices);
    const accounts=new Map<string,Account & {label:string}>(),amounts=new Map<string,bigint>();
@@ -62,7 +174,7 @@ export class AutonomousSettlement {
    const next=transition(row,post);
    for(const index of new Set(indices))await this.claim(client,this.ref(proof.transactionHash,index));
    for(const a of accounts.values()){
-    if(this.access==='scoped')await client.query('SELECT orio_autonomous.import_account($1,$2,$3,$4)',[a.id,a.asset,a.label,a.normalSide]);
+    if(this.functions)await client.query(`SELECT orio_autonomous.${this.functions}account($1,$2,$3,$4)`,[a.id,a.asset,a.label,a.normalSide]);
     else await client.query('SELECT orio_ledger.create_account($1,$2,$3,$4)',[a.id,a.asset,a.normalSide,false]);
    }
    const postings:Posting[]=[...amounts].filter(([,n])=>n!==0n).map(([accountId,n])=>({accountId,side:n>0n?'debit':'credit',units:String(n>0n?n:-n)}));
@@ -82,15 +194,15 @@ export class AutonomousSettlement {
    for (const [index, journal] of journals.entries()) {
     if (!journal.length) continue;
     const journalRef = index === 0 ? ref : `${ref}/part:${index + 1}`;
-    const result = this.access==='scoped'
-     ? await client.query<{sequence:string}>('SELECT orio_autonomous.import_journal($1,$2::jsonb) AS sequence',[journalRef,JSON.stringify(journal)])
+    const result = this.functions
+     ? await client.query<{sequence:string}>(`SELECT orio_autonomous.${this.functions}journal($1,$2::jsonb) AS sequence`,[journalRef,JSON.stringify(journal)])
      : await client.query<{sequence:string}>('SELECT sequence::text FROM orio_ledger.post_journal($1,$2,$3,$4::jsonb)',
      ['autonomous:'+journalRef,journalRef,'Finalized autonomous reserve, token and funded-claim accounting',JSON.stringify(journal)]);
     sequence ??= result.rows[0]!.sequence;
    }
    for(const [label,units] of [['reserve_cash',next.state.reserveMasterUnits],['company_cash',next.company_units],['claim_cash',next.pending_units]]){
     const id='aut_'+gasDigest([this.c.id,`erc20:${this.c.chainId}:${this.c.master}`,label]);
-    const query=this.access==='scoped'?'SELECT orio_autonomous.import_balance($1) AS units':'SELECT units::text FROM orio_ledger.balances WHERE id=$1';
+    const query=this.functions?`SELECT orio_autonomous.${this.functions}balance($1) AS units`:'SELECT units::text FROM orio_ledger.balances WHERE id=$1';
     const actual=(await client.query<{units:string}>(query,[id])).rows[0]?.units??'0';
     if(actual!==units)throw Error('Unreconciled autonomous cash');
    }
@@ -103,53 +215,21 @@ export class AutonomousSettlement {
  async importExecution(transactionHash:string,checkpointLogIndex:string){
   const p=await verifyAutonomousExecution(this.first,this.second,this.c,transactionHash,checkpointLogIndex);
   return this.apply({...p,logIndex:p.checkpointLogIndex},p.receiptIndexes,p,(row,post)=>{
-   if(row.version!==p.previousVersion)throw Error('Missing autonomous version');
-   const now=new Date().toISOString(),valuation={masterAssetId:row.state.masterAssetId,electionId:row.state.electionId,usd36PerToken:p.masterUsd36,
-    evidenceDigest:gasDigest(p),observedAt:now,expiresAt:new Date(Date.parse(now)+1000).toISOString(),issuanceAllowed:BigInt(p.masterUsd36)>=995n*10n**33n&&BigInt(p.masterUsd36)<=1005n*10n**33n};
-   const requests=p.allocations.map((a,i)=>({id:String(i).padStart(4,'0'),masterUnits:a.gross,tokenAtoms:a.amount}));
-   const plan=p.kind==='0'?planPurchaseEpoch(row.state,valuation,requests,now):p.kind==='1'&&requests.length?planRedemptionEpoch(row.state,valuation,requests,now):null;
-   let state=plan?.next??row.state;
-   if(p.kind==='2')state=reconcileZeroSupply(row.state,valuation,{expectedStateDigest:gasDigest(row.state),checkpointDigest:gasDigest(p),reserveMasterUnits:row.state.reserveMasterUnits,pendingRedemptionUnits:'0',unsettledCompanyFeeUnits:'0'},now);
-   const actual={...row.state,supplyAtoms:p.supplyAtoms,priceUsd36:{numerator:p.referencePriceUsd36,denominator:'1'},reserveMasterUnits:p.reserveMasterUnits,
-    roundingUsd36:ratio(BigInt(p.roundingUsd54),10n**18n),cycle:p.cycle,phase:(['GENESIS','ACTIVE','ZERO_SUPPLY_PENDING','ZERO_SUPPLY_RECONCILED'] as const)[Number(p.phase)]};
-   if(!same(actual,state))throw Error('Autonomous contract and monetary engine disagree');
-   let pending=BigInt(row.pending_units),company=BigInt(row.company_units);
-   p.allocations.forEach((a,i)=>{
-    const expected=plan?.allocations[i];if(!expected||a.fee!==expected.feeMasterUnits||a.company!==expected.companyMasterUnits||
-     ('mintedAtoms' in expected?a.amount!==expected.mintedAtoms:a.payout!==expected.payoutMasterUnits))throw Error('Autonomous allocation mismatch');
-    const fee=BigInt(a.company);company+=fee;
-    if(p.kind==='0'){
-     const backing=BigInt(a.gross)-fee;post('reserve_cash',false,'debit','debit',backing);post('backing',false,'credit','credit',backing);
-     post('issuance',true,'debit','debit',BigInt(a.amount));post('wallet:'+a.owner,true,'credit','credit',BigInt(a.amount));
-    }else{
-     const payout=BigInt(a.payout),released=payout+fee;pending+=payout;
-     post('reserve_cash',false,'debit','credit',released);post('backing',false,'credit','debit',released);
-     post('claim_cash',false,'debit','debit',payout);post('claim_due:'+a.recipient,false,'credit','credit',payout);
-     post('issuance',true,'debit','credit',BigInt(a.amount));post('wallet:'+a.owner,true,'credit','debit',BigInt(a.amount));
-    }
-    post('company_cash',false,'debit','debit',fee);post('company_revenue',false,'credit','credit',fee);
-   });
-   if(p.companyWithdrawal){const units=BigInt(p.companyWithdrawal.units);company-=units;post('company_cash',false,'debit','credit',units);post('company_distributions',false,'debit','debit',units);}
-   const previousRounding=BigInt(row.state.roundingUsd36.numerator)*10n**18n/BigInt(row.state.roundingUsd36.denominator);
-   const residual=BigInt(p.roundingUsd54)-previousRounding;
-   if(residual<0n)throw Error('Rounding obligations cannot be released');
-   post('rounding_control','USD54_MONETARY_MEMO','debit','debit',residual);post('restricted_rounding','USD54_MONETARY_MEMO','credit','credit',residual);
-   if(String(pending)!==p.pendingClaims||String(company)!==p.companyUnits)throw Error('Unreconciled pending claims or company funds');
-   return {...row,state,version:p.version,pending_units:String(pending),company_units:String(company)};
+   return applyAutonomousExecution(row,p,post,new Date().toISOString());
   });
  }
- async importClaim(transactionHash:string,logIndex:string){
+ async importClaim(transactionHash:string,logIndex:string,committedOnly=false){
   const p=await verifyAutonomousClaim(this.first,this.second,this.c,transactionHash,logIndex);
   return this.apply(p,[p.logIndex,p.transferLogIndex],p,(row,post)=>{
-   const n=BigInt(p.units);post('claim_cash',false,'debit','credit',n);post('claim_due:'+p.recipient,false,'credit','debit',n);
-   return {...row,pending_units:String(BigInt(row.pending_units)-n)};
-  });
+   return applyAutonomousPayout(row,p.units,p.recipient,post);
+  },committedOnly);
  }
  async importTransfer(input:{transactionHash:string;logIndex:string;senderAddress:string;recipientAddress:string;units:string}){
   const request=structuredClone(input);
   const p=await verifyFinalizedTokenTransfer(this.first,this.second,{...request,chainId:this.c.chainId,tokenAddress:this.c.currency});
   if([p.senderAddress,p.recipientAddress].includes('0x'+'0'.repeat(40)))throw Error('Mint and burn require monetary settlement');
-  return this.apply({...p,transactionHash:request.transactionHash.toLowerCase(),logIndex:request.logIndex},[request.logIndex],p,(row,post)=>{
+  const position={...p,transactionHash:request.transactionHash.toLowerCase(),logIndex:request.logIndex};
+  return this.apply(position,[request.logIndex],this.baseScope?position:p,(row,post)=>{
    const n=BigInt(p.units);post('wallet:'+p.senderAddress,true,'credit','debit',n);post('wallet:'+p.recipientAddress,true,'credit','credit',n);return row;
   });
  }
@@ -157,17 +237,18 @@ export class AutonomousSettlement {
  async advanceEmptyHistory(throughBlock:string){
   if(typeof throughBlock!=='string'||!/^(0|[1-9][0-9]{0,77})$/.test(throughBlock))throw Error('Invalid history catch-up block');
   const end=BigInt(throughBlock),client=await this.pool.connect(),ref=`eip155:${this.c.chainId}/autonomous:${this.c.id}/empty-through:${throughBlock}`;
-  const lastIndex=((1n<<256n)-1n).toString();
+  const lastIndex=lastLog;
   try{
    await client.query('BEGIN');
    const row=(await client.query<StateRow>('SELECT configuration,state,version::text,pending_units::text,company_units::text,block_number::text,log_index::text FROM orio_autonomous.deployments WHERE id=$1 FOR UPDATE',[this.c.id])).rows[0];
    if(!row||!same(row.configuration,this.c))throw Error('Unknown or changed autonomous deployment');
+   await this.checkBaseAnchor(client,row);
    if((await client.query('SELECT 1 FROM orio_autonomous.facts WHERE external_ref=$1',[ref])).rowCount){await client.query('COMMIT');return;}
    if(end<BigInt(row.block_number)||end===BigInt(row.block_number)&&row.log_index===lastIndex)throw Error('History catch-up is out of order');
    const read=async(source:AutonomousReader)=>{
     if(chainQuantity(await source.request('eth_chainId',[])).toString()!==this.c.chainId)throw Error('History chain mismatch');
     const final=chainObject(await source.request('eth_getBlockByNumber',['finalized',false]));
-    if(chainQuantity(final.number)<end)throw Error('History interval is not finalized');
+    if(chainQuantity(final.number)<end)throw new ChainFinalityPending('History interval is not finalized');
     const block=chainObject(await source.request('eth_getBlockByNumber',['0x'+end.toString(16),false]));
     if(chainQuantity(block.number)!==end||chainQuantity(final.number)===end&&chainHash(final.hash)!==chainHash(block.hash))throw Error('History block mismatch');return chainHash(block.hash);
    };

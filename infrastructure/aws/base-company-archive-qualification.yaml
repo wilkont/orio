@@ -1,0 +1,211 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Disposable ORIO archive qualification for one synthetic reservation in us-east-1.
+Parameters:
+  ArchiveBucketName:
+    Type: String
+    AllowedPattern: 'orio-base-archive-q-[a-z0-9]{8,30}'
+  ReservationDigest:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+  StagingPrincipalArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::720232346199:role/[A-Za-z0-9+=,.@_/-]{1,120}'
+  ReaderPrincipalArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::720232346199:role/[A-Za-z0-9+=,.@_/-]{1,120}'
+  AccessPhase:
+    Type: String
+    Default: foundation
+    AllowedValues: [foundation, write, read]
+  AccessDeadline:
+    Type: String
+    Default: '1970-01-01T00:00:00Z'
+    AllowedPattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
+  DraftVersion:
+    Type: String
+    Default: UNBOUND
+    AllowedPattern: '[a-zA-Z0-9._~+/=-]{1,1024}'
+  SignedVersion:
+    Type: String
+    Default: UNBOUND
+    AllowedPattern: '[a-zA-Z0-9._~+/=-]{1,1024}'
+Rules:
+  ExactReadVersions:
+    RuleCondition: !Equals [!Ref AccessPhase, read]
+    Assertions:
+      - Assert: !And
+          - !Not [!Or [!Equals [!Ref DraftVersion, UNBOUND], !Equals [!Ref DraftVersion, 'null']]]
+          - !Not [!Or [!Equals [!Ref SignedVersion, UNBOUND], !Equals [!Ref SignedVersion, 'null']]]
+        AssertDescription: Supply both exact S3 object version IDs before entering the read phase.
+Conditions:
+  CorrectEnvironment: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+  WriteArchive: !And [!Condition CorrectEnvironment, !Equals [!Ref AccessPhase, write]]
+  ReadArchive: !And [!Condition CorrectEnvironment, !Equals [!Ref AccessPhase, read]]
+Resources:
+  ArchiveKey:
+    Type: AWS::KMS::Key
+    Condition: CorrectEnvironment
+    Properties:
+      Description: Disposable symmetric key for encrypted, synthetic ORIO archive qualification.
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DelegateThroughAccountIam
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    Condition: CorrectEnvironment
+    Properties:
+      BucketName: !Ref ArchiveBucketName
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'aws:kms'
+              KMSMasterKeyID: !GetAtt ArchiveKey.Arn
+            BucketKeyEnabled: false
+  ArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CorrectEnvironment
+    Properties:
+      Bucket: !Ref ArchiveBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ArchiveBucket.Arn, !Sub '${ArchiveBucket.Arn}/*']
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+          - Sid: DenyWrongEncryption
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${ArchiveBucket.Arn}/*'
+            Condition:
+              StringNotEquals: {'s3:x-amz-server-side-encryption': 'aws:kms'}
+          - Sid: DenyWrongKey
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${ArchiveBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                's3:x-amz-server-side-encryption-aws-kms-key-id': !GetAtt ArchiveKey.Arn
+          - Sid: DenyUnconditionalWrite
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${ArchiveBucket.Arn}/*'
+            Condition:
+              StringNotEquals: {'s3:if-none-match': '*'}
+  FixtureWriter:
+    Type: AWS::IAM::Role
+    Condition: WriteArchive
+    DependsOn: ArchiveBucketPolicy
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref StagingPrincipalArn}
+            Action: sts:AssumeRole
+            Condition:
+              DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+      Policies:
+        - PolicyName: WriteTwoSyntheticArchiveObjects
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/draft.json'
+                  - !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/signed.json'
+                Condition:
+                  DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+              - Effect: Allow
+                Action: kms:GenerateDataKey
+                Resource: !GetAtt ArchiveKey.Arn
+                Condition:
+                  DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+                  StringEquals:
+                    'kms:ViaService': s3.us-east-1.amazonaws.com
+                    'kms:EncryptionContext:aws:s3:arn':
+                      - !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/draft.json'
+                      - !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/signed.json'
+  FixtureReader:
+    Type: AWS::IAM::Role
+    Condition: ReadArchive
+    DependsOn: ArchiveBucketPolicy
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref ReaderPrincipalArn}
+            Action: sts:AssumeRole
+            Condition:
+              DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+      Policies:
+        - PolicyName: ReadTwoExactSyntheticArchiveVersions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObjectVersion
+                Resource: !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/draft.json'
+                Condition:
+                  DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+                  StringEquals: {'s3:VersionId': !Ref DraftVersion}
+              - Effect: Allow
+                Action: s3:GetObjectVersion
+                Resource: !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/signed.json'
+                Condition:
+                  DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+                  StringEquals: {'s3:VersionId': !Ref SignedVersion}
+              - Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !GetAtt ArchiveKey.Arn
+                Condition:
+                  DateLessThan: {'aws:CurrentTime': !Ref AccessDeadline}
+                  StringEquals:
+                    'kms:ViaService': s3.us-east-1.amazonaws.com
+                    'kms:EncryptionContext:aws:s3:arn':
+                      - !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/draft.json'
+                      - !Sub '${ArchiveBucket.Arn}/protected/base/company-bundles/${ReservationDigest}/signed.json'
+Outputs:
+  BucketName:
+    Condition: CorrectEnvironment
+    Value: !Ref ArchiveBucket
+  EncryptionKeyArn:
+    Condition: CorrectEnvironment
+    Value: !GetAtt ArchiveKey.Arn
+  StagingRoleArn:
+    Condition: WriteArchive
+    Value: !GetAtt FixtureWriter.Arn
+  ReaderRoleArn:
+    Condition: ReadArchive
+    Value: !GetAtt FixtureReader.Arn

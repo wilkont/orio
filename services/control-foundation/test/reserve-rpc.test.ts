@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {HttpsReserveReader,HttpsChainReader,HttpsBundlerReader} from '../src/chain-rpc.ts';
+import {HttpsReserveReader,HttpsChainReader,HttpsBundlerReader,HttpsBaseSettlementReader} from '../src/chain-rpc.ts';
 
 test('reserve RPC pins canonical block hashes and cannot override state or send transactions',async()=>{
  let calls=0;
@@ -22,4 +22,20 @@ test('reserve RPC pins canonical block hashes and cannot override state or send 
   const old=new Reader({sourceId:'old',endpoint:'https://rpc.invalid'},async()=>{throw Error('Must not reach transport');});
   await assert.rejects(old.request('eth_call' as never,[{to,data},pin]));
  }
+});
+
+test('Base settlement transport permits only pinned contract evidence and receipt reads',async()=>{
+ const calls:string[]=[];
+ const reader=new HttpsBaseSettlementReader({sourceId:'base-observer',endpoint:'https://fixture.invalid'},async(_,init)=>{
+  const {method}=JSON.parse(String(init?.body));calls.push(method);
+  return Response.json({jsonrpc:'2.0',id:1,result:'0x1'});
+ });
+ const to='0x'+'a'.repeat(40),hash='0x'+'b'.repeat(64),pin={blockHash:hash,requireCanonical:true};
+ await reader.request('eth_getTransactionReceipt',[hash]);
+ await reader.request('eth_getCode',[to,pin]);
+ await reader.request('eth_call',[{to,data:'0x3c2b3f54'},pin]);
+ await assert.rejects(reader.request('eth_sendRawTransaction' as never,['0x00']),/Unsupported/);
+ await assert.rejects(reader.request('eth_getLogs' as never,[{}]),/Unsupported/);
+ await assert.rejects(reader.request('eth_call',[{to,data:'0x3c2b3f54'},'latest']),/Unsupported/);
+ assert.deepEqual(calls,['eth_getTransactionReceipt','eth_getCode','eth_call']);
 });

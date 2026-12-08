@@ -1,0 +1,102 @@
+[
+  {
+    "external_ref": "eip155:84532/tx:0xdf85b8a7245fcb236cd357988357eb66944146b51bf3ba7dadb47a0b373fa88b/log:60",
+    "proof": {
+      "kind": "0",
+      "cycle": "0",
+      "phase": "1",
+      "version": "1",
+      "blockHash": "0xcc2b23261f62e7d87caac6916148c8ebaf7d621bdc6316593e7cd6fe3cfd38a1",
+      "allocations": [
+        {
+          "id": "0xacb7982cc93cf042d49d4c1191cba39254b23e198fc3ecf50218ac87e7f3288d",
+          "fee": "100000",
+          "gross": "10000000",
+          "owner": "0x4a2da4a73bb3630e26157196b06accf6160e49a8",
+          "amount": "9900000000000000000",
+          "payout": "0",
+          "company": "100000",
+          "logIndex": "59",
+          "recipient": "0x4a2da4a73bb3630e26157196b06accf6160e49a8"
+        }
+      ],
+      "blockNumber": "63540790",
+      "masterUsd36": "1000000000000000000000000000000000000",
+      "operationId": "0xacb7982cc93cf042d49d4c1191cba39254b23e198fc3ecf50218ac87e7f3288d",
+      "supplyAtoms": "9900000000000000000",
+      "companyUnits": "100000",
+      "pendingClaims": "0",
+      "roundingUsd54": "0",
+      "receiptIndexes": [
+        "60",
+        "59",
+        "57",
+        "58"
+      ],
+      "previousVersion": "0",
+      "transactionHash": "0xdf85b8a7245fcb236cd357988357eb66944146b51bf3ba7dadb47a0b373fa88b",
+      "companyWithdrawal": null,
+      "checkpointLogIndex": "60",
+      "reserveMasterUnits": "9900000",
+      "referencePriceUsd36": "1000000000000000000000000000000000000"
+    },
+    "journal_sequence": "1"
+  },
+  {
+    "external_ref": "eip155:84532/tx:0xf14b6e883e0b2ceee6dc0667f4ac909c7c4400d5e04f34b88a5d3e83880c4877/log:12",
+    "proof": {
+      "kind": "1",
+      "cycle": "0",
+      "phase": "1",
+      "version": "2",
+      "blockHash": "0x28abe7083b48b2c882f85481bf99fe59e9a0e593511eb61bd84d076288b4daad",
+      "allocations": [
+        {
+          "id": "0xca534882cddcfb6a7eb4288e9b23fd9edab78d02422f2afb62e59b9ccb95420b",
+          "fee": "10000",
+          "gross": "0",
+          "owner": "0x4a2da4a73bb3630e26157196b06accf6160e49a8",
+          "amount": "1000000000000000000",
+          "payout": "990000",
+          "company": "2000",
+          "logIndex": "8",
+          "recipient": "0x4a2da4a73bb3630e26157196b06accf6160e49a8"
+        }
+      ],
+      "blockNumber": "63541125",
+      "masterUsd36": "1000000000000000000000000000000000000",
+      "operationId": "0x00000000000000000000000000000000000000000000000000000000000004cc",
+      "supplyAtoms": "8900000000000000000",
+      "companyUnits": "102000",
+      "pendingClaims": "990000",
+      "roundingUsd54": "5000000000000000000",
+      "receiptIndexes": [
+        "12",
+        "8",
+        "6",
+        "10",
+        "9"
+      ],
+      "previousVersion": "1",
+      "transactionHash": "0xf14b6e883e0b2ceee6dc0667f4ac909c7c4400d5e04f34b88a5d3e83880c4877",
+      "companyWithdrawal": null,
+      "checkpointLogIndex": "12",
+      "reserveMasterUnits": "8908000",
+      "referencePriceUsd36": "1000898876404494382022471910112359550"
+    },
+    "journal_sequence": "2"
+  },
+  {
+    "external_ref": "eip155:84532/tx:0xaf96a1cf78c6c09f98169175dff79bc0f4dbe703bde69aefcd34fba449fe701a/log:6",
+    "proof": {
+      "units": "990000",
+      "logIndex": "6",
+      "blockHash": "0x3bcfc81d9a395fdfefb493c0dd026a96fcab9b5071dae00d2ef254b1f204b9b8",
+      "recipient": "0x4a2da4a73bb3630e26157196b06accf6160e49a8",
+      "blockNumber": "63541137",
+      "transactionHash": "0xaf96a1cf78c6c09f98169175dff79bc0f4dbe703bde69aefcd34fba449fe701a",
+      "transferLogIndex": "5"
+    },
+    "journal_sequence": "3"
+  }
+]

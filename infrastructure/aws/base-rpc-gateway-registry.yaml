@@ -1,0 +1,21 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private image registry shared by the two ORIO Base RPC gateways.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Condition: Target
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: orio/base-rpc-gateway
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+      EncryptionConfiguration: {EncryptionType: AES256}
+Outputs:
+  RepositoryUri:
+    Condition: Target
+    Value: !GetAtt Repository.RepositoryUri

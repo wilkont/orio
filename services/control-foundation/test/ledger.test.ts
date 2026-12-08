@@ -1,9 +1,11 @@
 import { test,before,beforeEach,after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { ControlLedger } from '../src/ledger.ts';
+import { observeBaseLedgerRestoreSnapshot,readBaseLedgerRestoreBaseline } from '../src/base-ledger-restore-audit.ts';
 import type { JournalRequest,Receipt } from '../src/ledger.ts';
 
 const url=process.env.ORIO_TEST_DATABASE_URL;
@@ -41,6 +43,33 @@ test('records exact large units and commits postings, chain, and outbox together
   assert.equal((await ledger.verify()).ok,true);
   const counts=await admin.query('SELECT (SELECT count(*) FROM orio_ledger.journals) j,(SELECT count(*) FROM orio_ledger.postings) p,(SELECT count(*) FROM orio_ledger.outbox) o');
   assert.deepEqual(counts.rows[0],{j:'1',p:'2',o:'1'});
+});
+test('restore comparison requires an exact external head and private balance digest in one read-only snapshot',async()=>{
+ const snapshot=async (comparison?:Parameters<typeof observeBaseLedgerRestoreSnapshot>[1])=>{
+  const client=await admin.connect();
+  try{
+   await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+   return await observeBaseLedgerRestoreSnapshot(client,comparison);
+  }finally{await client.query('ROLLBACK');client.release();}
+ };
+ await ledger.post(deposit('checkpoint', '9007199254740993123456789'));
+ const expected=await snapshot();
+ assert.equal(expected.head.sequence,'1');
+ assert.equal(expected.accounts,'3');
+ assert.equal(expected.postings,'2');
+ assert.equal(expected.outbox,'1');
+ assert.doesNotMatch(JSON.stringify(expected),/9007199254740993123456789|"customer"/);
+ const source='db-VERIFIEDSOURCE1',arn='arn:aws:rds:us-east-1:720232346199:snapshot:orio-base-ledger-checkpoint-123456789abc';
+ const file=Buffer.from(JSON.stringify({status:'BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED',sourceResourceId:source,checkpointArn:arn,snapshot:expected}));
+ const digest=createHash('sha256').update(file).digest('hex');
+ assert.deepEqual(await snapshot(readBaseLedgerRestoreBaseline(file,digest,source,arn).snapshot),expected);
+ assert.throws(()=>readBaseLedgerRestoreBaseline(file,digest,'db-OTHERRESOURCE1',arn),/Baseline identity/);
+ await assert.rejects(snapshot({...expected,balancesDigest:'f'.repeat(64)}),/differs from the exact checkpoint/);
+ await ledger.post(deposit('after-checkpoint','1'));
+ await assert.rejects(snapshot(expected),/differs from the exact checkpoint/);
+ const client=await admin.connect();
+ try{await assert.rejects(observeBaseLedgerRestoreSnapshot(client),/read-only repeatable snapshot/);}
+ finally{client.release();}
 });
 test('same semantic request replays one receipt, even with posting order reversed',async()=>{
   const request=deposit(); const first=await ledger.post(request);

@@ -9,10 +9,10 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ORIOGovernanceTimelock} from "./ORIOGovernanceTimelock.sol";
 
-/// @notice Testnet qualification candidate. It cannot deploy on Base mainnet.
+/// @notice Shared gas reservation verification, with network policy in concrete artifacts.
 /// @dev Fronts company ETH only after user consent and an operator's reservation attestation.
 ///      Does not collect tokens, determine economics, or finalize a customer gas bill.
-contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
+abstract contract ORIOTreasuryPaymasterCore is BasePaymaster, EIP712 {
     struct GasPermit {
         bytes32 reservationId;
         bytes32 quoteDigest;
@@ -39,7 +39,6 @@ contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
     constructor(IEntryPoint point, ORIOGovernanceTimelock governance)
         BasePaymaster(point) EIP712("ORIO Gas Permit", "1")
     {
-        require(block.chainid == 84532 || block.chainid == 31337, "Qualification networks only");
         require(address(governance).code.length != 0 && governance.minimumDelayFloor() > 0, "Invalid governance");
         _transferOwnership(address(governance));
     }
@@ -47,9 +46,20 @@ contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
     function configure(address signer, bool enabled, uint64 expectedRevision) external onlyOwner {
         require(revision == expectedRevision && signer != address(0), "Invalid configuration");
         reservationSigner = signer;
+        _afterReservationSignerConfigured(signer);
         executionEnabled = enabled;
         revision++;
         emit ConfigurationChanged(revision, signer, enabled);
+    }
+
+    function _afterReservationSignerConfigured(address signer) internal virtual {}
+
+    function _validReservationSignature(bytes32 digest, bytes memory signature) internal view virtual returns (bool) {
+        return SignatureChecker.isValidSignatureNow(reservationSigner, digest, signature);
+    }
+
+    function _validAccountConsent(address account, bytes32 digest, bytes memory signature) internal view virtual returns (bool) {
+        return SignatureChecker.isValidSignatureNow(account, digest, signature);
     }
 
     function operationDigest(PackedUserOperation calldata operation) public view returns (bytes32) {
@@ -80,8 +90,8 @@ contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
         require(permit.maximumPaymentUnits > 0 && permit.maximumNetworkWei > 0
             && maxCost <= permit.maximumNetworkWei, "Gas authorization cap exceeded");
         bytes32 signedDigest = permitHash(operation, permit);
-        bool valid = SignatureChecker.isValidSignatureNow(reservationSigner, signedDigest, operatorConsent)
-            && SignatureChecker.isValidSignatureNow(operation.sender, signedDigest, userConsent);
+        bool valid = _validReservationSignature(signedDigest, operatorConsent)
+            && _validAccountConsent(operation.sender, signedDigest, userConsent);
         if (!valid) return ("", _packValidationData(true, permit.validUntil, permit.validAfter));
         usedReservations[permit.reservationId] = true;
         emit GasReservationConsumed(permit.reservationId, permit.quoteDigest, userOpHash, operation.sender);
@@ -93,5 +103,11 @@ contract ORIOTreasuryPaymaster is BasePaymaster, EIP712 {
     {
         (bytes32 reservationId, bytes32 userOpHash) = abi.decode(context, (bytes32, bytes32));
         emit GasExecutionObserved(reservationId, userOpHash, uint8(mode), actualGasCost, actualUserOpFeePerGas);
+    }
+}
+
+contract ORIOTreasuryPaymaster is ORIOTreasuryPaymasterCore {
+    constructor(IEntryPoint point, ORIOGovernanceTimelock governance) ORIOTreasuryPaymasterCore(point, governance) {
+        require(block.chainid == 84532 || block.chainid == 31337, "Qualification networks only");
     }
 }

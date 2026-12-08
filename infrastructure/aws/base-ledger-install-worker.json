@@ -1,0 +1,110 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Paused, private, one-command ORIO Base ledger installer.",
+  "Parameters": {
+    "ArtifactBucket": {"Type": "String", "AllowedPattern": "orio-base-ledger-artifacts-720232346199(-[a-z0-9]{1,12})?"},
+    "ArtifactVersion": {"Type": "String", "MinLength": 1, "MaxLength": 1024},
+    "ArtifactSha256": {"Type": "String", "AllowedPattern": "[0-9a-f]{64}"},
+    "CodeSha256": {"Type": "String", "AllowedPattern": "[A-Za-z0-9+/]{43}="},
+    "Vpc": {"Type": "AWS::EC2::VPC::Id"},
+    "PrivateComputeSubnets": {"Type": "List<AWS::EC2::Subnet::Id>"},
+    "DatabaseGroup": {"Type": "AWS::EC2::SecurityGroup::Id"},
+    "DatabaseResourceId": {"Type": "String", "AllowedPattern": "db-[A-Z0-9]{8,64}"},
+    "DatabaseHost": {"Type": "String", "AllowedPattern": "orio-base-ledger-prod\\.[a-z0-9]+\\.us-east-1\\.rds\\.amazonaws\\.com"},
+    "AuthorizationId": {"Type": "String", "AllowedPattern": "[0-9a-f]{64}"},
+    "AuthorizationDigest": {"Type": "String", "AllowedPattern": "[0-9a-f]{64}"}
+  },
+  "Conditions": {
+    "Target": {"Fn::And": [
+      {"Fn::Equals": [{"Ref": "AWS::AccountId"}, "720232346199"]},
+      {"Fn::Equals": [{"Ref": "AWS::Region"}, "us-east-1"]}
+    ]}
+  },
+  "Resources": {
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Condition": "Target",
+      "Properties": {"LogGroupName": "/aws/lambda/orio-base-ledger-install", "RetentionInDays": 30}
+    },
+    "WorkerGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Condition": "Target",
+      "Properties": {
+        "GroupDescription": "Only PostgreSQL egress from the bound ORIO installer",
+        "VpcId": {"Ref": "Vpc"},
+        "SecurityGroupEgress": [{
+          "IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432,
+          "DestinationSecurityGroupId": {"Ref": "DatabaseGroup"}
+        }]
+      }
+    },
+    "DatabaseIngress": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Condition": "Target",
+      "Properties": {
+        "GroupId": {"Ref": "DatabaseGroup"}, "SourceSecurityGroupId": {"Ref": "WorkerGroup"},
+        "IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "Target",
+      "DependsOn": "Logs",
+      "Properties": {
+        "RoleName": "orio-base-ledger-install-runtime",
+        "AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [{
+          "Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"
+        }]},
+        "Policies": [{"PolicyName": "OrioBaseLedgerExactRuntime", "PolicyDocument": {"Version": "2012-10-17", "Statement": [
+          {"Sid": "ConnectOnlyExactDatabaseLogin", "Effect": "Allow", "Action": "rds-db:connect",
+            "Resource": {"Fn::Sub": "arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_ledger_install_worker"}},
+          {"Sid": "WriteOnlyExactPrecreatedLogGroup", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+            "Resource": "arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-ledger-install:log-stream:*"},
+          {"Sid": "LambdaVpcServiceRequired", "Effect": "Allow", "Resource": "*", "Action": [
+            "ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets",
+            "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"]},
+          {"Sid": "DenyVpcNetworkApisFromFunctionCode", "Effect": "Deny", "Resource": "*", "Action": [
+            "ec2:CreateNetworkInterface", "ec2:DescribeNetworkInterfaces", "ec2:DescribeSubnets",
+            "ec2:DeleteNetworkInterface", "ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"],
+            "Condition": {"ArnEquals": {"lambda:SourceFunctionArn": "arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-install"}}},
+          {"Sid": "DenySensitiveControlPlane", "Effect": "Deny", "Resource": "*", "Action": [
+            "iam:*", "kms:Sign", "kms:CreateGrant", "lambda:*", "rds:*", "s3:*", "secretsmanager:*", "sts:AssumeRole*"]}
+        ]}}]
+      }
+    },
+    "Installer": {
+      "Type": "AWS::Lambda::Function",
+      "Condition": "Target",
+      "DependsOn": "DatabaseIngress",
+      "Properties": {
+        "FunctionName": "orio-base-ledger-install",
+        "Runtime": "nodejs24.x",
+        "Handler": "src/base-ledger-install-lambda-entry.handler",
+        "ReservedConcurrentExecutions": 0,
+        "MemorySize": 256,
+        "Timeout": 30,
+        "Role": {"Fn::GetAtt": ["Role", "Arn"]},
+        "VpcConfig": {"SubnetIds": {"Ref": "PrivateComputeSubnets"}, "SecurityGroupIds": [{"Ref": "WorkerGroup"}]},
+        "Code": {
+          "S3Bucket": {"Ref": "ArtifactBucket"}, "S3ObjectVersion": {"Ref": "ArtifactVersion"},
+          "S3Key": {"Fn::Sub": "base-ledger-install/${ArtifactSha256}.zip"}
+        },
+        "Environment": {"Variables": {
+          "ORIO_LEDGER_MODE": "BASE_LEDGER_INSTALL_BOUND", "ORIO_DATABASE_NAME": "orio_base_ledger",
+          "ORIO_DATABASE_USER": "orio_base_ledger_install_worker", "ORIO_DATABASE_HOST": {"Ref": "DatabaseHost"},
+          "ORIO_LEDGER_INSTALL_AUTHORIZATION_ID": {"Ref": "AuthorizationId"},
+          "ORIO_LEDGER_INSTALL_AUTHORIZATION_DIGEST": {"Ref": "AuthorizationDigest"}
+        }}
+      }
+    },
+    "Version": {
+      "Type": "AWS::Lambda::Version",
+      "Condition": "Target",
+      "Properties": {
+        "FunctionName": {"Ref": "Installer"}, "CodeSha256": {"Ref": "CodeSha256"},
+        "Description": {"Fn::Sub": "ORIO Base ledger install ${AuthorizationId} ${AuthorizationDigest}"}
+      }
+    }
+  },
+  "Outputs": {"InstallerVersionArn": {"Condition": "Target", "Value": {"Ref": "Version"}}}
+}

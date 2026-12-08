@@ -15,9 +15,9 @@ export async function createFixture(artifacts, chainId = 31337, withGovernance =
   for (const candidate of [key, outsiderKey]) await vm.stateManager.putAccount(createAddressFromPrivateKey(candidate),
     createAccount({ nonce: 0n, balance: 10n ** 24n }));
   let time = 1000n, operation = 0;
-  async function transact(data, to, signingKey = key, value = 0n) {
+  async function transact(data, to, signingKey = key, value = 0n, gasLimit = 25000000n) {
     const account = await vm.stateManager.getAccount(createAddressFromPrivateKey(signingKey));
-    const tx = createLegacyTx({ nonce: account.nonce, gasLimit: 25000000n, gasPrice: 1000000000n, value,
+    const tx = createLegacyTx({ nonce: account.nonce, gasLimit, gasPrice: 1000000000n, value,
       data: hexToBytes(data), ...(to ? { to: createAddressFromString(to) } : {}) }, { common }).sign(signingKey);
     return runTx(vm, { tx, block: createBlock({ header: { number: 1n, timestamp: time,
       gasLimit: 30000000n, baseFeePerGas: 7n } }, { common }) });
@@ -40,7 +40,9 @@ export async function createFixture(artifacts, chainId = 31337, withGovernance =
     return (result.execResult.logs ?? []).filter(([address]) => bytesToHex(address).toLowerCase() === contract.address.toLowerCase())
       .map(([, topics, data]) => contract.api.parseLog({ topics: topics.map(bytesToHex), data: bytesToHex(data) }));
   }
-  const authority = withGovernance ? await deploy('src/ORIOGovernanceTimelock.sol', 'ORIOGovernanceTimelock', [5, [sender.toString()], [ZeroAddress]]) : undefined;
+  const governanceName = withGovernance === 'base-launch' ? 'ORIOBaseLaunchTimelock' : 'ORIOGovernanceTimelock';
+  const authority = withGovernance ? await deploy('src/'+governanceName+'.sol', governanceName,
+    [5, [sender.toString()], [withGovernance === 'base-launch' ? sender.toString() : ZeroAddress]]) : undefined;
   async function govern(contract, name, args) {
     if (!authority) throw Error('No governance authority in this fixture');
     const data = contract.api.encodeFunctionData(name, args), salt = keccak256(toUtf8Bytes('operation-' + operation++));

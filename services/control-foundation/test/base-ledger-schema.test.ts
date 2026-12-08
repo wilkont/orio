@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
+import { test } from 'node:test';
+import { prepareBaseLedgerSchema } from '../scripts/prepare-base-ledger-schema.ts';
+import { prepareBaseLedgerAccess } from '../scripts/prepare-base-ledger-access.ts';
+import { initialMonetaryState } from '../src/monetary-engine.ts';
+
+const image = 'postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1';
+const startup = `mkdir /tmp/orio-tls
+openssl req -x509 -newkey rsa:2048 -days 1 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout /tmp/orio-tls/server.key -out /tmp/orio-tls/server.crt 2>/dev/null
+chown -R postgres:postgres /tmp/orio-tls
+chmod 600 /tmp/orio-tls/server.key
+exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/orio-tls/server.crt -c ssl_key_file=/tmp/orio-tls/server.key`;
+
+test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixture', async () => {
+  const { sql, receipt } = await prepareBaseLedgerSchema();
+  assert.equal(receipt.sha256, createHash('sha256').update(sql).digest('hex'));
+  const name = `orio-base-schema-test-${randomUUID()}`;
+  const docker = (args: string[]) => execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 });
+  docker(['run', '--detach', '--rm', '--network', 'none', '--name', name, '--mount', 'type=tmpfs,destination=/var/lib/postgresql/data',
+    '-e', 'POSTGRES_PASSWORD=orio-local-test-only', image, 'sh', '-ceu', startup]);
+  try {
+    let ready = false;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (spawnSync('docker', ['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres', '-d', 'postgres'],
+        { stdio: 'ignore', timeout: 5_000 }).status === 0) { ready = true; break; }
+      await setTimeout(250);
+    }
+    assert(ready, 'Disposable TLS PostgreSQL did not start');
+    function query(input: string, user: string, database: string, sslmode = 'verify-full') {
+      return spawnSync('docker', ['exec', '-i', '-e', 'PGPASSWORD=orio-local-test-only', '-e', 'PGSSLMODE=' + sslmode,
+        '-e', 'PGSSLROOTCERT=/tmp/orio-tls/server.crt', name, 'psql', '-XAtqh', 'localhost', '-v', 'ON_ERROR_STOP=1',
+        '-U', user, '-d', database, '-f', '-'], { input, encoding: 'utf8', timeout: 30_000 });
+    }
+    const owner = 'orio_base_admin', database = 'orio_base_ledger';
+    const setup = query(`CREATE ROLE rds_iam NOLOGIN;
+      CREATE ROLE orio_base_admin LOGIN CREATEROLE CREATEDB PASSWORD 'orio-local-test-only';
+      CREATE DATABASE orio_base_ledger OWNER orio_base_admin;
+      CREATE DATABASE orio_fixture_other OWNER orio_base_admin;`, 'postgres', 'postgres');
+    assert.equal(setup.status, 0, setup.stderr);
+    for (const invalid of [query(sql, owner, database, 'disable'), query(sql, owner, 'orio_fixture_other')]) {
+      assert.notEqual(invalid.status, 0);
+      assert.match(invalid.stderr, /Fresh private Base ledger preflight rejected/);
+    }
+    const lateFailure = query(sql.replace(/COMMIT;\s*$/, 'SELECT 1/0;\nCOMMIT;'), owner, database);
+    assert.notEqual(lateFailure.status, 0);
+    assert.match(lateFailure.stderr, /division by zero/);
+    const installed = query(sql, owner, database);
+    assert.equal(installed.status, 0, installed.stderr);
+    const postcheck = query(`SELECT (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()),
+      (SELECT sequence FROM orio_ledger.chain_head), (SELECT count(*) FROM orio_autonomous.deployments),
+      (SELECT count(*) FROM orio_settlement.receipt_claims), (SELECT state FROM orio_master.current_election),
+      (SELECT count(*) FROM pg_roles WHERE rolname IN ('orio_base_ledger_worker','orio_base_ledger_install_worker'));
+      BEGIN;
+      SELECT orio_ledger.create_account('fixture_debit','LOCAL_TEST_UNITS','debit',false);
+      SELECT orio_ledger.create_account('fixture_credit','LOCAL_TEST_UNITS','credit',false);
+      SELECT sequence FROM orio_ledger.post_journal('schema-test','schema-fixture','Local rollback probe',
+        '[{"accountId":"fixture_debit","side":"debit","units":"10"},{"accountId":"fixture_credit","side":"credit","units":"10"}]'::jsonb);
+      SELECT j.request_hash = encode(sha256(convert_to(j.payload::text,'UTF8')),'hex'),
+             j.event_hash = encode(sha256(convert_to(j.header::text,'UTF8')),'hex')
+      FROM orio_ledger.journals j WHERE j.sequence = 1;
+      ROLLBACK;
+      SELECT sequence FROM orio_ledger.chain_head;`, owner, database);
+    assert.equal(postcheck.status, 0, postcheck.stderr);
+    assert.match(postcheck.stdout, /t\|0\|0\|0\|DEPOSIT_PAUSED\|0/);
+    assert.match(postcheck.stdout, /\n1\nt\|t\n0\s*$/);
+    const duplicate = query(sql, owner, database);
+    assert.notEqual(duplicate.status, 0);
+    assert.match(duplicate.stderr, /Fresh private Base ledger preflight rejected/);
+
+    const access = await prepareBaseLedgerAccess();
+    assert.equal(access.receipt.sha256, createHash('sha256').update(access.sql).digest('hex'));
+    const created = query(access.sql, owner, database);
+    assert.equal(created.status, 0, created.stderr);
+    const installer = 'orio_base_ledger_install_worker', writer = 'orio_base_ledger_worker';
+    for (const principal of [installer, writer]) {
+      const paused = query('SELECT current_user;', principal, database);
+      assert.notEqual(paused.status, 0);
+      assert.match(paused.stderr, /not permitted to log in|authentication failed/);
+    }
+    // Exercise capabilities only inside the disconnected TLS fixture, with synthetic evidence.
+    const enable = query(`ALTER ROLE ${installer} LOGIN PASSWORD 'orio-local-test-only';
+      ALTER ROLE ${writer} LOGIN PASSWORD 'orio-local-test-only';
+      GRANT CONNECT ON DATABASE orio_base_ledger TO ${installer},${writer};`, owner, database);
+    assert.equal(enable.status, 0, enable.stderr);
+    const installerCall = 'SELECT orio_autonomous.consume_bound_base_install();';
+    assert.match(query(installerCall, writer, database).stderr, /permission denied/);
+    assert.match(query('SELECT * FROM orio_autonomous.base_install_commands;', installer, database).stderr, /permission denied/);
+    assert.match(query(installerCall, installer, database).stderr, /No staged Base ledger installation/);
+    const binding = 'SELECT deployment_id FROM orio_autonomous.base_release_binding();';
+    assert.equal(query(binding, writer, database).stdout, '');
+    const scope = 'SELECT authorization_id, first_provider, second_provider FROM orio_autonomous.base_writer_scope();';
+    assert.equal(query(scope, writer, database).stdout, '');
+    assert.match(query(scope, installer, database).stderr, /permission denied/);
+    const configuration = { id: 'production-shape-fixture', chainId: '8453', master: '0x' + '11'.repeat(20) };
+    const state = initialMonetaryState(`erc20:8453:${configuration.master}`, 'autonomous:fixed-master', 6);
+    const archive = '{"fixture":true}', manifest = '{"chainId":"8453"}';
+    const sha256 = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
+    const stage = query(`INSERT INTO orio_autonomous.deployments(id,configuration,state,block_number,log_index)
+       VALUES ('${configuration.id}','${JSON.stringify(configuration)}','${JSON.stringify(state)}',100,1);
+      INSERT INTO orio_autonomous.base_install_commands
+      SELECT '${installer}', repeat('a',64), repeat('b',64), repeat('c',64), d.id, '${sha256(manifest)}', repeat('e',64),
+        d.configuration,d.state,d.block_number,d.log_index, t.ms,t.ms,t.ms+60000
+      FROM orio_autonomous.deployments d CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms) t;
+      INSERT INTO orio_autonomous.base_writer_evidence VALUES (repeat('a',64),convert_to('${archive}','UTF8'),
+        '${sha256(archive)}',convert_to('${manifest}','UTF8'),'${sha256(manifest)}','first.example','second.example');`, owner, database);
+    assert.equal(stage.status, 0, stage.stderr);
+    assert.equal(query(scope, writer, database).stdout, '');
+    const firstInstall = query(installerCall, installer, database);
+    const repeatedInstall = query(installerCall, installer, database);
+    assert.equal(firstInstall.status, 0, firstInstall.stderr);
+    assert.equal(repeatedInstall.stdout, firstInstall.stdout);
+    assert.equal(JSON.parse(firstInstall.stdout).status, 'HOSTED_BASE_LEDGER_INSTALL_RECORDED');
+    assert.equal(query(binding, writer, database).stdout.trim(), configuration.id);
+    assert.equal(query(scope, writer, database).stdout.trim(), `${'a'.repeat(64)}|first.example|second.example`);
+    assert.match(query('SELECT * FROM orio_autonomous.base_writer_evidence;', writer, database).stderr, /permission denied/);
+    assert.match(query("UPDATE orio_autonomous.base_writer_evidence SET first_provider='changed.example';", owner, database).stderr, /append-only/);
+    assert.match(query('SELECT * FROM orio_ledger.journals;', writer, database).stderr, /permission denied/);
+    assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;', owner, database).stdout.trim(), '0');
+  } finally {
+    docker(['rm', '--force', name]);
+  }
+});

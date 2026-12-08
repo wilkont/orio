@@ -1,0 +1,161 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Empty private PostgreSQL foundation for the ORIO Base production ledger.
+Parameters:
+  PostgresMinorVersion:
+    Type: String
+    AllowedPattern: '17\.[0-9]+'
+    Description: Exact PostgreSQL 17 minor version verified for the target RDS class and region.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Condition: Target
+    Properties:
+      CidrBlock: 10.79.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: orio-base-ledger-prod}
+  DataA:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.79.0.0/27
+      MapPublicIpOnLaunch: false
+  DataB:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.79.0.32/27
+      MapPublicIpOnLaunch: false
+  ComputeA:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.79.0.64/27
+      MapPublicIpOnLaunch: false
+  ComputeB:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.79.0.96/27
+      MapPublicIpOnLaunch: false
+  DataRoutes:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+  ComputeRoutes:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+  DataARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref DataRoutes
+      SubnetId: !Ref DataA
+  DataBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref DataRoutes
+      SubnetId: !Ref DataB
+  ComputeARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref ComputeRoutes
+      SubnetId: !Ref ComputeA
+  ComputeBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref ComputeRoutes
+      SubnetId: !Ref ComputeB
+  DatabaseSecurity:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      VpcId: !Ref Network
+      GroupDescription: Closed RDS ingress and data subnet egress for the Base ledger
+      SecurityGroupIngress: []
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 10.79.0.0/26
+  DatabaseSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: Target
+    Properties:
+      DBSubnetGroupDescription: Two isolated Base ledger data subnets
+      SubnetIds: [!Ref DataA, !Ref DataB]
+  DatabaseParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Condition: Target
+    Properties:
+      Description: Enforce TLS connections for the ORIO Base ledger
+      Family: postgres17
+      Parameters:
+        rds.force_ssl: '1'
+  Database:
+    Type: AWS::RDS::DBInstance
+    Condition: Target
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      DBInstanceIdentifier: orio-base-ledger-prod
+      DBName: orio_base_ledger
+      Engine: postgres
+      EngineVersion: !Ref PostgresMinorVersion
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+      DBInstanceClass: db.t4g.medium
+      AllocatedStorage: '20'
+      StorageType: gp3
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      MultiAZ: true
+      BackupRetentionPeriod: 14
+      DeleteAutomatedBackups: false
+      CopyTagsToSnapshot: true
+      EnableIAMDatabaseAuthentication: true
+      ManageMasterUserPassword: true
+      MasterUsername: orio_base_admin
+      AutoMinorVersionUpgrade: true
+      DBSubnetGroupName: !Ref DatabaseSubnets
+      DBParameterGroupName: !Ref DatabaseParameters
+      VPCSecurityGroups: [!Ref DatabaseSecurity]
+      Tags:
+        - {Key: Purpose, Value: orio-base-ledger-production}
+Outputs:
+  Vpc:
+    Condition: Target
+    Value: !Ref Network
+  PrivateComputeSubnets:
+    Condition: Target
+    Value: !Join [',', [!Ref ComputeA, !Ref ComputeB]]
+  DatabaseGroup:
+    Condition: Target
+    Value: !Ref DatabaseSecurity
+  DatabaseIdentifier:
+    Condition: Target
+    Value: !Ref Database
+  DatabaseResourceId:
+    Condition: Target
+    Value: !GetAtt Database.DbiResourceId
+  DatabaseHost:
+    Condition: Target
+    Value: !GetAtt Database.Endpoint.Address

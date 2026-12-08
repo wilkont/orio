@@ -1,6 +1,62 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { HttpsChainReader } from '../src/chain-rpc.ts';
+import { baseNativeUsdc, circleImplementationSlot, HttpsBaseDeploymentBalanceReader, HttpsBaseLaunchReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+
+test('deployment funding reader permits only the exact sender at a canonical block',async()=>{
+ const sender='0x'+'1'.repeat(40),pin={blockHash:'0x'+'a'.repeat(64),requireCanonical:true};
+ let calls=0;
+ const reader=new HttpsBaseDeploymentBalanceReader({sourceId:'read-only',endpoint:'https://rpc.example.invalid'},sender,async (_url,init)=>{
+  calls++;
+  assert.deepEqual(JSON.parse(String(init?.body)),{jsonrpc:'2.0',id:1,method:'eth_getBalance',params:[sender,pin]});
+  return Response.json({jsonrpc:'2.0',id:1,result:'0x1'});
+ });
+ assert.equal(await reader.request('eth_getBalance',[sender,pin]),'0x1');
+ await assert.rejects(reader.request('eth_getBalance',[sender,'pending']),/Unsupported/);
+ await assert.rejects(reader.request('eth_getBalance',['0x'+'2'.repeat(40),pin]),/Unsupported/);
+ assert.equal(calls,1);
+});
+
+test('launch storage RPC reads only the canonical native USDC implementation slot',async()=>{
+ const pin={blockHash:'0x'+'c'.repeat(64),requireCanonical:true};
+ let requests=0;
+ const launch=new HttpsBaseLaunchReader({sourceId:'read-only',endpoint:'https://rpc.example.invalid'},async (_url,init)=>{
+  requests++;
+  assert.deepEqual(JSON.parse(String(init?.body)).params,[baseNativeUsdc,circleImplementationSlot,pin]);
+  return Response.json({jsonrpc:'2.0',id:1,result:'0x'+'d'.repeat(64)});
+ });
+ await launch.request('eth_getStorageAt',[baseNativeUsdc,circleImplementationSlot,pin]);
+ await assert.rejects(launch.request('eth_getStorageAt',[baseNativeUsdc,circleImplementationSlot,'latest']),/Unsupported/);
+ await assert.rejects(launch.request('eth_getStorageAt',[baseNativeUsdc,'0x'+'0'.repeat(64),pin]),/Unsupported/);
+ await assert.rejects(launch.request('eth_getStorageAt',['0x'+'a'.repeat(40),circleImplementationSlot,pin]),/Unsupported/);
+ assert.equal(requests,1);
+});
+
+test('launch transport adds only the canonical hash read for the exact activation envelope',async()=>{
+ const word=(n:bigint)=>n.toString(16).padStart(64,'0');
+ const to='0x'+'b'.repeat(40),pin={blockHash:'0x'+'c'.repeat(64),requireCanonical:true};
+ const payload='f5a8fbfb'+'a'.repeat(64)+word(0x12345678abcdn);
+ const hashRead='0x8065657f'+word(5n)+word(0n)+word(160n)+word(0n)+word(42n)+word(68n)+payload.padEnd(192,'0');
+ const operationId='0x'+'d'.repeat(64);
+ const config={sourceId:'read-only',endpoint:'https://rpc.example.invalid'};
+ let requests=0;
+ const fetcher:typeof fetch=async (_url,init)=>{
+  requests++;
+  assert.deepEqual(JSON.parse(String(init?.body)).params,[{to,data:hashRead},pin]);
+  return Response.json({jsonrpc:'2.0',id:1,result:operationId});
+ };
+ const launch=new HttpsBaseLaunchReader(config,fetcher);
+ assert.equal(await launch.request('eth_call',[{to,data:hashRead},pin]),operationId);
+ for(const data of [
+  hashRead.replace('0x8065657f','0x01d5062a'),hashRead.replace('f5a8fbfb','134008d3'),
+  hashRead.slice(0,-1)+'1',hashRead.replace(word(160n),word(192n)),
+  hashRead.replace(word(0x12345678abcdn),word(1n<<48n)),
+  hashRead.slice(0,74)+word(1n)+hashRead.slice(138),
+ ])await assert.rejects(launch.request('eth_call',[{to,data},pin]),/Unsupported/);
+ await assert.rejects(launch.request('eth_call',[{to,data:hashRead,from:to},pin]),/Unsupported/);
+ await assert.rejects(launch.request('eth_call',[{to,data:hashRead},'latest']),/Unsupported/);
+ await assert.rejects(new HttpsReserveReader(config,fetcher).request('eth_call',[{to,data:hashRead},pin]),/Unsupported/);
+ assert.equal(requests,1);
+});
 
 test('transport emits only the selected read request with redirect and timeout protection', async () => {
   const client = new HttpsChainReader({
