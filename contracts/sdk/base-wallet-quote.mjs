@@ -3,6 +3,7 @@ import { quoteGas } from '../../services/control-foundation/src/gas-policy.ts';
 import { baseAutonomousWallet } from './autonomous-wallet.mjs';
 import { prepareGasPermit } from './gas-permit.mjs';
 import { applyBaseFeeTerms,bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
+import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
 import { previewBasePurchase } from './base-wallet-purchase-state.mjs';
 import { bindPimlicoBaseWalletFees } from './base-wallet-pimlico-fees.mjs';
 
@@ -49,7 +50,7 @@ export function prepareBaseWalletAction(verified,account,phase,input){
 
 /** Rebuild the action with admitted inputs. Reject a gas estimate from a
  * different release, wallet, phase, sponsor, or ERC-4337 batch. */
-export function quoteBaseWalletAction({verified,account,phase,input,estimate,charge,now,purchaseState}){
+export function quoteBaseWalletAction({verified,account,phase,input,estimate,charge,now,purchaseState,companyRelayer}){
  const action=prepareBaseWalletAction(verified,account,phase,input);
  const purchase=phase==='PURCHASE'?previewBasePurchase(verified,purchaseState,input):null;
  for(const name of ['chainId','sender','entryPoint','paymaster','factory','actionDigest','callDigest'])
@@ -69,14 +70,21 @@ export function quoteBaseWalletAction({verified,account,phase,input,estimate,cha
   ['string','bytes32','bytes32'],['ORIO-BASE-PRICED-PURCHASE/v1','0x'+action.actionDigest,'0x'+purchase.digest])).slice(2):action.actionDigest;
  const feeBasisDigest=estimate.pimlicoFeeObservation===undefined?fees.basisDigest:
   bindPimlicoBaseWalletFees(estimate.pimlicoFeeObservation,fees.basisDigest,estimate.feePolicy,current,Date.parse(estimate.expiresAt));
- const quotedActionDigest=bindBaseWalletFeeBasis(pricedAction,feeBasisDigest);
+ const relayer=companyRelayer===undefined?undefined:canonicalAddress(companyRelayer);
+ if(relayer!==undefined&&(fees.attribution!=='SEPARATE'||fees.l1DataFeeCapWei==='0'||
+  ['0x'+'0'.repeat(40),action.sender,action.entryPoint,action.paymaster,action.factory].includes(relayer)))
+  throw Error('Invalid company relayer or fee attribution for the wallet quote');
+ if(relayer!==undefined&&BigInt(estimate.feeObservation.outerGasLimit)>BigInt(fees.executionGasLimit))
+  throw Error('Company bundle outer gas limit exceeds the authorized execution envelope');
+ const quotedActionDigest=relayer===undefined?bindBaseWalletFeeBasis(pricedAction,feeBasisDigest):
+  bindCompanyBaseBundleQuote(pricedAction,feeBasisDigest,relayer);
  const quote=quoteGas({transactionId:charge.transactionId,ownerRef:action.sender,chainId:action.chainId,
   action:action.action,actionDigest:quotedActionDigest,paymentAsset:charge.paymentAsset,paymentKind:charge.paymentKind,
   paymentMethod:charge.paymentMethod,rate:charge.rate,estimatedAt:estimate.estimatedAt,expiresAt:estimate.expiresAt,
   operations:[{operationId:estimate.operationId,callDigest:action.callDigest,executionGasLimit:fees.executionGasLimit,
    maxFeePerGasWei:fees.maxFeePerGasWei,l1DataFeeCapWei:fees.l1DataFeeCapWei,otherNetworkFeeCapWei:fees.otherNetworkFeeCapWei}]},now);
  return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,walletActionDigest:pricedAction,feeBasisDigest,
-  ...(purchase?{purchase}:{}),ledgerReserved:false,submitted:false};
+  ...(relayer?{companyRelayer:relayer}:{}),...(purchase?{purchase}:{}),ledgerReserved:false,submitted:false};
 }
 
 /** The reservation must come from GasControls.signingReservation. */

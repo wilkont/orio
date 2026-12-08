@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Interface, Wallet, id, keccak256, sha256 } from 'ethers';
+import { Interface,Transaction,Wallet,id,keccak256,sha256 } from 'ethers';
 import { baseAutonomousWallet } from '../sdk/autonomous-wallet.mjs';
 import { prepareBaseWalletAction,quoteBaseWalletAction,prepareReservedBaseWalletPermit } from '../sdk/base-wallet-quote.mjs';
 import { bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
@@ -11,6 +11,8 @@ import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
+import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
+import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -224,8 +226,8 @@ test('fresh simulation uses the exact authorized wallet call and rejects stale, 
   userOperation:{...userOperation,callData:'0x34fcd5be00'}},()=>assert.fail('contacted provider for unapproved call')),/call differs from quoted digest/i);
 });
 
-test('signed operation verifies separate signatures and canonical nonce, owner and paymaster state',async()=>{
- const f=fixture(),{quote,action}=quoteBaseWalletAction(f);
+function signedWalletFixture(f){
+ const quoted=quoteBaseWalletAction(f),{quote,action}=quoted;
  const customer=new Wallet('0x'+'5a'.repeat(32)),signer=new Wallet('0x'+'6a'.repeat(32));
  const authorization={wallet:owner,owner:customer.address.toLowerCase(),ownerRevision:'2',ownerKind:'EOA',
   treasurySigner:signer.address.toLowerCase(),treasurySignerKind:'EOA',paymasterRevision:'1',recoveryPending:false};
@@ -241,6 +243,63 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  const hash=basePackedUserOperationHash(operation);
  operation.signature=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,hash)).serialized;
  const args={quoteInput:f,reservation:{...reservation,authorizationDigest:'d'.repeat(64)},operation,authorization};
+ return {args,quote,quoted,operation,authorization,userConsent,material,hash,customer,signer};
+}
+
+test('company relayer verifies the archived native signature against the exact quote and signed UserOperation',async()=>{
+ const relayer=new Wallet('0x'+'7a'.repeat(32)),other=new Wallet('0x'+'8a'.repeat(32));
+ const f=fixture();
+ f.companyRelayer=relayer.address.toLowerCase();
+ f.estimate.feeObservation.outerGasLimit='1200000';
+ const {args,quoted,operation,hash}=signedWalletFixture(f);
+ assert.equal(quoted.quote.actionDigest,bindCompanyBaseBundleQuote(quoted.walletActionDigest,quoted.feeBasisDigest,f.companyRelayer));
+ assert.throws(()=>quoteBaseWalletAction({...f,companyRelayer:owner}),/Invalid company relayer/);
+ const clock=()=>Date.parse(now);
+ const draft=prepareUnsignedCompanyBaseBundle({...args,relayerNonce:'29'},clock);
+ assert.equal(draft.userOperationHash,hash);
+ assert.equal(draft.relayer,f.companyRelayer);
+ const unsigned=Transaction.from(draft.unsignedType2);
+ const method=new Interface(['function handleOps((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)[],address)']);
+ const [operations,beneficiary]=method.decodeFunctionData('handleOps',unsigned.data);
+ assert.equal(beneficiary.toLowerCase(),f.companyRelayer);
+ assert.equal(operations.length,1);
+ assert.equal(operations[0][8],operation.signature);
+ assert.equal(unsigned.gasLimit,1200000n);
+ assert.equal(unsigned.unsignedHash,draft.signingDigest);
+ const sign=async(wallet,mutate={})=>wallet.signTransaction({...unsigned.toJSON(),...mutate});
+ const raw=await sign(relayer);
+ const pack=(signedTransaction,override={})=>{
+  const draftBytes=Buffer.from(JSON.stringify({...draft,...override}));
+  const archiveBytes=Buffer.from(JSON.stringify({schemaVersion:1,preparationDigest:draft.preparationDigest,signedTransaction}));
+  return {draftBytes,expectedDraftSha256:sha256(draftBytes).slice(2),archiveBytes,expectedArchiveSha256:sha256(archiveBytes).slice(2)};
+ };
+ const proof=verifySignedCompanyBaseBundleSubmission(pack(raw),clock);
+ assert.equal(proof.transactionHash,Transaction.from(raw).hash);
+ assert.equal(proof.bundleCalldataSha256,sha256(unsigned.data).slice(2));
+ assert.equal(proof.signedEnvelopeDigest,draft.signedEnvelopeDigest);
+ assert.equal(proof.broadcastAuthorized,false);
+ assert.ok(!JSON.stringify(proof).includes(raw));
+ assert.ok(!JSON.stringify(proof).includes(unsigned.unsignedSerialized));
+ assert.throws(()=>verifySignedCompanyBaseBundleSubmission({...pack(raw),expectedArchiveSha256:'f'.repeat(64)},clock),/pinned archive/);
+ assert.throws(()=>verifySignedCompanyBaseBundleSubmission(pack(raw,{relayerNonce:'30'}),clock),/trusted draft/);
+ assert.throws(()=>verifySignedCompanyBaseBundleSubmission(pack(raw),()=>Date.parse(quoted.quote.expiresAt)),/submission window/);
+ for(const signed of [await sign(other),await sign(relayer,{nonce:30}),await sign(relayer,{maxFeePerGas:1000001n})])
+  assert.throws(()=>verifySignedCompanyBaseBundleSubmission(pack(signed),clock),/signature or signed transaction/);
+ assert.throws(()=>prepareUnsignedCompanyBaseBundle({...args,relayerNonce:'0',
+  quoteInput:{...f,estimate:{...f.estimate,feeObservation:{...f.estimate.feeObservation,outerGasLimit:'1100000'}}}},clock),
+  /committed quote/);
+ const overGas=structuredClone(f);
+ overGas.estimate.feeObservation.outerGasLimit='1300000';
+ assert.throws(()=>prepareUnsignedCompanyBaseBundle({...signedWalletFixture(overGas).args,relayerNonce:'29'},clock),
+  /outer gas limit exceeds/);
+ const belowSize=structuredClone(f);
+ belowSize.estimate.feeObservation.unsignedBundleBytes=String((operation.callData.length-2)/2+1);
+ assert.throws(()=>prepareUnsignedCompanyBaseBundle({...signedWalletFixture(belowSize).args,relayerNonce:'29'},clock),
+  /bytes exceed/);
+});
+
+test('signed operation verifies separate signatures and canonical nonce, owner and paymaster state',async()=>{
+ const f=fixture(),{args,quote,operation,authorization,userConsent,material,hash,customer,signer}=signedWalletFixture(f);
  const verify=input=>verifySignedBaseWalletOperation(input,()=>Date.parse(now));
  const proof=verify(args);
  assert.equal(proof.quoteDigest,quote.digest);
