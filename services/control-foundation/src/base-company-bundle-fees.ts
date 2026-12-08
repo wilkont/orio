@@ -62,7 +62,7 @@ export async function previewFinalizedCompanyBaseGas(first:CompanyBundleReader,s
  const fees=await observeFinalizedBaseBundleFees(first,second,operation,relayer);
  const {debit,outer}=fees;
  const includedAt=BigInt(outer.blockTimestamp);
- if(includedAt<BigInt(Math.floor(Date.parse(quote.estimatedAt)/1000))||
+ if(includedAt*1000n<BigInt(Date.parse(quote.estimatedAt))||
   includedAt>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000)))throw Error('Company bundle is outside quote validity');
 
  await Promise.all([first,second].map(source=>readCompanyBundleTransaction(source,relayer,bundleCalldataSha256,debit)));
@@ -133,7 +133,7 @@ export async function observeFinalizedCompanyOuterRevert(first:CompanyBundleRead
  };
  const [a,b]=await Promise.all([read(first),read(second)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Base sources disagree on reverted company bundle fees');
- if(BigInt(a.outer.blockTimestamp)<BigInt(Math.floor(Date.parse(quote.estimatedAt)/1000)))
+ if(BigInt(a.outer.blockTimestamp)*1000n<BigInt(Date.parse(quote.estimatedAt)))
   throw Error('Reverted bundle predates the quote');
 
  const readers=[first,second] as const;

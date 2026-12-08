@@ -41,6 +41,11 @@ test('shared bundle, stale approval, changed relayer or basis, overlap and provi
  ] as const)await assert.rejects(previewFinalizedBaseGas(source('one',a),source('two',b),f),expected);
  await assert.rejects(previewFinalizedBaseGas(source('one'),source('two'),{...f,feeBasisDigest:'8'.repeat(64)}),/quote/);
 });
+test('rejects a finalized block whose timestamp precedes a fractional quote start',async()=>{
+ const quote=fixture('SEPARATE','300',time*1000+1);
+ await assert.rejects(previewFinalizedBaseGas(source('one',{time}),source('two',{time}),quote),/validity window/);
+ assert.equal((await previewFinalizedBaseGas(source('one',{time:time+1}),source('two',{time:time+1}),quote)).projection.status,'PROJECTED');
+});
 test('failed operations and above-cap costs never project a user debit or refund',async()=>{
  const reverted=await previewFinalizedBaseGas(source('one',{reverted:true}),source('two',{reverted:true}),fixture());
  assert.equal(reverted.projection.chargeUnits,null);
