@@ -1,0 +1,68 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ORIO Base release approval key prepared for public key enrollment only. Cryptographic use is denied.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  OwnerApprovalKey:
+    Type: AWS::KMS::Key
+    Condition: Target
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: ORIO detached release approval key with public key enrollment only
+      KeySpec: ECC_NIST_EDWARDS25519
+      KeyUsage: SIGN_VERIFY
+      Origin: AWS_KMS
+      MultiRegion: false
+      Enabled: true
+      BypassPolicyLockoutSafetyCheck: false
+      PendingWindowInDays: 30
+      Tags:
+        - Key: Project
+          Value: ORIO-SPC-3
+        - Key: Purpose
+          Value: base-release-owner-approval
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountOwnerAdministration
+            Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::720232346199:root
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: arn:aws:iam::720232346199:root
+            Action:
+              - kms:DescribeKey
+              - kms:GetPublicKey
+              - kms:GetKeyPolicy
+              - kms:PutKeyPolicy
+              - kms:EnableKey
+              - kms:DisableKey
+              - kms:ListResourceTags
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:CreateAlias
+              - kms:UpdateAlias
+              - kms:DeleteAlias
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:ListGrants
+            Resource: '*'
+          - Sid: DenyCryptographicUseAndGrantDelegation
+            Effect: Deny
+            Principal: '*'
+            Action: [kms:Sign, kms:Verify, kms:CreateGrant]
+            Resource: '*'
+  OwnerApprovalAlias:
+    Type: AWS::KMS::Alias
+    Condition: Target
+    Properties:
+      AliasName: alias/orio-spc-3/base-release-owner-approval
+      TargetKeyId: !Ref OwnerApprovalKey
+Outputs:
+  OwnerApprovalKeyArn:
+    Condition: Target
+    Value: !GetAtt OwnerApprovalKey.Arn
