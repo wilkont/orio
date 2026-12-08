@@ -123,6 +123,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Condition: Target
     Properties:
+      AlarmName: orio-base-ledger-catch-up-faults
       AlarmDescription: The Base ledger catch-up workflow or its scheduled delivery failed. Inspect the durable cursor before resuming.
       ActionsEnabled: !If [HasOperationsTopic, true, false]
       AlarmActions: !If [HasOperationsTopic, [!Ref OperationsTopicArn], !Ref 'AWS::NoValue']

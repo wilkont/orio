@@ -108,3 +108,27 @@ class BaseLedgerCatchUpScheduleTest(unittest.TestCase):
         self.assertEqual(alarm["AlarmActions"], {"Fn::If": [
             "HasOperationsTopic", [{"Ref": "OperationsTopicArn"}], {"Ref": "AWS::NoValue"},
         ]})
+
+    def test_dedicated_topic_has_no_subscribers_and_only_accepts_the_bound_service_alarm(self):
+        topic_stack, errors = decode(str(Path(__file__).with_name("base-ledger-operations-topic.yaml")))
+        self.assertFalse(errors)
+        self.assertEqual(topic_stack["Conditions"]["Target"], self.template["Conditions"]["Target"])
+        self.assertEqual(set(topic_stack["Resources"]), {"OperationsTopic", "AlarmPublicationPolicy"})
+        topic = topic_stack["Resources"]["OperationsTopic"]
+        self.assertEqual(topic, {
+            "Type": "AWS::SNS::Topic", "Condition": "Target", "Properties": {"TopicName": "orio-base-ledger-operations"},
+        })
+        alarm_name = self.resources["WorkflowFailureAlarm"]["Properties"]["AlarmName"]
+        topic_ref = {"Ref": "OperationsTopic"}
+        policy = topic_stack["Resources"]["AlarmPublicationPolicy"]
+        self.assertEqual(policy["Type"], "AWS::SNS::TopicPolicy")
+        self.assertEqual(policy["Condition"], "Target")
+        self.assertEqual(policy["Properties"]["Topics"], [topic_ref])
+        self.assertEqual(policy["Properties"]["PolicyDocument"]["Statement"], [{
+            "Sid": "PublishFromExactLedgerAlarm", "Effect": "Allow", "Principal": {"Service": "cloudwatch.amazonaws.com"},
+            "Action": "sns:Publish", "Resource": topic_ref, "Condition": {
+                "ArnEquals": {"aws:SourceArn": f"arn:aws:cloudwatch:us-east-1:720232346199:alarm:{alarm_name}"},
+                "StringEquals": {"aws:SourceAccount": "720232346199"},
+            },
+        }])
+        self.assertEqual(topic_stack["Outputs"]["OperationsTopicArn"], {"Condition": "Target", "Value": topic_ref})
