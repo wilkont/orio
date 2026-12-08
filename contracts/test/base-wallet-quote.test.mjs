@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync,sign as signApproval } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { S3Client } from '@aws-sdk/client-s3';
 import { Interface,Transaction,Wallet,id,keccak256,sha256 } from 'ethers';
 import { baseAutonomousWallet } from '../sdk/autonomous-wallet.mjs';
 import { prepareBaseWalletAction,quoteBaseWalletAction,prepareReservedBaseWalletPermit } from '../sdk/base-wallet-quote.mjs';
@@ -13,6 +16,8 @@ import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-esti
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
+import { companyBundleArchiveAuthorizationBytes,verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
+import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -246,7 +251,7 @@ function signedWalletFixture(f){
  return {args,quote,quoted,operation,authorization,userConsent,material,hash,customer,signer};
 }
 
-test('company relayer verifies the archived native signature against the exact quote and signed UserOperation',async()=>{
+test('company relayer verifies the archived native signature against the exact quote and signed UserOperation',async t=>{
  const relayer=new Wallet('0x'+'7a'.repeat(32)),other=new Wallet('0x'+'8a'.repeat(32));
  const f=fixture();
  f.companyRelayer=relayer.address.toLowerCase();
@@ -296,6 +301,79 @@ test('company relayer verifies the archived native signature against the exact q
  belowSize.estimate.feeObservation.unsignedBundleBytes=String((operation.callData.length-2)/2+1);
  assert.throws(()=>prepareUnsignedCompanyBaseBundle({...signedWalletFixture(belowSize).args,relayerNonce:'29'},clock),
   /bytes exceed/);
+
+ await t.test('the archive reader authenticates exact encrypted object versions before returning signer evidence',async()=>{
+  const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+  const publicKeyPem=publicKey.export({format:'pem',type:'spki'});
+  const trust={publicKeyPem:Buffer.from(publicKeyPem),expectedPublicKeySha256:sha256(Buffer.from(publicKeyPem)).slice(2)};
+  const scope={bucket:'orio-private-archive-test',encryptionKeyArn:'arn:aws:kms:us-east-1:720232346199:key/'+
+   '00000000-0000-4000-8000-000000000001'};
+  const {draftBytes,expectedDraftSha256,archiveBytes,expectedArchiveSha256}=pack(raw);
+  const refs={draft:{versionId:'draft-v1',sha256:expectedDraftSha256,bytes:draftBytes.length},
+   submission:{versionId:'submission-v1',sha256:expectedArchiveSha256,bytes:archiveBytes.length}};
+  const manifest={...scope,transactionId:quoted.quote.transactionId,quoteDigest:quoted.quote.digest,
+   preparationDigest:draft.preparationDigest,...refs,issuedAt:clock()-1000,expiresAt:clock()+1000};
+  const approval=(changes={})=>{
+   const body={...manifest,...changes};
+   return {...body,signature:signApproval(null,companyBundleArchiveAuthorizationBytes(body),privateKey).toString('base64')};
+  };
+  const directory='protected/base/company-bundles/'+gasDigest(quoted.quote.transactionId)+'/';
+  const requested=[];
+  const client=(change={})=>({async send(command,options){
+   assert.equal(command.constructor.name,'GetObjectCommand');
+   assert.ok(options.abortSignal instanceof AbortSignal);
+   const isDraft=command.input.Key.endsWith('/draft.json');
+   const spec=isDraft?refs.draft:refs.submission,bytes=isDraft?draftBytes:archiveBytes;
+   requested.push(command.input);
+   assert.deepEqual(command.input,{Bucket:scope.bucket,ExpectedBucketOwner:'720232346199',
+    Key:directory+(isDraft?'draft.json':'signed.json'),VersionId:spec.versionId,ChecksumMode:'ENABLED'});
+   return {$metadata:{httpStatusCode:200},VersionId:spec.versionId,ContentLength:spec.bytes,ContentType:'application/json',
+    ServerSideEncryption:'aws:kms',SSEKMSKeyId:scope.encryptionKeyArn,ChecksumType:'FULL_OBJECT',
+    ChecksumSHA256:Buffer.from(spec.sha256,'hex').toString('base64'),Body:Readable.from([bytes.subarray(0,20),bytes.subarray(20)]),...change};
+  }});
+  const input={scope,trust,approval:approval()};
+  const checked=await verifyVersionedCompanyBaseBundleSubmission(input,{clock,client:client()});
+  assert.equal(checked.status,'VERSIONED_COMPANY_BUNDLE_ARCHIVE_VERIFIED');
+  assert.equal(checked.verifiedSubmission.transactionHash,proof.transactionHash);
+  assert.equal(checked.broadcastAuthorized,false);
+  assert.ok(!JSON.stringify(checked).includes(raw));
+  assert.equal(requested.length,2);
+  const wire=[];
+  const simulatedSdk=new S3Client({region:'us-east-1',maxAttempts:1,credentials:{accessKeyId:'FAKE_ARCHIVE_KEY',
+   secretAccessKey:'synthetic-local-only'},requestHandler:{async handle(request){
+   const draftRequest=request.path.endsWith('/draft.json');
+   const spec=draftRequest?refs.draft:refs.submission,bytes=draftRequest?draftBytes:archiveBytes;
+   assert.equal(request.method,'GET');
+   assert.equal(request.hostname,scope.bucket+'.s3.us-east-1.amazonaws.com');
+   assert.equal(request.query.versionId,spec.versionId);
+   assert.equal(request.headers['x-amz-expected-bucket-owner'],'720232346199');
+   assert.equal(request.headers['x-amz-checksum-mode'],'ENABLED');
+   assert.ok(request.headers.authorization.startsWith('AWS4-HMAC-SHA256 '));
+   wire.push(request.path);
+   return {response:{statusCode:200,headers:{'content-type':'application/json','content-length':String(spec.bytes),
+    'x-amz-version-id':spec.versionId,'x-amz-server-side-encryption':'aws:kms',
+    'x-amz-server-side-encryption-aws-kms-key-id':scope.encryptionKeyArn,'x-amz-checksum-type':'FULL_OBJECT',
+    'x-amz-checksum-sha256':Buffer.from(spec.sha256,'hex').toString('base64')},body:Readable.from([Buffer.from(bytes)])}};
+  }}});
+  try{
+   const serialized=await verifyVersionedCompanyBaseBundleSubmission(input,{clock,client:simulatedSdk});
+   assert.equal(serialized.verifiedSubmission.transactionHash,proof.transactionHash);
+   assert.deepEqual(wire,['/'+directory+'draft.json','/'+directory+'signed.json']);
+  }finally{simulatedSdk.destroy();}
+  requested.length=0;
+  await assert.rejects(verifyVersionedCompanyBaseBundleSubmission({...input,
+   approval:{...input.approval,expiresAt:manifest.expiresAt+1}},{clock,client:client()}),/archive read signature/);
+  await assert.rejects(verifyVersionedCompanyBaseBundleSubmission({...input,approval:approval({bucket:'different-private-archive'})},
+   {clock,client:client()}),/Untrusted/);
+  assert.equal(requested.length,0);
+  for(const changed of [{VersionId:'current-version'},{SSEKMSKeyId:'wrong-key'},{ChecksumType:'COMPOSITE'}]){
+   await assert.rejects(verifyVersionedCompanyBaseBundleSubmission(input,{clock,client:client(changed)}),/metadata differs/);
+  }
+  await assert.rejects(verifyVersionedCompanyBaseBundleSubmission(input,{clock,
+   client:client({Body:Readable.from([Buffer.alloc(draftBytes.length)])})}),/differs from signed SHA/);
+  const ticks=[clock(),manifest.expiresAt];
+  await assert.rejects(verifyVersionedCompanyBaseBundleSubmission(input,{clock:()=>ticks.shift(),client:client()}),/expired/);
+ });
 });
 
 test('signed operation verifies separate signatures and canonical nonce, owner and paymaster state',async()=>{
