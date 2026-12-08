@@ -3,6 +3,7 @@ import { qualifyBundler } from '../../services/control-foundation/src/bundler-qu
 import { chainObject, chainQuantity } from '../../services/control-foundation/src/chain-evidence.ts';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 import { verifyBaseWalletReadyForBundlerCheck } from './base-wallet-live-admission.mjs';
+import { pimlicoFeeTierFor, readPimlicoFeeRecommendation } from './base-wallet-pimlico-fees.mjs';
 
 const quantity = integer => '0x' + BigInt(integer).toString(16);
 const parts = packed => [quantity(packed.slice(0, 34)), quantity('0x' + packed.slice(34))];
@@ -13,10 +14,12 @@ export async function verifyBaseWalletBundlerEstimate(input, bundler, transports
   const clock = input.clock ?? Date.now;
   const request = { ...structuredClone({ ...input, clock: undefined }), clock };
   const provider = structuredClone(bundler);
-  const pimlicoTier = provider.pimlicoFeeTier;
-  const hostname = new URL(provider.endpoint).hostname;
-  if ((pimlicoTier !== undefined || hostname === 'api.pimlico.io' || hostname === 'public.pimlico.io') &&
-      !['slow', 'standard', 'fast'].includes(pimlicoTier)) throw Error('A reviewed Pimlico fee tier is required');
+  const pimlicoTier = pimlicoFeeTierFor(provider);
+  const quotedBundler = request.quoteInput.estimate.pimlicoFeeObservation;
+  if (pimlicoTier && quotedBundler === undefined) throw Error('Pimlico estimate requires a fee observation in the authorized quote');
+  if (quotedBundler !== undefined &&
+      (quotedBundler?.sourceId !== provider.sourceId || quotedBundler?.tier !== pimlicoTier))
+    throw Error('Bundler does not match the authorized quote fee basis');
   const { operation } = request;
   const proof = await verifyBaseWalletReadyForBundlerCheck(request, transports);
   const [verificationGasLimit, callGasLimit] = parts(operation.accountGasLimits);
@@ -40,12 +43,10 @@ export async function verifyBaseWalletBundlerEstimate(input, bundler, transports
   requireFreshQuote();
   let feeRecommendation;
   if (pimlicoTier) {
-    const tier = chainObject(chainObject(await reader.pimlicoGasPrices())[pimlicoTier]);
-    const requiredFee = chainQuantity(tier.maxFeePerGas);
-    const requiredPriorityFee = chainQuantity(tier.maxPriorityFeePerGas);
-    if (requiredFee === 0n || requiredPriorityFee > requiredFee || requiredFee > BigInt(maxFeePerGas) ||
-        requiredPriorityFee > BigInt(maxPriorityFeePerGas)) throw Error('Pimlico recommendation does not fit the signed fee limits');
-    feeRecommendation = { tier: pimlicoTier, maxFeePerGasWei: String(requiredFee), maxPriorityFeePerGasWei: String(requiredPriorityFee) };
+    feeRecommendation = readPimlicoFeeRecommendation(await reader.pimlicoGasPrices(), pimlicoTier);
+    if (BigInt(feeRecommendation.maxFeePerGasWei) > BigInt(maxFeePerGas) ||
+        BigInt(feeRecommendation.maxPriorityFeePerGasWei) > BigInt(maxPriorityFeePerGas))
+      throw Error('Pimlico recommendation does not fit the signed fee limits');
     requireFreshQuote();
   }
   const response = chainObject(await reader.estimate(estimateInput));

@@ -4,6 +4,7 @@ import { baseAutonomousWallet } from './autonomous-wallet.mjs';
 import { prepareGasPermit } from './gas-permit.mjs';
 import { applyBaseFeeTerms,bindBaseWalletFeeBasis } from '../../services/control-foundation/src/base-network-fees.ts';
 import { previewBasePurchase } from './base-wallet-purchase-state.mjs';
+import { bindPimlicoBaseWalletFees } from './base-wallet-pimlico-fees.mjs';
 
 const accountAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
@@ -66,13 +67,15 @@ export function quoteBaseWalletAction({verified,account,phase,input,estimate,cha
   throw Error('Bundle size or quote expiry is outside the admitted fee basis');
  const pricedAction=purchase?keccak256(AbiCoder.defaultAbiCoder().encode(
   ['string','bytes32','bytes32'],['ORIO-BASE-PRICED-PURCHASE/v1','0x'+action.actionDigest,'0x'+purchase.digest])).slice(2):action.actionDigest;
- const quotedActionDigest=bindBaseWalletFeeBasis(pricedAction,fees.basisDigest);
+ const feeBasisDigest=estimate.pimlicoFeeObservation===undefined?fees.basisDigest:
+  bindPimlicoBaseWalletFees(estimate.pimlicoFeeObservation,fees.basisDigest,estimate.feePolicy,current,Date.parse(estimate.expiresAt));
+ const quotedActionDigest=bindBaseWalletFeeBasis(pricedAction,feeBasisDigest);
  const quote=quoteGas({transactionId:charge.transactionId,ownerRef:action.sender,chainId:action.chainId,
   action:action.action,actionDigest:quotedActionDigest,paymentAsset:charge.paymentAsset,paymentKind:charge.paymentKind,
   paymentMethod:charge.paymentMethod,rate:charge.rate,estimatedAt:estimate.estimatedAt,expiresAt:estimate.expiresAt,
   operations:[{operationId:estimate.operationId,callDigest:action.callDigest,executionGasLimit:fees.executionGasLimit,
    maxFeePerGasWei:fees.maxFeePerGasWei,l1DataFeeCapWei:fees.l1DataFeeCapWei,otherNetworkFeeCapWei:fees.otherNetworkFeeCapWei}]},now);
- return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,walletActionDigest:pricedAction,feeBasisDigest:fees.basisDigest,
+ return {status:'UNSIGNED_BASE_WALLET_QUOTE',action,quote,walletActionDigest:pricedAction,feeBasisDigest,
   ...(purchase?{purchase}:{}),ledgerReserved:false,submitted:false};
 }
 

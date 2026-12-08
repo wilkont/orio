@@ -10,6 +10,7 @@ import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBa
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
+import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -78,6 +79,40 @@ test('Base purchase plans one bounded quote for the exact approval and purchase 
  assert.equal(included.quote.operations[0].l1DataFeeCapWei,'0');
  assert.equal(included.quote.maximumNetworkWei,'1200000000000');
  assert.notEqual(included.quote.actionDigest,result.quote.actionDigest);
+});
+
+test('a Pimlico quote commits the fresh provider, tier and fees before customer authorization',async()=>{
+ const plain=fixture();
+ const epoch=Date.parse(plain.estimate.estimatedAt);
+ const selected={sourceId:'pimlico-example',endpoint:'https://api.pimlico.io/v2/8453/rpc',pimlicoFeeTier:'standard'};
+ const methods=[];
+ const transports={clock:()=>epoch,async fetchImplementation(url,init){
+  assert.equal(url,selected.endpoint);
+  const {method,params}=JSON.parse(init.body);
+  assert.deepEqual(params,[]);
+  methods.push(method);
+  const result={eth_chainId:'0x2105',eth_supportedEntryPoints:[entryPoint],
+   pimlico_getUserOperationGasPrice:{standard:{maxFeePerGas:'0x100',maxPriorityFeePerGas:'0x2'},
+    fast:{maxFeePerGas:'0x100000',maxPriorityFeePerGas:'0x1'}}}[method];
+  assert(result);
+  return Response.json({jsonrpc:'2.0',id:1,result});
+ }};
+ const observation=await observePimlicoBaseWalletFees(selected,transports);
+ const quoted={...plain,estimate:{...plain.estimate,pimlicoFeeObservation:observation}};
+ const plainQuote=quoteBaseWalletAction(plain);
+ const bound=quoteBaseWalletAction(quoted);
+ assert.notEqual(bound.quote.digest,plainQuote.quote.digest);
+ assert.equal(bound.quote.maximumPaymentUnits,plainQuote.quote.maximumPaymentUnits);
+ assert.deepEqual(methods,['eth_chainId','eth_supportedEntryPoints','pimlico_getUserOperationGasPrice']);
+ assert.throws(()=>quoteBaseWalletAction({...quoted,estimate:{...quoted.estimate,
+  pimlicoFeeObservation:{...observation,tier:'slow'}}}),/Invalid or expired Pimlico/);
+ const expensive=await observePimlicoBaseWalletFees({...selected,pimlicoFeeTier:'fast'},transports);
+ assert.throws(()=>quoteBaseWalletAction({...quoted,estimate:{...quoted.estimate,
+  pimlicoFeeObservation:expensive}}),/exceeds the proposed fee limits/);
+ const stale=await observePimlicoBaseWalletFees(selected,{...transports,clock:()=>epoch-10_000});
+ assert.throws(()=>quoteBaseWalletAction({...quoted,estimate:{...quoted.estimate,
+  pimlicoFeeObservation:stale}}),/Invalid or expired Pimlico/);
+ await assert.rejects(verifyBaseWalletBundlerEstimate({quoteInput:quoted},{...selected,pimlicoFeeTier:'fast'}),/authorized quote fee basis/);
 });
 
 test('wallet rejects unfunded, stale, pending and too-small reopening purchases before gas consent',()=>{
@@ -246,7 +281,7 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
    const values={owner:[authorization.owner],ownerRevision:[2n],pendingRecovery:[address(0),0n,'0x'+'0'.repeat(64)],
     entryPoint:[entryPoint],paymaster:[roles.paymaster],revision:[1n],reservationSigner:[authorization.treasurySigner],
     executionEnabled:[true],usedReservations:[false],getNonce:[9n],balanceOf:[900_000_000_000n],...changes.values};
-   if(decoded.name==='usedReservations')assert.equal(decoded.args[0],proof.reservationId);
+   if(decoded.name==='usedReservations')assert.equal(decoded.args[0],changes.usedReservation??proof.reservationId);
    if(decoded.name==='getNonce')assert.deepEqual([decoded.args[0].toLowerCase(),decoded.args[1]],[owner,0n]);
    return views.encodeFunctionResult(decoded.name,values[decoded.name]);
   }};}
@@ -258,7 +293,8 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(ready.bundlerAdmissionVerified,false);
  const bundler={sourceId:'bundler',endpoint:'https://bundler.example/'};
  const methodHistory=[];
- const estimateTransport=(override={},chainId='0x2105',recommendation={maxFeePerGas:'0x10',maxPriorityFeePerGas:'0x1'})=>({...transport({}),async bundlerFetch(url,init){
+ const estimateTransport=(override={},chainId='0x2105',recommendation={maxFeePerGas:'0x10',maxPriorityFeePerGas:'0x1'},
+  expectedOperation=operation)=>({...transport({}),async bundlerFetch(url,init){
   assert.equal(url,bundler.endpoint);
   assert.equal(init.redirect,'error');
   const {method,params}=JSON.parse(init.body);
@@ -276,9 +312,9 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
    assert.equal(params[1],entryPoint);
    assert.equal(params[0].sender,operation.sender);
    assert.equal(params[0].callData,operation.callData);
-   assert.equal(params[0].paymasterData,'0x'+operation.paymasterAndData.slice(106));
+   assert.equal(params[0].paymasterData,'0x'+expectedOperation.paymasterAndData.slice(106));
    assert.equal(params[0].signature,'0x'+'ff'.repeat(65));
-   assert(!init.body.includes(operation.signature));
+   assert(!init.body.includes(expectedOperation.signature));
    assert(!Object.hasOwn(params[0],'factory'));
    result={callGasLimit:'0x1',verificationGasLimit:'0x1',preVerificationGas:'0x1',
     paymasterVerificationGasLimit:'0x1',paymasterPostOpGasLimit:'0x0',...override};
@@ -293,11 +329,26 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(estimate.submitted,false);
  assert.deepEqual(methodHistory,['eth_chainId','eth_supportedEntryPoints','eth_estimateUserOperationGas']);
  const pimlico={...bundler,pimlicoFeeTier:'standard'};
- const priced=await verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport());
+ await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport()),/fee observation in the authorized quote/);
+ const observation=await observePimlicoBaseWalletFees(pimlico,{clock:()=>Date.parse(f.estimate.estimatedAt),
+  fetchImplementation:estimateTransport().bundlerFetch});
+ const pimlicoInput={...f,estimate:{...f.estimate,pimlicoFeeObservation:observation}};
+ const pimlicoQuote=quoteBaseWalletAction(pimlicoInput).quote;
+ const pimlicoReservation={...bindings.reservation,quote:pimlicoQuote};
+ const pimlicoOperation={...operation,paymasterAndData:operation.paymasterAndData.slice(0,106)};
+ const pimlicoPermit=prepareReservedBaseWalletPermit(pimlicoInput,pimlicoReservation,pimlicoOperation,authorization.paymasterRevision);
+ const pimlicoConsent=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,pimlicoPermit.digest)).serialized;
+ pimlicoOperation.paymasterAndData=attachGasConsents(pimlicoPermit,pimlicoConsent,signer.signingKey.sign(pimlicoPermit.digest).serialized);
+ pimlicoOperation.signature=customer.signingKey.sign(baseAccountAuthorizationHash(owner,authorization.ownerRevision,
+  basePackedUserOperationHash(pimlicoOperation))).serialized;
+ const pimlicoBindings={...bindings,quoteInput:pimlicoInput,reservation:pimlicoReservation,operation:pimlicoOperation};
+ const knownReservation={usedReservation:pimlicoPermit.permit.reservationId};
+ const priced=await verifyBaseWalletBundlerEstimate(pimlicoBindings,pimlico,{...estimateTransport(undefined,undefined,undefined,pimlicoOperation),
+  makeStateReader:transport(knownReservation).makeStateReader});
  assert.deepEqual(priced.feeRecommendation,{tier:'standard',maxFeePerGasWei:'16',maxPriorityFeePerGasWei:'1'});
  assert.deepEqual(methodHistory.slice(-2),['pimlico_getUserOperationGasPrice','eth_estimateUserOperationGas']);
- await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport({},'0x2105',
-  {maxFeePerGas:'0x100000',maxPriorityFeePerGas:'0x1'})),/signed fee limits/);
+ await assert.rejects(verifyBaseWalletBundlerEstimate(pimlicoBindings,pimlico,{...estimateTransport({},'0x2105',
+  {maxFeePerGas:'0x100000',maxPriorityFeePerGas:'0x1'},pimlicoOperation),makeStateReader:transport(knownReservation).makeStateReader}),/signed fee limits/);
  assert.equal(methodHistory.at(-1),'pimlico_getUserOperationGasPrice');
  await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,{...bundler,endpoint:'https://api.pimlico.io/v2/8453/rpc'},
   estimateTransport()),/reviewed Pimlico fee tier/);
