@@ -8,6 +8,7 @@ import { approvalBytes,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { syntheticLegalBundle } from './fixtures/base-launch-legal.ts';
 import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
+import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
 
 const sha=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
 const now=1_800_000_000_000,time=BigInt(Math.floor(now/1000));
@@ -33,6 +34,7 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims';
  legal?:Parameters<typeof syntheticLegalBundle>[1];
  provider?:Parameters<typeof syntheticProviderBundle>[3]; wrongProviderGuard?:boolean;
+ recovery?:Parameters<typeof syntheticRecoveryBundle>[2];
  governanceDrift?:'count'|'member'|'admin'|'open'|'delay'|'membership'}={}){
  const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
@@ -43,8 +45,9 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  const {legal,legalDocuments}=syntheticLegalBundle(deployment,opts.legal);
  const {providerDocuments,basePriceProviders}=syntheticProviderBundle(deployment,now,
   [expected.get('price-feed-first')!,opts.wrongProviderGuard?address(45):expected.get('price-feed-second')!],opts.provider);
+ const {recoveryDocuments,baseLedgerRecovery}=syntheticRecoveryBundle(deployment,now,opts.recovery);
  gateEvidence.legal=legal;
- gateEvidence.operations=Buffer.from(JSON.stringify({...((opts.operations??operations()) as object),basePriceProviders}));
+ gateEvidence.operations=Buffer.from(JSON.stringify({...((opts.operations??operations()) as object),basePriceProviders,baseLedgerRecovery}));
  const approvals=gates.map((gate,i)=>{
   const data={...deployment,gate,evidenceDigest:sha(gateEvidence[gate]!),signerId:issuer.id,issuedAt:now-1,
    expiresAt:now+(opts.window??80000)+i*1000};
@@ -113,9 +116,21 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
    data.startsWith('0x70a08231')||data==='0x26210df7'+word(BigInt(master)));
   return '0x'+word(0n);
  }});
- return {deployment,approvals,gateEvidence,legalDocuments,providerDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ return {deployment,approvals,gateEvidence,legalDocuments,providerDocuments,recoveryDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   first:reader('first'),second:reader('second'),clock:()=>now};
 }
+
+test('launch drafts require the exact signed restore, SQL and teardown evidence before any chain reads',async()=>{
+ const noRead={sourceId:'unreachable',async request(){assert.fail('read chain with invalid restore evidence');}};
+ for(const recovery of ['missing-teardown','wrong-clone','different-release','future-report','different-receipt'] as const)
+  await assert.rejects(prepareBaseActivation({...fixture({recovery}),first:noRead,second:noRead}),/completed production ledger restore drill/);
+ const f=fixture();
+ await assert.rejects(prepareBaseActivation({...f,first:noRead,second:noRead,
+  recoveryDocuments:{...f.recoveryDocuments,audit:Buffer.concat([f.recoveryDocuments.audit,Buffer.from('\n')])}}),/completed production ledger restore drill/);
+ const result=await prepareBaseActivation(f);
+ assert.equal(result.recoveryEvidence.databaseResourceId,'db-FIXTURESOURCE');
+ assert.equal(result.recoveryEvidence.documentDigests.teardown,sha(f.recoveryDocuments.teardown));
+});
 
 test('launch drafts require signed adopted terms and explicit eligibility before reading either provider',async()=>{
  const noRead={sourceId:'unreachable',async request(){assert.fail('exercised provider with bad legal evidence');}};

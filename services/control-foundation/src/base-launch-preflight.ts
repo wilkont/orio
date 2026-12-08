@@ -9,6 +9,8 @@ import { verifyBaseLaunchLegal } from './base-launch-legal.ts';
 import type { BaseLaunchLegalDocuments } from './base-launch-legal.ts';
 import {verifyBaseLaunchProviders} from './base-launch-providers.ts';
 import type {BaseProviderDocuments} from './base-launch-providers.ts';
+import {verifyBaseLaunchRecovery} from './base-launch-recovery.ts';
+import type {BaseRecoveryDocuments} from './base-launch-recovery.ts';
 
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
@@ -45,7 +47,7 @@ function readyGasPolicy(operations:Buffer) {
  * result is an expiring draft, not a signature or a scheduling authorization. */
 export async function prepareBaseActivation(input:{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
-  legalDocuments:BaseLaunchLegalDocuments; providerDocuments:BaseProviderDocuments;
+  legalDocuments:BaseLaunchLegalDocuments; providerDocuments:BaseProviderDocuments; recoveryDocuments:BaseRecoveryDocuments;
   expectedTrustDigest:string; runtimeManifest:Buffer; first:BaseCustodyReader; second:BaseCustodyReader; clock?:()=>number;
   timelock?:BaseTimelockDraftRequest;
 }) {
@@ -64,6 +66,7 @@ export async function prepareBaseActivation(input:{
   const gasPolicy=readyGasPolicy(operations);
   const governancePolicy=readBaseLaunchGovernancePolicy(operations);
   const providerEvidence=verifyBaseLaunchProviders(deployment,operations,input.providerDocuments,now,earliestExpiry);
+  const recoveryEvidence=verifyBaseLaunchRecovery(deployment,operations,input.recoveryDocuments,now);
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
   const {runtime,reserve}=await verifyBaseRuntimeAndReserve({contractSetDigest:deployment.contractSetDigest,
@@ -176,7 +179,7 @@ export async function prepareBaseActivation(input:{
       minimumDepositWei:gasPolicy.minimumDepositWei,revision:gasPolicy.revision},
     reserveCheck:{status:reserve.status,master:reserve.master,implementation:reserve.implementation,
       legalCustodyVerified:false},
-    governance:governancePolicy,legalEvidence,providerEvidence,
+    governance:governancePolicy,legalEvidence,providerEvidence,recoveryEvidence,
     blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
     ...(timelockDraft?{timelock:timelockDraft}:{})};
 }

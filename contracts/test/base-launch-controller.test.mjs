@@ -24,6 +24,7 @@ import { createFixture } from './helpers/vm.mjs';
 import { prepareBaseActivation } from '../../services/control-foundation/src/base-launch-preflight.ts';
 import { syntheticLegalBundle } from '../../services/control-foundation/test/fixtures/base-launch-legal.ts';
 import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from '../../services/control-foundation/test/fixtures/base-launch-providers.ts';
+import {syntheticRecoveryBundle} from '../../services/control-foundation/test/fixtures/base-launch-recovery.ts';
 import { approvalBytes, gates } from '../../services/control-foundation/src/release.ts';
 import { verifyActivatedBaseDeployment,verifyObservedBaseSettlement } from '../../services/control-foundation/src/base-settlement-observer.ts';
 import { rehearseBaseAccounting } from '../../services/control-foundation/src/base-shadow-accounting.ts';
@@ -72,8 +73,9 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts,[pyth
  const gateEvidence=Object.fromEntries(gates.map(gate=>[gate,Buffer.from('synthetic '+gate)]));
  const {legal,legalDocuments}=syntheticLegalBundle(deployment);
  const {providerDocuments,basePriceProviders}=syntheticProviderBundle(deployment,now,[a.address.toLowerCase(),b.address.toLowerCase()]);
+ const {recoveryDocuments,baseLedgerRecovery}=syntheticRecoveryBundle(deployment,now);
  gateEvidence.legal=legal;
- gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,basePriceProviders,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
+ gateEvidence.operations=Buffer.from(JSON.stringify({schemaVersion:1,basePriceProviders,baseLedgerRecovery,baseGas:{reservationSigner:f.sender.toLowerCase(),revision:'1',
   minimumDepositWei:String(minimumDepositWei),entryPointCodeHash,paymasterCodeHash},
   baseGovernance:{delaySeconds:'5',minimumDelayFloorSeconds:'5',proposers:[f.sender],executors:[f.sender],cancellers:[f.sender]}}));
  const approvals=gates.map(gate=>{
@@ -105,7 +107,7 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts,[pyth
   queue=call.then(()=>{},()=>{});
   return call;
  }});
- const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,legalDocuments,providerDocuments,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
+ const preflight=timelock=>prepareBaseActivation({deployment,approvals,gateEvidence,legalDocuments,providerDocuments,recoveryDocuments,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   runtimeManifest,first:reader('fixture-one'),second:reader('fixture-two'),clock:()=>Number(f.time())*1000,timelock});
  await assert.rejects(preflight(),/Gas Treasury deposit/);
  ok(await f.call(pm,'deposit',[],f.key,minimumDepositWei));

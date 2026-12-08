@@ -10,6 +10,7 @@ import { baseLegalFiles } from '../src/base-launch-legal.ts';
 import type { BaseLaunchLegalDocuments } from '../src/base-launch-legal.ts';
 import {baseProviderFiles} from '../src/base-launch-providers.ts';
 import type {BaseProviderDocuments} from '../src/base-launch-providers.ts';
+import {baseRecoveryFiles,type BaseRecoveryDocuments} from '../src/base-launch-recovery.ts';
 
 const [bundle,trustDigest,output,stage,expectedOperationId]=process.argv.slice(2);
 const timelock:BaseTimelockDraftRequest|undefined=stage==='--schedule'&&process.argv.length===6?{stage:'schedule'}:
@@ -43,21 +44,23 @@ if ((process.argv.length!==5&&!timelock)||!bundle||!trustDigest||!/^[a-f0-9]{64}
       const headers=parseRpcHeaders(process.env[`ORIO_RUNTIME_RPC_${slot}_HEADERS`]);
       return new HttpsBaseLaunchReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
     };
-    const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries,documents,providerDocuments]=await Promise.all([
+    const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries,documents,providerDocuments,recoveryDocuments]=await Promise.all([
       parse('deployment.json'),parse('approvals.json'),load('trust-registry.json'),
       load('runtime-contracts.json',maximumRuntimeManifestBytes),
       Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),
       Promise.all(Object.entries(baseLegalFiles).map(async ([role,name])=>[role,await load(name)] as const)),
       Promise.all(Object.entries(baseProviderFiles).map(async ([role,name])=>[role,await load(name)] as const)),
+      Promise.all(Object.entries(baseRecoveryFiles).map(async ([role,name])=>[role,await load(name,8192)] as const)),
     ]);
     const result=await prepareBaseActivation({deployment,approvals,trustRegistryBytes,expectedTrustDigest:trustDigest,
       runtimeManifest,gateEvidence:Object.fromEntries(entries),legalDocuments:Object.fromEntries(documents) as BaseLaunchLegalDocuments,
       providerDocuments:Object.fromEntries(providerDocuments) as BaseProviderDocuments,
+      recoveryDocuments:Object.fromEntries(recoveryDocuments) as BaseRecoveryDocuments,
       first:reader('FIRST'),second:reader('SECOND'),...(timelock?{timelock}:{})});
     await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
     console.log('Wrote unsigned Base activation draft. No action signed, scheduled or submitted.');
   } catch {
-    console.error('No activation draft created: verify exact approvals, legal and price provider attachments, pinned trust, deployed state and deadline.');
+    console.error('No activation draft created: verify exact approvals, legal, price provider and recovery attachments, pinned trust, deployed state and deadline.');
     process.exitCode=1;
   }
 }
