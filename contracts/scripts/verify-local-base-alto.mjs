@@ -5,22 +5,29 @@ import { once } from 'node:events';
 import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { gunzipSync } from 'node:zlib';
 import { Contract, ContractFactory, Interface, JsonRpcProvider, Wallet, ZeroHash, concat, id, keccak256, toBeHex, toQuantity } from 'ethers';
 import { compileContracts } from './compile.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { baseAccountAuthorizationHash } from '../sdk/base-wallet-signed-operation.mjs';
 
-const [report] = process.argv.slice(2);
-assert(process.argv.length === 3 && report?.endsWith('.json'), 'Supply a new local JSON report path');
+const [report, mode, version] = process.argv.slice(2);
+assert(process.argv.length <= 5 && report?.endsWith('.json') && (mode === undefined ||
+  ['--isolated-submit', '--anvil-admission-check'].includes(mode)) && (version === undefined || version === '--alto-v1.2.8'),
+  'Supply a new local JSON report path and an optional isolated mode and pinned image selection');
+const localSubmission = mode !== undefined;
 const anvilImage = 'ghcr.io/foundry-rs/foundry@sha256:8347b728d5d393dac1c018691b36f506d23b9dcd78341d40ea0fcb11c3a19cdd';
-const altoImage = 'ghcr.io/pimlicolabs/alto@sha256:4c53ad1eb0dca773d1f7ec5bff6de4bf251c679aa1d97ae73ce43d14f53f06ad';
+const gethImage = 'ethereum/client-go@sha256:5015dcab74ec5c9ef6584ada930ea353264a1c4e72383f256802e3178e10918c';
+const altoImage = version === '--alto-v1.2.8'
+  ? 'ghcr.io/pimlicolabs/alto@sha256:f2661042aadefc6a4fc9c5826a14404f574c7ef2de76bdf83fe6a0829137b3c5'
+  : 'ghcr.io/pimlicolabs/alto@sha256:4c53ad1eb0dca773d1f7ec5bff6de4bf251c679aa1d97ae73ce43d14f53f06ad';
 const point = '0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const network = `orio-alto-${randomUUID()}`;
 const containers = [];
 const loopbackRelays = [];
-const docker = args => {
+const docker = (args, input) => {
   try {
-    return execFileSync('docker', args, { timeout: 20_000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return execFileSync('docker', args, { input, timeout: 20_000, encoding: 'utf8', stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] }).trim();
   } catch {
     throw Error(`Docker ${args[0]} failed during isolated qualification`);
   }
@@ -72,6 +79,34 @@ async function awaitChain(url) {
   throw Error('Isolated RPC did not start on the fixture chain');
 }
 
+async function startGeth(dump, bridge, executor) {
+  const geth = runContainer(['--network-alias', 'fixture-geth', '--entrypoint', 'sh', gethImage, '-c', 'sleep 600']);
+  const genesis = JSON.parse(docker(['exec', geth, 'geth', '--dev', 'dumpgenesis']));
+  const snapshot = JSON.parse(gunzipSync(Buffer.from(dump.slice(2), 'hex'), { maxOutputLength: 8 * 1024 * 1024 }));
+  genesis.config.chainId = 8453;
+  genesis.gasLimit = toQuantity(30_000_000);
+  genesis.timestamp = toQuantity(Math.floor(Date.now() / 1000));
+  for (const [address, account] of Object.entries(snapshot.accounts)) {
+    assert.match(address, /^0x[0-9a-f]{40}$/);
+    const { balance, code, nonce, storage } = account;
+    genesis.alloc[address.slice(2)] = { balance: toQuantity(BigInt(balance)), nonce: toQuantity(BigInt(nonce)),
+      ...(code ? { code } : {}), ...(storage ? { storage } : {}) };
+  }
+  const put = (file, data) => docker(['exec', '-i', geth, 'sh', '-c', 'umask 077; cat > "$1"', 'sh', file], data);
+  put('/tmp/orio-genesis.json', JSON.stringify(genesis));
+  put('/tmp/orio-dev-password', randomUUID() + '\n');
+  put('/tmp/orio-dev-key', executor.privateKey.slice(2));
+  docker(['exec', geth, 'geth', '--datadir', '/tmp/orio-geth', '--password', '/tmp/orio-dev-password',
+    'account', 'import', '/tmp/orio-dev-key']);
+  docker(['exec', geth, 'geth', '--datadir', '/tmp/orio-geth', 'init', '/tmp/orio-genesis.json']);
+  docker(['exec', '-d', geth, 'geth', '--dev', '--datadir', '/tmp/orio-geth', '--password', '/tmp/orio-dev-password',
+    '--http', '--http.addr=0.0.0.0', '--http.vhosts=fixture-geth', '--http.api=eth,net,web3,debug', '--verbosity=0']);
+  const privateUrl = 'http://fixture-geth:8545';
+  const url = await localRelay(bridge, privateUrl);
+  await awaitChain(url);
+  return { url, privateUrl };
+}
+
 let evidence;
 let provider;
 let phase = 'starting the fixture node';
@@ -99,17 +134,17 @@ try {
   const entryCode = await provider.getCode(await compiledEntry.getAddress());
   assert.equal(await provider.getCode(point), '0x');
   await provider.send('anvil_setCode', [point, entryCode]);
-  const entry = new Contract(point, compiledEntry.interface, signer);
+  let entry = new Contract(point, compiledEntry.interface, signer);
   const governance = await deploy('src/ORIOGovernanceTimelock.sol', 'ORIOGovernanceTimelock', 5, [signer.address], [signer.address]);
   const gasSource = 'src/ORIOBaseGasContracts.sol';
-  const paymaster = await deploy(gasSource, 'ORIOBaseTreasuryPaymaster', keccak256(entryCode), await governance.getAddress());
+  let paymaster = await deploy(gasSource, 'ORIOBaseTreasuryPaymaster', keccak256(entryCode), await governance.getAddress());
   const paymasterAddress = await paymaster.getAddress();
-  const target = await deploy('test/GasExecutionTarget.sol', 'GasExecutionTarget');
-  const account = await deploy(gasSource, 'ORIOBaseRecoverableGasAccount', keccak256(entryCode), paymasterAddress,
+  let target = await deploy('test/GasExecutionTarget.sol', 'GasExecutionTarget');
+  let account = await deploy(gasSource, 'ORIOBaseRecoverableGasAccount', keccak256(entryCode), paymasterAddress,
     keccak256(await provider.getCode(paymasterAddress)), owner.address,
     [Wallet.createRandom().address, Wallet.createRandom().address], 2, 2 * 24 * 60 * 60);
   const configure = paymaster.interface.encodeFunctionData('configure', [treasury.address, true, 0]);
-  const stake = paymaster.interface.encodeFunctionData('addStake', [5]);
+  const stake = paymaster.interface.encodeFunctionData('addStake', [86_400]);
   const governed = async (data, value, salt) => {
     await settle(governance.schedule(paymasterAddress, value, data, ZeroHash, salt, 5));
     await provider.send('evm_increaseTime', [6]);
@@ -122,10 +157,26 @@ try {
   const executor = Wallet.createRandom(), utility = Wallet.createRandom();
   for (const address of [executor.address, utility.address])
     await provider.send('anvil_setBalance', [address, toQuantity(10n ** 21n)]);
-  runContainer(['--network-alias', 'fixture-alto', altoImage, '--entrypoints', point, '--rpc-url', 'http://fixture-chain:8545',
+  let privateChain = 'http://fixture-chain:8545';
+  if (mode === '--isolated-submit') {
+    phase = 'starting Geth with the isolated Anvil state';
+    const dump = await provider.send('anvil_dumpState', []);
+    const geth = await startGeth(dump, bridge, executor);
+    provider.destroy();
+    provider = new JsonRpcProvider(geth.url, 8453, { cacheTimeout: -1, batchMaxCount: 1 });
+    privateChain = geth.privateUrl;
+    entry = entry.connect(provider);
+    paymaster = paymaster.connect(provider);
+    target = target.connect(provider);
+    account = account.connect(provider);
+    assert.equal(await provider.getCode(point), entryCode);
+    assert.equal(await paymaster.getDeposit(), 10n ** 18n);
+  }
+  const methods = ['eth_chainId', 'eth_supportedEntryPoints', 'eth_estimateUserOperationGas'];
+  if (localSubmission) methods.push('eth_sendUserOperation', 'eth_getUserOperationReceipt');
+  runContainer(['--network-alias', 'fixture-alto', altoImage, '--entrypoints', point, '--rpc-url', privateChain,
     '--safe-mode', 'true', '--executor-private-keys', executor.privateKey, '--utility-private-key', utility.privateKey,
-    '--utility-wallet-monitor', 'false', '--log-level', 'warn', '--rpc-methods',
-    'eth_chainId,eth_supportedEntryPoints,eth_estimateUserOperationGas']);
+    '--utility-wallet-monitor', 'false', '--log-level', 'warn', '--rpc-methods', methods.join(',')]);
   const bundlerUrl = await localRelay(bridge, 'http://fixture-alto:3000');
   await awaitChain(bundlerUrl);
   const advertised = (await rpc(bundlerUrl, 'eth_supportedEntryPoints')).result;
@@ -135,8 +186,8 @@ try {
   const wallet = (await account.getAddress()).toLowerCase();
   const callData = account.interface.encodeFunctionData('executeBatch', [[{ target: await target.getAddress(), value: 0,
     data: target.interface.encodeFunctionData('record', [42]) }]]);
-  const now = BigInt((await provider.getBlock('latest')).timestamp);
-  const [verification, execution, paymasterValidation, postOperation, preVerification] = [800000n, 300000n, 800000n, 100000n, 100000n];
+  const now = BigInt(Math.max((await provider.getBlock('latest')).timestamp, Math.floor(Date.now() / 1000)));
+  const [verification, execution, paymasterValidation, postOperation, preVerification] = [400000n, 300000n, 400000n, 100000n, 100000n];
   const [priority, maxFee] = [1_000_000_000n, 3_000_000_000n];
   const header = concat([paymasterAddress, toBeHex(paymasterValidation, 16), toBeHex(postOperation, 16)]);
   const operation = { sender: wallet, nonce: await entry.getNonce(wallet, 0), initCode: '0x', callData,
@@ -144,7 +195,7 @@ try {
     gasFees: concat([toBeHex(priority, 16), toBeHex(maxFee, 16)]), paymasterAndData: header, signature: '0x' };
   const permit = { reservationId: id('disconnected fixture reservation'), quoteDigest: id('disconnected fixture quote'),
     paymentAsset: id('test gas token'), maximumPaymentUnits: 1n, maximumNetworkWei: 10n ** 16n,
-    validAfter: now - 2n, validUntil: now + 120n, revision: await paymaster.revision() };
+    validAfter: now - 10n, validUntil: now + 120n, revision: await paymaster.revision() };
   const revision = await account.ownerRevision();
   const digest = await paymaster.permitHash(operation, permit);
   operation.paymasterAndData = attachGasConsents({ header, permit }, owner.signingKey.sign(baseAccountAuthorizationHash(wallet, revision, digest)).serialized,
@@ -174,11 +225,73 @@ try {
   assert.equal(await paymaster.usedReservations(permit.reservationId), false);
   evidence = { observedAt: new Date().toISOString(),
     status: estimateWithinSignedLimits ? 'LOCAL_ALTO_ESTIMATE_WITHIN_SIGNED_LIMITS' : 'LOCAL_ALTO_ESTIMATE_UNQUALIFIED',
-    altoImage, anvilImage, isolatedChainId: '8453', entryPoint: point, safeModeConfigured: true, estimate: estimated.result ?? null,
+    altoImage, anvilImage, ...(mode === '--isolated-submit' ? { gethImage } : {}), isolatedChainId: '8453', entryPoint: point,
+    safeModeConfigured: true, estimate: estimated.result ?? null,
     estimateWithinSignedLimits,
     rejection: estimated.error ? { code: estimated.error.code, message: estimated.error.message } : null,
     exactSignedEntryPointCallPassed: true, placeholderRejectedByEntryPoint: true, fixtureWalletEth: '0', reservationSpent: false,
     onlyPlaceholderSignatureSentToBundler: true, userOperationSubmitted: false, liveNetworkOrProductionSigningUsed: false };
+  if (localSubmission && estimateWithinSignedLimits) {
+    phase = 'checking safe-mode admission on the disconnected fixture chain';
+    const depositBefore = await paymaster.getDeposit();
+    const verifySingleCharge = async () => {
+      const operations = await entry.queryFilter(entry.filters.UserOperationEvent(userOperationHash), blockBefore);
+      assert.equal(operations.length, 1);
+      assert.equal(operations[0].args.success, true);
+      const actualGasCost = operations[0].args.actualGasCost;
+      const remaining = await paymaster.getDeposit();
+      assert(actualGasCost > 0n && actualGasCost <= permit.maximumNetworkWei);
+      assert.equal(depositBefore - remaining, actualGasCost);
+      assert.equal(await target.value(), 42n);
+      assert.equal(await provider.getBalance(wallet), 0n);
+      assert.equal(await paymaster.usedReservations(permit.reservationId), true);
+      const charges = await paymaster.queryFilter(paymaster.filters.GasReservationConsumed(permit.reservationId), blockBefore);
+      assert.equal(charges.length, 1);
+      assert.equal(charges[0].args.userOpHash, userOperationHash);
+      return { remaining, actualGasCost, transactionHash: operations[0].transactionHash, matchingReservationEvents: charges.length };
+    };
+    const signedParams = [{ ...wire, signature: operation.signature }, point];
+    const submitted = await rpc(bundlerUrl, 'eth_sendUserOperation', signedParams);
+    evidence.onlyPlaceholderSignatureSentToBundler = false;
+    if (submitted.error) {
+      assert.equal(await paymaster.getDeposit(), depositBefore);
+      assert.equal(await paymaster.usedReservations(permit.reservationId), false);
+      evidence.status = 'LOCAL_ALTO_ADMISSION_REJECTED';
+      evidence.admissionRejection = { code: submitted.error.code, message: submitted.error.message };
+      if (mode === '--isolated-submit') {
+        // Execute the same synthetic operation directly to isolate EntryPoint
+        // and paymaster behavior from the bundler's rejected submission.
+        phase = 'verifying the separate direct EntryPoint control';
+        await settle(entry.connect(executor.connect(provider)).handleOps([operation], executor.address, { gasLimit: 5_000_000 }));
+        const charge = await verifySingleCharge();
+        await assert.rejects(bundleCall(operation), { code: 'CALL_EXCEPTION' });
+        assert.equal(await paymaster.getDeposit(), charge.remaining);
+        evidence.directEntryPointControl = { included: true, transactionHash: charge.transactionHash,
+          actualGasCostWei: String(charge.actualGasCost), matchingReservationEvents: charge.matchingReservationEvents,
+          duplicateReverted: true, duplicateDebited: false };
+      }
+    } else {
+      assert.equal(submitted.result, userOperationHash);
+      evidence.userOperationSubmitted = true;
+      let receipt;
+      for (let attempt = 0; attempt < 18; attempt++) {
+        receipt = (await rpc(bundlerUrl, 'eth_getUserOperationReceipt', [userOperationHash])).result;
+        if (receipt) break;
+        await delay(500);
+      }
+      assert(receipt?.success === true && receipt.userOpHash === userOperationHash, 'Expected a successful local bundler receipt');
+      const charge = await verifySingleCharge();
+      assert.equal(BigInt(receipt.actualGasCost), charge.actualGasCost);
+      assert.equal(receipt.receipt.transactionHash, charge.transactionHash);
+      const replay = await rpc(bundlerUrl, 'eth_sendUserOperation', signedParams);
+      assert(replay.error || replay.result === userOperationHash, 'Duplicate returned a different operation hash');
+      assert.equal(await paymaster.getDeposit(), charge.remaining);
+      Object.assign(evidence, { status: 'LOCAL_ALTO_ADMISSION_AND_CHARGE_VERIFIED', reservationSpent: true,
+        localReceiptTransactionHash: charge.transactionHash, actualGasCostWei: String(charge.actualGasCost),
+        matchingReservationEvents: charge.matchingReservationEvents,
+        duplicateDisposition: replay.error ? 'REJECTED' : 'ORIGINAL_HASH', duplicateDebited: false });
+    }
+  }
 } catch (error) {
   throw Error(`Local qualification stopped while ${phase}: ${error.shortMessage ?? error.message}`);
 } finally {
@@ -192,4 +305,5 @@ assert(evidence);
 evidence.disposableNetworkRemoved = true;
 await writeFile(report, JSON.stringify(evidence, null, 2)+'\n', { flag: 'wx' });
 console.log(evidence.status);
-if (!evidence.estimateWithinSignedLimits) process.exitCode = 1;
+if (!evidence.estimateWithinSignedLimits || (localSubmission && evidence.status !== 'LOCAL_ALTO_ADMISSION_AND_CHARGE_VERIFIED'))
+  process.exitCode = 1;
