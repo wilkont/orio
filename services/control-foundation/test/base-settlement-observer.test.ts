@@ -13,6 +13,7 @@ import type { BaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { approvalBytes, gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { gasDigest } from '../src/gas-policy.ts';
+import type { HttpsBaseLedgerWriterReader } from '../src/chain-rpc.ts';
 
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
@@ -96,6 +97,40 @@ test('allowing Base receipt observations does not allow the database writer to s
  const f=fixture(),unused={} as Pool;
  for(const role of ['maintenance','scoped'] as const)
   assert.throws(()=>new AutonomousSettlement(unused,f.first,f.second,f.deployment,role),/mainnet database writes are disabled/);
+});
+
+test('hosted writer requires an installed TLS scope, exact manifested runtime and canonical opening cursor',async()=>{
+ const original=fixture(),authorizationId='a'.repeat(64);
+ const currentFinalized=quantity(Math.floor(Date.now()/1000)-10);
+ const hostedProvider=(host:string,underlying:BaseSettlementReader)=>({sourceId:host,async request(method:Parameters<HttpsBaseLedgerWriterReader['request']>[0],params:unknown[]){
+  if(method==='eth_getLogs')return [];
+  if(method==='eth_call'||method==='eth_getCode')return underlying.request(method,params);
+  const value=await underlying.request(method,params);
+  if(method==='eth_getBlockByNumber'&&(params[0]==='finalized'||params[0]===quantity(15)))
+   return {...value as object,timestamp:currentFinalized};
+  return value;
+ }});
+ const first=hostedProvider('first.example',original.first),second=hostedProvider('second.example',original.second);
+ const archive=Buffer.from(JSON.stringify({deployment,contractSetDigest:sha(runtimeManifest),activation:original.activation}));
+ const activationProof=await verifyActivatedBaseDeployment({...original,first,second,nowSeconds:Math.floor(Date.now()/1000)});
+ const row={authorization_id:authorizationId,activation_archive:archive,activation_archive_sha256:sha(archive),
+  runtime_manifest:runtimeManifest,runtime_manifest_sha256:sha(runtimeManifest),first_provider:first.sourceId,second_provider:second.sourceId,
+  database:'orio_base_ledger',login:'orio_base_ledger_worker',effective:'orio_base_ledger_worker',tls:true};
+ function pool(change:Partial<typeof row>={},approved=true){
+  return {async query(sql:string){
+   if(sql.includes('s.*'))return {rows:[{...row,...change}],rowCount:1};
+   if(sql.includes('base_release_binding'))return {rows:[{...row,approved, deployment_id:deployment.id,
+    contract_set_digest:sha(runtimeManifest),activation_digest:gasDigest(activationProof.activation)}]};
+   assert.match(sql,/SELECT configuration,block_number/);
+   return {rows:[{configuration:deployment,block_number:'11',log_index:'2'}]};
+  }} as unknown as Pool;
+ }
+ const reader=(name:string)=>name===first.sourceId?first:second;
+ const writer=await AutonomousSettlement.forHostedBaseWriter(pool(),authorizationId,reader);
+ assert.deepEqual(await writer.target.cursor(),{blockNumber:'11',logIndex:'2'});
+ for(const change of [{tls:false},{login:'orio_base_admin'},{runtime_manifest_sha256:'f'.repeat(64)},{first_provider:second.sourceId}])
+  await assert.rejects(AutonomousSettlement.forHostedBaseWriter(pool(change),authorizationId,()=>assert.fail('RPC must remain unused')));
+ await assert.rejects(AutonomousSettlement.forHostedBaseWriter(pool({},false),authorizationId,reader),/release binding/);
 });
 
 async function admittedFixture(){

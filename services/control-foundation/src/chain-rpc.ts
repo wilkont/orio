@@ -428,6 +428,21 @@ export class HttpsBaseSettlementReader implements ChainReader, ReserveReader {
   }
 }
 
+/** Allows only finalized read and bounded event discovery methods for the bound ledger writer. */
+export class HttpsBaseLedgerWriterReader implements AutonomousReader, ReserveReader {
+  readonly sourceId:string;
+  private readonly transport:ReadOnlyHttpsRpc;
+  constructor(configuration:ChainRpcConfiguration,fetchImplementation:typeof fetch=fetch){
+    this.transport=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+    this.sourceId=this.transport.sourceId;
+  }
+  async request(method:AutonomousMethod|ReserveMethod,params:unknown[]):Promise<unknown>{
+    if (!['eth_chainId','eth_getTransactionReceipt','eth_getBlockByNumber','eth_getCode','eth_call','eth_getLogs'].includes(method))
+      throw Error('Unsupported read-only Base ledger writer request');
+    return this.transport.request(method,params);
+  }
+}
+
 /** Pricing only: latest is not a settlement/finality anchor. */
 export class HttpsBaseFeeReader implements ReserveReader {
   readonly sourceId:string;

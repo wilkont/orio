@@ -1,4 +1,5 @@
 import type {Pool,PoolClient} from 'pg';
+import {createHash} from 'node:crypto';
 import {autonomousConfiguration,verifyAutonomousExecution,verifyAutonomousClaim,verifyAutonomousCoverage} from './finalized-autonomous.ts';
 import type {AutonomousDeployment,AutonomousReader} from './finalized-autonomous.ts';
 import {initialMonetaryState} from './monetary-engine.ts';
@@ -11,11 +12,18 @@ import {verifyFinalizedTokenTransfer} from './finalized-transfer.ts';
 import {ChainFinalityPending,chainHash,chainObject,chainQuantity} from './chain-evidence.ts';
 import {verifyActivatedBaseDeployment} from './base-settlement-observer.ts';
 import type {ActivatedBaseEvidenceInput} from './base-settlement-observer.ts';
+import {HttpsBaseLedgerWriterReader} from './chain-rpc.ts';
 const same=(a:unknown,b:unknown)=>gasDigest(a)===gasDigest(b);
-const localBaseScope=Symbol('verified local Base ledger scope');
+const verifiedBaseScope=Symbol('verified Base ledger scope');
 const baseDb='orio_base_ledger_qualification',baseLogin='orio_base_ledger_worker';
+export const hostedBaseLedgerDatabase='orio_base_ledger';
 const lastLog=((1n<<256n)-1n).toString();
-type BaseScope={proof:ReturnType<typeof gasDigest>;contractSet:string;block:string;log:string;hash:string};
+const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+type BaseScope={proof:ReturnType<typeof gasDigest>;contractSet:string;block:string;log:string;hash:string;authorizationId?:string};
+type HostedWriterReader=AutonomousReader & ActivatedBaseEvidenceInput['first'];
+type WriterEvidence={authorization_id:string;activation_archive:Buffer;activation_archive_sha256:string;
+ runtime_manifest:Buffer;runtime_manifest_sha256:string;first_provider:string;second_provider:string;
+ database:string;login:string;effective:string;tls:boolean};
 interface StateRow {configuration:AutonomousDeployment;state:MonetaryState;version:string;pending_units:string;company_units:string;block_number:string;log_index:string}
 interface Position {transactionHash:string;blockNumber:string;logIndex:string;blockHash:string}
 /** Trusted qualification importer. It never signs, sends or grants access.
@@ -26,10 +34,10 @@ export class AutonomousSettlement {
  private readonly c:AutonomousDeployment;private readonly pool:Pool;private readonly first:AutonomousReader;private readonly second:AutonomousReader;
  private readonly functions:'import_'|'base_import_'|null;
  private baseScope?:BaseScope;
- constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'|typeof localBaseScope='maintenance'){
+ constructor(pool:Pool,first:AutonomousReader,second:AutonomousReader,input:AutonomousDeployment,access:'maintenance'|'scoped'|typeof verifiedBaseScope='maintenance'){
   this.pool=pool;this.first=first;this.second=second;this.c=autonomousConfiguration(input);
-  this.functions=access===localBaseScope?'base_import_':access==='scoped'?'import_':null;
-  if(this.c.chainId==='8453'&&access!==localBaseScope)throw Error('Autonomous mainnet database writes are disabled');
+  this.functions=access===verifiedBaseScope?'base_import_':access==='scoped'?'import_':null;
+  if(this.c.chainId==='8453'&&access!==verifiedBaseScope)throw Error('Autonomous mainnet database writes are disabled');
   if(access==='scoped'&&this.c.chainId!=='84532')throw Error('Scoped autonomous import requires Base Sepolia');
  }
  /** Rehearse the production proof/accounting path without granting any hosted write access. */
@@ -43,19 +51,58 @@ export class AutonomousSettlement {
    throw Error('Unexpected isolated test harness database identity');
   const {first,second}=input;
   const verified=await verifyActivatedBaseDeployment({...input,first,second});
-  const role=new AutonomousSettlement(pool,first,second,verified.configuration,localBaseScope);
+  const role=new AutonomousSettlement(pool,first,second,verified.configuration,verifiedBaseScope);
   role.baseScope={contractSet:verified.runtime.contractSetDigest,proof:gasDigest(verified.activation),
    block:verified.activation.blockNumber,log:verified.activation.logIndex,hash:verified.activation.blockHash};
   await role.cursor(); // Check the immutable role/release fence and canonical starting point.
   return role;
  }
+
+ /** Bind a production writer to the exact session and immutable SQL evidence before reading chain data. */
+ static async forHostedBaseWriter(pool:Pool,authorizationId:string,
+   reader:(host:string)=>HostedWriterReader=host=>new HttpsBaseLedgerWriterReader({sourceId:host,endpoint:`https://${host}/`})){
+  if(!/^[a-f0-9]{64}(?![\s\S])/.test(authorizationId)||authorizationId==='0'.repeat(64))throw Error('Invalid Base writer authorization');
+  const result=await pool.query<WriterEvidence>(`SELECT s.*, current_database() AS database,
+   session_user AS login,current_user AS effective,
+   coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls
+   FROM orio_autonomous.base_writer_scope() s WHERE s.authorization_id=$1`,[authorizationId]);
+  const row=result.rows[0];
+  if(result.rowCount!==1||!row||row.authorization_id!==authorizationId||row.database!==hostedBaseLedgerDatabase||
+     row.login!==baseLogin||row.effective!==baseLogin||row.tls!==true||
+     !Buffer.isBuffer(row.activation_archive)||!row.activation_archive.length||row.activation_archive.length>1_048_576||
+     sha(row.activation_archive)!==row.activation_archive_sha256||!Buffer.isBuffer(row.runtime_manifest)||
+     !row.runtime_manifest.length||row.runtime_manifest.length>65_536||sha(row.runtime_manifest)!==row.runtime_manifest_sha256)
+   throw Error('Base writer session or release evidence did not verify');
+  const hosts=[row.first_provider,row.second_provider];
+  if(hosts.some(host=>typeof host!=='string'||!(/^[a-z0-9](?:[a-z0-9.-]{0,125}[a-z0-9])?(?![\s\S])/).test(host)||
+     !host.includes('.')||new URL(`https://${host}/`).hostname!==host)||hosts[0]===hosts[1])
+   throw Error('Two distinct approved Base writer DNS identities required');
+  const archive=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(row.activation_archive)));
+  if(Object.keys(archive).sort().join(',')!=='activation,contractSetDigest,deployment'||archive.contractSetDigest!==row.runtime_manifest_sha256)
+   throw Error('Base writer archive and release manifest differ');
+  const first=reader(row.first_provider),second=reader(row.second_provider);
+  if(first.sourceId!==row.first_provider||second.sourceId!==row.second_provider)throw Error('Base writer provider identity differs');
+  const verified=await verifyActivatedBaseDeployment({deployment:archive.deployment as AutonomousDeployment,
+   activation:archive.activation as ActivatedBaseEvidenceInput['activation'],contractSetDigest:row.runtime_manifest_sha256,
+   runtimeManifest:row.runtime_manifest,first,second});
+  const target=new AutonomousSettlement(pool,first,second,verified.configuration,verifiedBaseScope);
+  target.baseScope={contractSet:verified.runtime.contractSetDigest,proof:gasDigest(verified.activation),authorizationId,
+   block:verified.activation.blockNumber,log:verified.activation.logIndex,hash:verified.activation.blockHash};
+  await target.cursor();
+  return {target,first,second,deployment:verified.configuration};
+ }
  private async checkBaseAnchor(client:Pool|PoolClient,row:Pick<StateRow,'block_number'|'log_index'>){
   const b=this.baseScope;if(!b)return;
-  const identity=(await client.query<{database:string;login:string;effective:string;deployment_id:string;contract_set_digest:string;activation_digest:string}>(
-   'SELECT current_database() AS database,session_user AS login,current_user AS effective,* FROM orio_autonomous.base_release_binding()')).rows[0];
-  if(identity?.database!==baseDb||identity.login!==baseLogin||identity.effective!==baseLogin||
+  const hosted=b.authorizationId!==undefined;
+  const identity=(await client.query<{database:string;login:string;effective:string;deployment_id:string;contract_set_digest:string;activation_digest:string;tls:boolean;approved:boolean}>(
+   `SELECT current_database() AS database,session_user AS login,current_user AS effective,b.*,
+     coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
+     ${hosted?'EXISTS(SELECT FROM orio_autonomous.base_writer_scope() s WHERE s.authorization_id=$1)':'false'} AS approved
+     FROM orio_autonomous.base_release_binding() b`,hosted?[b.authorizationId]:[])).rows[0];
+  if(identity?.database!==(hosted?hostedBaseLedgerDatabase:baseDb)||identity.login!==baseLogin||identity.effective!==baseLogin||
+    hosted&&(identity.tls!==true||identity.approved!==true)||
     identity.deployment_id!==this.c.id||identity.contract_set_digest!==b.contractSet||identity.activation_digest!==b.proof)
-   throw Error('Unexpected Base rehearsal login or release binding');
+   throw Error('Unexpected Base ledger login or release binding');
   const height=BigInt(row.block_number),log=BigInt(row.log_index);
   if(height<BigInt(b.block)||height===BigInt(b.block)&&log<BigInt(b.log))
    throw Error('Base rehearsal cursor precedes verified activation');
