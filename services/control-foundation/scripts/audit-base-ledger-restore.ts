@@ -8,7 +8,8 @@ import {metadataCaSha256} from '../src/metadata-iam.ts';
 const account='720232346199',region='us-east-1',source='orio-base-ledger-prod';
 const identity=/^db-[A-Z0-9]{8,64}(?![\s\S])/;
 const digest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
-const awsEnv={...process.env};
+const awsEnv: NodeJS.ProcessEnv={...process.env,
+ AWS_IGNORE_CONFIGURED_ENDPOINT_URLS:'true', AWS_STS_REGIONAL_ENDPOINTS:'regional'};
 delete awsEnv.ORIO_BASE_LEDGER_AUDIT_PASSWORD;
 const aws=(...args:string[])=>JSON.parse(execFileSync('aws',[...args,'--region',region,'--output','json','--no-cli-pager'],
  {encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:20000,maxBuffer:256000,env:awsEnv}));

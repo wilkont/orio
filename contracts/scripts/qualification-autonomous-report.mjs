@@ -50,6 +50,7 @@ const inputs = [
   'infrastructure/aws/base-ledger-artifacts.yaml',
   'infrastructure/aws/verify-base-ledger-artifact-transfer.py',
   'infrastructure/aws/base-ledger-production-foundation.yaml',
+  'infrastructure/aws/base-ledger-recovery-api.yaml',
   'infrastructure/aws/base-ledger-install-worker.json',
   'infrastructure/aws/base-ledger-writer.json',
   'infrastructure/aws/base-ledger-catch-up-schedule.yaml',
