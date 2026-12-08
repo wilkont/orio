@@ -20,16 +20,16 @@ const decimalTime=seconds=>new Date(seconds*1000).toISOString();
 const pack=(a,b)=>a.toString(16).padStart(32,'0')+b.toString(16).padStart(32,'0');
 
 /** Build a synthetic wallet operation against the caller's disposable reservation. */
-export async function prepareSyntheticCompanyBundle({qualificationId,keys,loadReservation},clock=Date.now){
+export async function prepareSyntheticCompanyBundle({qualificationId,keys,loadReservation,localVm},clock=Date.now){
  if(typeof qualificationId!=='string'||!/^[a-f0-9]{32}(?![\s\S])/.test(qualificationId))
   throw Error('Use the qualification ID pinned for the archive stack');
  const issued=clock();
  if(!Number.isSafeInteger(issued)||issued<5000)throw Error('Invalid fixture clock');
  const seconds=Math.floor(issued/1000),estimatedAt=decimalTime(seconds-5),expiresAt=decimalTime(seconds+55);
  const transactionId='archive-qualification:'+qualificationId;
- const sender=address();
- const roles={controller:address(),currency:address(),'reserve-vault':address(),master,'withdrawal-claims':address(),
-  'entry-point':entryPoint,paymaster:address(),'wallet-factory':address()};
+ const sender=localVm?.sender??address();
+ const roles={controller:address(),currency:localVm?.currency??address(),'reserve-vault':address(),master,'withdrawal-claims':address(),
+  'entry-point':entryPoint,paymaster:localVm?.paymaster??address(),'wallet-factory':localVm?.factory??address()};
  const snapshot=id('synthetic archive checkpoint '+qualificationId),runtimeDigest=sha(Buffer.from('synthetic fixture'));
  const verified={configuration:{chainId:'8453',controller:roles.controller,currency:roles.currency,vault:roles['reserve-vault'],
   master,claims:roles['withdrawal-claims']},runtime:{status:'VERIFIED_LISTED_RUNTIME_ONLY',chainId:'8453',
@@ -49,16 +49,16 @@ export async function prepareSyntheticCompanyBundle({qualificationId,keys,loadRe
    rate:{unitsNumerator:'3',weiDenominator:'1000000000',evidenceDigest:runtimeDigest}}};
  const {quote}=quoteBaseWalletAction(quoteInput);
  const reservation=await loadReservation(quote);
- const authorization={wallet:sender,owner:keys.owner.address.toLowerCase(),ownerRevision:'1',ownerKind:'EOA',
-  treasurySigner:keys.reservation.address.toLowerCase(),treasurySignerKind:'EOA',paymasterRevision:'1',recoveryPending:false};
+ const authorization={wallet:sender,owner:keys.owner.address.toLowerCase(),ownerRevision:localVm?.ownerRevision??'1',ownerKind:'EOA',
+  treasurySigner:keys.reservation.address.toLowerCase(),treasurySignerKind:'EOA',paymasterRevision:localVm?.paymasterRevision??'1',recoveryPending:false};
  const operation={sender,nonce:'0',initCode:'0x',callData:action.callData,accountGasLimits:'0x'+pack(400000,300000),
   preVerificationGas:'50000',gasFees:'0x'+pack(100000,1000000),
   paymasterAndData:roles.paymaster+pack(100000,50000),signature:'0x'};
- const permit=prepareReservedBaseWalletPermit(quoteInput,reservation,operation,'1');
+ const permit=prepareReservedBaseWalletPermit(quoteInput,reservation,operation,authorization.paymasterRevision);
  operation.paymasterAndData=attachGasConsents(permit,
-  keys.owner.signingKey.sign(baseAccountAuthorizationHash(sender,'1',permit.digest)).serialized,
+  keys.owner.signingKey.sign(baseAccountAuthorizationHash(sender,authorization.ownerRevision,permit.digest)).serialized,
   keys.reservation.signingKey.sign(permit.digest).serialized);
- operation.signature=keys.owner.signingKey.sign(baseAccountAuthorizationHash(sender,'1',basePackedUserOperationHash(operation))).serialized;
+ operation.signature=keys.owner.signingKey.sign(baseAccountAuthorizationHash(sender,authorization.ownerRevision,basePackedUserOperationHash(operation))).serialized;
  return {input:{quoteInput,reservation,operation,authorization,relayerNonce:nonce},permit,issued,expiresAt,transactionId,quote};
 }
 
