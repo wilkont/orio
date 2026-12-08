@@ -126,6 +126,7 @@ export class GasControls {
       const { quote } = await this.locked(client, transactionId);
       const operation = quote.operations.find(item => item.operationId === operationId);
       if (!operation || operation.callDigest !== callDigest) throw new Error('Gas execution differs from authorized call');
+      if(quote.chainId==='8453'&&operationId==='create-base-wallet')throw Error('Wallet enrollment requires its dedicated native submission binding');
       const prior = await client.query<{ execution_ref: string }>('SELECT execution_ref FROM orio_gas.submissions WHERE transaction_id=$1 AND operation_id=$2', [transactionId, operationId]);
       if (prior.rows[0]) {
         if (prior.rows[0].execution_ref !== executionRef) throw new Error('Uncertain gas execution cannot be resubmitted under another reference');
@@ -1015,6 +1016,64 @@ export class GasControls {
           [id,ref,submissionArchiveSha256,expectedReportDigest,bindingDigest,signedPayloadSha256]);
       }
       return {status:'LOCAL_BASE_RECOVERY_SUBMISSION_BOUND' as const,transactionId:id,executionRef:ref,bindingDigest,
+        broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Bind an independently verified signed enrollment report to a single existing prepaid hold. */
+  async bindBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedReportDigest:string){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Wallet enrollment binding requires a disposable local PostgreSQL database');
+    const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
+    const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
+    if(!digest(expectedReportDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>8192||
+      createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)throw Error('Untrusted wallet enrollment submission report');
+    const {status,bindingDigest,recorded,broadcastAuthorized,submitted,financialExecutionEnabled,...proof}=
+      chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const {chainId,transactionId,ownerRef,account,relayer,relayNonce,transactionHash,callDigest,quoteDigest,authorizationDigest,
+      submissionArchiveSha256,validUntil}=proof;
+    if(status!=='VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION'||chainId!=='8453'||Object.keys(proof).length!==12||
+      [recorded,broadcastAuthorized,submitted,financialExecutionEnabled].some(value=>value!==false)||
+      !digest(bindingDigest)||gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',proof])!==bindingDigest||
+      !address(account)||!address(ownerRef)||!address(relayer)||new Set([account,ownerRef,relayer]).size!==3||
+      transactionId!=='base-wallet-enrollment:'+account||typeof relayNonce!=='string'||
+      !/^(0|[1-9][0-9]{0,15})(?![\s\S])/.test(relayNonce)||BigInt(relayNonce)>BigInt(Number.MAX_SAFE_INTEGER)||
+      typeof transactionHash!=='string'||!transactionHash.startsWith('0x')||!digest(transactionHash.slice(2))||
+      ![callDigest,quoteDigest,authorizationDigest,submissionArchiveSha256].every(digest)||
+      typeof validUntil!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(validUntil)||BigInt(validUntil)>=1n<<48n)
+      throw Error('Invalid exact wallet enrollment submission binding');
+    const executionRef='eip155:8453:tx:'+transactionHash,operationId='create-base-wallet';
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment rehearsal identity');
+      const {quote,authorization_digest}=await this.locked(client,transactionId),operation=quote.operations[0];
+      if(quote.chainId!=='8453'||quote.action!=='OTHER'||quote.ownerRef!==ownerRef||quote.digest!==quoteDigest||
+         quote.paymentMethod!=='PREPAID'||quote.paymentKind!=='STABLECOIN'||
+         quote.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||authorization_digest!==authorizationDigest||
+         quote.operations.length!==1||operation?.operationId!==operationId||operation.callDigest!==callDigest||
+         String(Math.floor(Date.parse(quote.expiresAt)/1000))!==validUntil)
+        throw Error('Enrollment submission lacks the exact committed gas hold');
+      const previous=(await client.query(`SELECT execution_ref,relayer,relay_nonce::text,archive_sha256,report_sha256,binding_digest
+        FROM orio_gas.local_wallet_enrollment_submissions WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(previous){
+        if(previous.execution_ref!==executionRef||previous.relayer!==relayer||previous.relay_nonce!==relayNonce||
+           previous.archive_sha256!==submissionArchiveSha256||previous.report_sha256!==expectedReportDigest||previous.binding_digest!==bindingDigest)
+          throw Error('Conflicting immutable wallet enrollment submission');
+      }else{
+        if(await this.closure(client,transactionId))throw Error('Gas reservation is closed');
+        const now=await this.now(client);
+        validateGasQuote(quote,now);
+        if(BigInt(Date.parse(now))>=BigInt(validUntil)*1000n)throw Error('Wallet enrollment quote is expired');
+        await client.query('INSERT INTO orio_gas.local_base_relayer_nonce_claims VALUES($1,$2,$3,$4)',
+          [relayer,relayNonce,transactionId,'WALLET_ENROLLMENT']);
+        await client.query('INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES($1,$2,$3)',
+          [transactionId,operationId,executionRef]);
+        await client.query('INSERT INTO orio_gas.local_wallet_enrollment_submissions VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+          [transactionId,operationId,executionRef,relayer,relayNonce,submissionArchiveSha256,expectedReportDigest,bindingDigest]);
+      }
+      return {status:'LOCAL_BASE_WALLET_ENROLLMENT_SUBMISSION_BOUND' as const,transactionId,executionRef,bindingDigest,
         broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
     });
   }

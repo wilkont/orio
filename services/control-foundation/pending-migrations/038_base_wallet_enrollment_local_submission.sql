@@ -1,0 +1,28 @@
+-- Local rehearsal only. No signer, broadcaster or runtime role is enrolled.
+BEGIN;
+DO $$ BEGIN
+ IF current_database() !~ '^orio_test_gas_[a-f0-9]{32}$' OR session_user <> 'postgres' THEN
+   RAISE EXCEPTION 'Base wallet enrollment rehearsal database required';
+ END IF;
+END $$;
+ALTER TABLE orio_gas.local_base_relayer_nonce_claims
+ DROP CONSTRAINT local_base_relayer_nonce_claims_purpose_check,
+ ADD CHECK (purpose IN ('RECOVERY','COMPANY_BUNDLE','WALLET_ENROLLMENT'));
+CREATE TABLE orio_gas.local_wallet_enrollment_submissions (
+ transaction_id text PRIMARY KEY,
+ operation_id text NOT NULL CHECK (operation_id = 'create-base-wallet'),
+ execution_ref text NOT NULL UNIQUE REFERENCES orio_gas.submissions(execution_ref),
+ relayer text NOT NULL,
+ relay_nonce bigint NOT NULL,
+ archive_sha256 text NOT NULL CHECK (archive_sha256 ~ '^[a-f0-9]{64}$'),
+ report_sha256 text NOT NULL CHECK (report_sha256 ~ '^[a-f0-9]{64}$'),
+ binding_digest text NOT NULL CHECK (binding_digest ~ '^[a-f0-9]{64}$'),
+ FOREIGN KEY (transaction_id,operation_id) REFERENCES orio_gas.submissions(transaction_id,operation_id),
+ FOREIGN KEY (relayer,relay_nonce) REFERENCES orio_gas.local_base_relayer_nonce_claims(relayer,nonce)
+);
+REVOKE ALL ON orio_gas.local_wallet_enrollment_submissions FROM PUBLIC;
+CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_wallet_enrollment_submissions
+ FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER immutable_table BEFORE TRUNCATE ON orio_gas.local_wallet_enrollment_submissions
+ FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+COMMIT;

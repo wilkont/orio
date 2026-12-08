@@ -11,7 +11,7 @@ import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
 import {prepareBaseWalletEnrollmentRelay,quoteBaseWalletEnrollmentGas,verifyBaseWalletEnrollmentGasConsent} from '../sdk/base-wallet-enrollment-gas.mjs';
-import {verifyFinalizedBaseWalletEnrollment} from '../sdk/base-wallet-enrollment-receipt.mjs';
+import {verifyFinalizedBaseWalletEnrollment,verifySignedBaseWalletEnrollmentSubmission} from '../sdk/base-wallet-enrollment-receipt.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
@@ -222,6 +222,16 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const enrollmentNonce=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
  const signedCreation=await new Wallet(bytesToHex(f.key)).signTransaction({type:2,chainId:8453,to:factory.address,nonce:enrollmentNonce,
   gasLimit:8000000n,maxFeePerGas:10n,maxPriorityFeePerGas:2n,data:guardedDraft.transaction.data,value:0n,accessList:[]});
+ const creationArchive=Buffer.from(JSON.stringify({schemaVersion:1,intent:enrollmentAuthorization.intent,quote:gas.quote,
+  signature:signedEnrollment.signature,signedTransaction:signedCreation,authorizationDigest:enrollmentAuthorization.authorization.authorizationDigest,
+  consentVerifiedAt:enrollmentAuthorization.consentVerifiedAt}));
+ const archivedCreation={archiveBytes:creationArchive,expectedArchiveDigest:sha(creationArchive)};
+ const binding=verifySignedBaseWalletEnrollmentSubmission({...archivedCreation,now:enrollmentNow(0)});
+ assert.equal(binding.relayNonce,String(enrollmentNonce));
+ assert.equal(binding.transactionHash,keccak256(signedCreation));
+ assert.equal(binding.broadcastAuthorized,false);
+ assert.ok(!JSON.stringify(binding).includes(signedCreation));
+ assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...archivedCreation,now:enrollmentNow(60)}),/authorized time window/);
  const creationBlock=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const creation=await runTx(f.vm,{tx:createTxFromRLP(hexToBytes(signedCreation),{common:f.vm.common}),block:creationBlock});
  ok(creation);
@@ -244,10 +254,7 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
   return {...shared,transactionHash:creationHash,status:'0x1',gasUsed:rpcHex(creation.totalGasSpent),effectiveGasPrice:'0x9',
    l1Fee:drift==='fees'?'0x15':drift==='disagree'?'0x4':'0x3',operatorFee:'0x2',logs};
  }});
- const creationArchive=Buffer.from(JSON.stringify({schemaVersion:1,intent:enrollmentAuthorization.intent,quote:gas.quote,
-  signature:signedEnrollment.signature,signedTransaction:signedCreation,authorizationDigest:enrollmentAuthorization.authorization.authorizationDigest,
-  consentVerifiedAt:enrollmentAuthorization.consentVerifiedAt}));
- const creationEvidence={archiveBytes:creationArchive,expectedArchiveDigest:sha(creationArchive),first:reply('enroll-one'),second:reply('enroll-two')};
+ const creationEvidence={...archivedCreation,first:reply('enroll-one'),second:reply('enroll-two')};
  const creationReceipt=await verifyFinalizedBaseWalletEnrollment(creationEvidence);
  assert.equal(creationReceipt.receipt.walletRuntimeSha256,sha(await runtime(predicted)));
  assert.equal(creationReceipt.receipt.outerExecutionWei,String(creation.totalGasSpent*9n));

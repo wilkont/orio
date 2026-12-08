@@ -10,10 +10,8 @@ const topic=id('WalletEnrolled(address,address,address,bytes32)');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(x);
 
-/** Verify one successful paid enrollment and project its gas costs. The operator retains the exact signed archive before relay. */
-export async function verifyFinalizedBaseWalletEnrollment({archiveBytes,expectedArchiveDigest,first,second}){
- requireChainSources(first,second);
- if(first===second||!Buffer.isBuffer(archiveBytes)||!archiveBytes.length||archiveBytes.length>32_768||
+function verifiedArchive({archiveBytes,expectedArchiveDigest}){
+ if(!Buffer.isBuffer(archiveBytes)||!archiveBytes.length||archiveBytes.length>32_768||
     !digest(expectedArchiveDigest)||sha(archiveBytes)!==expectedArchiveDigest)
   throw Error('Untrusted wallet enrollment archive');
  const archive=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(archiveBytes)));
@@ -30,7 +28,30 @@ export async function verifyFinalizedBaseWalletEnrollment({archiveBytes,expected
     signed.maxFeePerGas!==gasUnits(operation.maxFeePerGasWei)||signed.maxPriorityFeePerGas===null||
     signed.maxPriorityFeePerGas>signed.maxFeePerGas||!signed.hash)
   throw Error('Signed transaction differs from the guarded wallet deployment quote');
- const hash=signed.hash;
+ return {intent,quote,authorizationDigest,consentVerifiedAt,signed};
+}
+
+/** Prepare an immutable submission binding. This checks signed bytes but does not authorize or attempt broadcast. */
+export function verifySignedBaseWalletEnrollmentSubmission(input){
+ const {intent,quote,authorizationDigest,consentVerifiedAt,signed}=verifiedArchive(input);
+ const now=Date.parse(input.now);
+ if(!Number.isSafeInteger(now)||new Date(now).toISOString()!==input.now||now<Date.parse(consentVerifiedAt)||
+    BigInt(now)>=BigInt(intent.validUntil)*1000n)throw Error('Wallet enrollment submission is outside the authorized time window');
+ const binding={chainId:'8453',transactionId:intent.transactionId,ownerRef:intent.owner,account:intent.account,relayer:intent.relayer,
+  relayNonce:String(signed.nonce),transactionHash:signed.hash,callDigest:intent.transaction.callDigest,quoteDigest:quote.digest,
+  authorizationDigest,submissionArchiveSha256:input.expectedArchiveDigest,validUntil:intent.validUntil};
+ return {status:'VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION',...binding,
+  bindingDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',binding]),recorded:false,broadcastAuthorized:false,
+  submitted:false,financialExecutionEnabled:false};
+}
+
+/** Verify one successful paid enrollment and project its gas costs. The operator retains the exact signed archive before relay. */
+export async function verifyFinalizedBaseWalletEnrollment(input){
+ const {expectedArchiveDigest,first,second}=input;
+ requireChainSources(first,second);
+ if(first===second)throw Error('Two independent wallet enrollment providers are required');
+ const {intent,quote,authorizationDigest,consentVerifiedAt,signed}=verifiedArchive(input);
+ const {to,data}=intent.transaction,operation=quote.operations[0],hash=signed.hash;
  const observed=await Promise.all([first,second].map(async reader=>{
   const snapshot=await finalizedReceipt(reader,'8453',hash),receipt=snapshot.receipt;
   const transaction=chainObject(await reader.request('eth_getTransactionByHash',[hash]));

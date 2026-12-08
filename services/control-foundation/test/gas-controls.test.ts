@@ -171,6 +171,48 @@ test('dedicated finalized Base evidence books expense and credits the refund ato
  assert.deepEqual((await ledger.verify()).head,final.head);
 }));
 
+test('wallet enrollment binds one exact prepaid reservation and rejects reused native relayer nonces',async()=>fixture(async(pool,ledger,controls)=>{
+ for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql',
+  '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql','038_base_wallet_enrollment_local_submission.sql'])
+  await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
+ const ownerRef='0x'+'1'.repeat(40),relayer='0x'+'2'.repeat(40),account='0x'+'3'.repeat(40);
+ const enrollmentQuote=(target:string)=>{
+  const base=quote();
+  return quoteGas({...base,transactionId:'base-wallet-enrollment:'+target,ownerRef,chainId:'8453',action:'OTHER',
+   paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+   operations:[{...base.operations[0]!,operationId:'create-base-wallet'}]},base.estimatedAt);
+ };
+ const report=(q:GasQuote,target:string,overrides:Record<string,string>={})=>{
+  const proof={chainId:'8453',transactionId:q.transactionId,ownerRef,account:target,relayer,relayNonce:'42',
+   transactionHash:'0x'+'4'.repeat(64),callDigest:q.operations[0]!.callDigest,quoteDigest:q.digest,authorizationDigest:evidence,
+   submissionArchiveSha256:'b'.repeat(64),validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),...overrides};
+  const bytes=Buffer.from(JSON.stringify({status:'VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION',...proof,
+   bindingDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',proof]),recorded:false,broadcastAuthorized:false,
+   submitted:false,financialExecutionEnabled:false}));
+  return [bytes,createHash('sha256').update(bytes).digest('hex')] as const;
+ };
+ const q=enrollmentQuote(account);
+ await fund(ledger,q);
+ await controls.reserve(q,authorization(q));
+ await assert.rejects(controls.prepare(q.transactionId,'create-base-wallet','eip155:8453:tx:unverified',evidence),/dedicated native submission/);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,{authorizationDigest:'c'.repeat(64)})),/exact committed gas hold/);
+ const held=await ledger.verify();
+ const [first,second]=await Promise.all([
+  controls.bindBaseWalletEnrollmentRehearsal(...report(q,account)),controls.bindBaseWalletEnrollmentRehearsal(...report(q,account)),
+ ]);
+ assert.deepEqual(first,second);
+ assert.equal(first.broadcastAuthorized,false);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,{submissionArchiveSha256:'c'.repeat(64)})),/Conflicting immutable/);
+ await assert.rejects(controls.cancelUnsubmitted(q.transactionId),/requires reconciliation/);
+ assert.deepEqual((await ledger.verify()).head,held.head);
+ const other='0x'+'5'.repeat(40),q2=enrollmentQuote(other);
+ await controls.reserve(q2,authorization(q2));
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,{transactionHash:'0x'+'5'.repeat(64)})),/local_base_relayer_nonce_claims_pkey/);
+ const stored=(await pool.query('SELECT execution_ref FROM orio_gas.submissions')).rows;
+ assert.deepEqual(stored,[{execution_ref:first.executionRef}]);
+ assert.equal((await pool.query('SELECT purpose FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].purpose,'WALLET_ENROLLMENT');
+}));
+
 for(const scenario of ['success','user-revert','outer-revert'] as const){
 const isOuter=scenario==='outer-revert',companyPaysRevert=scenario!=='success';
 test({
