@@ -93,7 +93,8 @@ export async function verifyFinalizedBaseWalletEnrollment(input){
  const cost={operationId:operation.operationId,executionRef:`eip155:8453/tx:${hash}`,outcome:'SUCCESS',
   executionWei:a.outerExecutionWei,l1DataWei:a.outerL1Wei,otherNetworkWei:a.outerOperatorWei,
   evidenceDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-RECEIPT/v1',expectedArchiveDigest,authorizationDigest,hash,a])};
- return {status:'FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED',account:intent.account,transactionHash:hash,
+ return {status:'FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED',chainId:'8453',transactionId:intent.transactionId,
+  ownerRef:intent.owner,account:intent.account,transactionHash:hash,
   quoteDigest:quote.digest,authorizationDigest,submissionArchiveSha256:expectedArchiveDigest,receipt:a,cost,
   projection:reconcileGas(quote,[cost]),chargeAuthorized:false,ledgerPosted:false,financialExecutionEnabled:false};
 }

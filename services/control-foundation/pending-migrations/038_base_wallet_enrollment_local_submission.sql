@@ -20,9 +20,19 @@ CREATE TABLE orio_gas.local_wallet_enrollment_submissions (
  FOREIGN KEY (transaction_id,operation_id) REFERENCES orio_gas.submissions(transaction_id,operation_id),
  FOREIGN KEY (relayer,relay_nonce) REFERENCES orio_gas.local_base_relayer_nonce_claims(relayer,nonce)
 );
-REVOKE ALL ON orio_gas.local_wallet_enrollment_submissions FROM PUBLIC;
+CREATE TABLE orio_gas.local_wallet_enrollment_receipts (
+ transaction_id text PRIMARY KEY REFERENCES orio_gas.local_wallet_enrollment_submissions,
+ execution_ref text NOT NULL UNIQUE REFERENCES orio_gas.local_wallet_enrollment_submissions(execution_ref),
+ archive_sha256 text NOT NULL CHECK (archive_sha256 ~ '^[a-f0-9]{64}$'),
+ report_sha256 text NOT NULL CHECK (report_sha256 ~ '^[a-f0-9]{64}$')
+);
+REVOKE ALL ON orio_gas.local_wallet_enrollment_submissions,orio_gas.local_wallet_enrollment_receipts FROM PUBLIC;
 CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_wallet_enrollment_submissions
  FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER immutable_table BEFORE TRUNCATE ON orio_gas.local_wallet_enrollment_submissions
+ FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_wallet_enrollment_receipts
+ FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER immutable_table BEFORE TRUNCATE ON orio_gas.local_wallet_enrollment_receipts
  FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 COMMIT;
