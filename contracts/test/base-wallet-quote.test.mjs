@@ -16,6 +16,7 @@ import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-esti
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
+import { observeCompanyBaseBundleLiquidity } from '../sdk/base-company-bundle-liquidity.mjs';
 import { companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
  verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
@@ -302,6 +303,49 @@ test('company relayer verifies the archived native signature against the exact q
  belowSize.estimate.feeObservation.unsignedBundleBytes=String((operation.callData.length-2)/2+1);
  assert.throws(()=>prepareUnsignedCompanyBaseBundle({...signedWalletFixture(belowSize).args,relayerNonce:'29'},clock),
   /bytes exceed/);
+
+ await t.test('two providers verify company ETH, canonical and pending nonce, and current fee caps',async()=>{
+  const first={sourceId:'one'},second={sourceId:'two'},draftInput={...args,relayerNonce:'29'};
+  const hash=id('synthetic company liquidity block'),pin={blockHash:hash,requireCanonical:true};
+  const number=BigInt(Math.floor(clock()/1000));
+  const hex=quantity=>'0x'+quantity.toString(16),word=quantity=>'0x'+quantity.toString(16).padStart(64,'0');
+  const transport=(changes={})=>(configuration,relayerAddress)=>{
+   const source=configuration.sourceId;
+   const header={number:'0xa',hash,timestamp:hex(number-(changes.age??0n)),baseFeePerGas:hex(changes.baseFee??100000n)};
+   let pendingCalls=0;
+   return {fees:{sourceId:source,async request(method,params){
+    if(method==='eth_chainId')return '0x2105';
+    if(method==='eth_getBlockByNumber')return header;
+    assert.equal(method,'eth_call');
+    assert.deepEqual(params[1],pin);
+    return word(params[0].data.startsWith('0xf1c7a58b')?(changes.l1??20000000000n):0n);
+   }},state:{sourceId:source,async request(method,params){
+    if(method==='eth_getBlockByNumber'){assert.deepEqual(params,['0xa',false]);return header;}
+    assert.equal(params[0],relayerAddress);
+    if(method==='eth_getCode'){assert.deepEqual(params[1],pin);return changes.code??'0x';}
+    assert.equal(method,'eth_getTransactionCount');
+    if(params[1]==='pending')return hex(++pendingCalls===2&&changes.nonceShift?30n:29n);
+    assert.deepEqual(params[1],pin);
+    return '0x1d';
+   }},balance:{sourceId:source,async request(method,params){
+    assert.equal(method,'eth_getBalance');
+    assert.deepEqual(params,[relayerAddress,pin]);
+    return hex(changes.funding??(source==='two'?changes.secondFunding??2000000000000n:2000000000000n));
+   }}};
+  };
+  const observe=(changes={})=>observeCompanyBaseBundleLiquidity(draftInput,first,second,{clock,makeReaders:transport(changes)});
+  const {draft:checked,liquidity}=await observe();
+  assert.equal(checked.preparationDigest,draft.preparationDigest);
+  assert.equal(liquidity.requiredNativeWei,'1220000000000');
+  assert.equal(liquidity.signingDigest,draft.signingDigest);
+  assert.equal(liquidity.onChainNonceLocked,false);
+  assert.equal(liquidity.signingAuthorized,false);
+  for(const [changes,error] of [
+   [{funding:1n},/funding or nonce/],[{code:'0xef0100'},/non-delegated/],[{secondFunding:3000000000000n},/disagree on/],
+   [{nonceShift:true},/nonce or fee checkpoint changed/],[{age:16n},/expired/],
+   [{l1:20000000001n},/fees exceed/],[{baseFee:999999n},/fees exceed/],
+  ])await assert.rejects(observe(changes),error);
+ });
 
  await t.test('archive PUT and GET bind encrypted versions and stop after an uncertain write',async()=>{
   const {privateKey,publicKey}=generateKeyPairSync('ed25519');
