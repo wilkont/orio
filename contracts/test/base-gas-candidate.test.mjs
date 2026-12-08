@@ -10,6 +10,7 @@ import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
+import {quoteBaseWalletEnrollmentGas,verifyBaseWalletEnrollmentGasConsent} from '../sdk/base-wallet-enrollment-gas.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
@@ -195,8 +196,24 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
    return factory.api.encodeFunctionResult('getAddress',[ZeroAddress]);
   return original.request(method,params);
  }}}),/binding disagrees: getAddress/);
+ const enrollmentNow=offset=>new Date((Number(f.time())+offset)*1000).toISOString();
+ const gasInput={enrollment:enrollmentInput,relayer:f.sender,now:enrollmentNow(0),
+  fee:{relayer:f.sender,callDigest:enrollmentDraft.transaction.callDigest,estimatedAt:enrollmentNow(-1),expiresAt:enrollmentNow(60),
+   executionGasLimit:'100000',maxFeePerGasWei:'10',l1DataFeeCapWei:'20',otherNetworkFeeCapWei:'30'},
+  rate:{unitsNumerator:'1',weiDenominator:'1',evidenceDigest:'f'.repeat(64)}};
+ const gas=await quoteBaseWalletEnrollmentGas(gasInput);
+ const enrollmentConsent=entity=>entity.signTypedData(gas.consent.domain,gas.consent.types,gas.consent.value);
+ const signedEnrollment={...gasInput,quote:gas.quote,signature:await enrollmentConsent(owner)};
+ assert.equal(gas.quote.maximumPaymentUnits,'1000050');
+ assert.equal(gas.quote.paymentMethod,'PREPAID');
+ assert.equal((await verifyBaseWalletEnrollmentGasConsent(signedEnrollment)).ledgerReserved,false);
+ await assert.rejects(verifyBaseWalletEnrollmentGasConsent({...signedEnrollment,signature:await enrollmentConsent(replacement)}),/consent must come from the owner/);
+ await assert.rejects(verifyBaseWalletEnrollmentGasConsent({...signedEnrollment,relayer:replacement.address}),/exact wallet deployment/);
+ await assert.rejects(verifyBaseWalletEnrollmentGasConsent({...signedEnrollment,now:enrollmentNow(60)}),/expire/i);
+ await assert.rejects(quoteBaseWalletEnrollmentGas({...gasInput,fee:{...gasInput.fee,callDigest:'e'.repeat(64)}}),/cover the exact wallet factory call/);
  ok(await f.call(factory,'createAccount',args));
  await assert.rejects(prepareBaseWalletEnrollment(enrollmentInput),/already has runtime/);
+ await assert.rejects(verifyBaseWalletEnrollmentGasConsent(signedEnrollment),/already has runtime/);
  const enrollment={schemaVersion:1,chainId:'8453',account:enrollmentDraft.account,contractSetDigest:enrollmentDraft.contractSetDigest,
   walletRuntimeSha256:sha(await runtime(predicted)),initCodeHash:enrollmentDraft.initCodeHash,salt:enrollmentDraft.salt,
   guardians:enrollmentDraft.guardians,threshold:enrollmentDraft.threshold,delaySeconds:enrollmentDraft.delaySeconds};
