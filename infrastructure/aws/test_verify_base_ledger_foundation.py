@@ -1,4 +1,5 @@
 import importlib.util
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -18,6 +19,9 @@ SNAPSHOT = f"arn:aws:rds:us-east-1:{ACCOUNT}:snapshot:{SNAPSHOT_ID}"
 ENCRYPTION_KEY = f"arn:aws:kms:us-east-1:{ACCOUNT}:key/8194e947-9edc-4b8a-ba26-cf3d7d505f04"
 CHANGE_SET = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:changeSet/orio-ledger-review/4c800e95-c96a-4d27-a179-826c226786da"
 TEMPLATE = Path(__file__).with_name("base-ledger-production-foundation.yaml").read_bytes()
+CLONE = f"orio-base-ledger-restore-{RUN_ID}"
+RESTORE_STACK = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{CLONE}/a3e2c6e5-ec50-49b0-af1f-30e1a77be561"
+RESTORE_GROUP = "sg-123456789abcdef01"
 
 
 def preview_fixture():
@@ -96,7 +100,67 @@ def restore_fixture():
             }
 
 
+def restore_readback_fixture():
+    source = restore_fixture()
+    body, receipt = FOUNDATION.prepare_foundation_restore(STACK, SNAPSHOT, RUN_ID,
+                                                          lambda service, operation, *_: source[(service, operation)])
+    db = deepcopy(source[("rds", "describe-db-instances")]["DBInstances"][0])
+    db.update(DBInstanceIdentifier=CLONE, DBInstanceArn=f"arn:aws:rds:us-east-1:{ACCOUNT}:db:{CLONE}",
+              DbiResourceId="db-RESTORE123", PubliclyAccessible=False, IAMDatabaseAuthenticationEnabled=False, MultiAZ=False,
+              DeletionProtection=False, BackupRetentionPeriod=0, Endpoint={"Address": f"{CLONE}.example.us-east-1.rds.amazonaws.com", "Port": 5432},
+              VpcSecurityGroups=[{"VpcSecurityGroupId": RESTORE_GROUP, "Status": "active"}],
+              MasterUserSecret={"SecretArn": "test-secret"})
+    clone = {
+        ("cloudformation", "describe-stacks", "--stack-name", RESTORE_STACK): {
+            "Stacks": [{"StackId": RESTORE_STACK, "StackName": CLONE, "StackStatus": "CREATE_COMPLETE"}]},
+        ("cloudformation", "get-template", "--stack-name", RESTORE_STACK, "--template-stage", "Original"): {
+            "TemplateBody": body.decode()},
+        ("cloudformation", "list-stack-resources", "--stack-name", RESTORE_STACK): {"StackResourceSummaries": [
+            {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical, "ResourceStatus": "CREATE_COMPLETE"}
+            for logical, kind, physical in (("RestoreDatabase", "AWS::RDS::DBInstance", CLONE), ("RestoreGroup", "AWS::EC2::SecurityGroup", RESTORE_GROUP))]},
+        ("ec2", "describe-security-groups", "--group-ids", RESTORE_GROUP): {"SecurityGroups": [
+            {"GroupId": RESTORE_GROUP, "VpcId": VPC, "OwnerId": ACCOUNT, "IpPermissions": [], "IpPermissionsEgress": [
+                {"IpProtocol": "tcp", "FromPort": 1, "ToPort": 1, "IpRanges": [{"CidrIp": "127.0.0.1/32"}]}]}]},
+        ("rds", "describe-db-instances", "--db-instance-identifier", CLONE): {"DBInstances": [db]},
+    }
+    return source, clone, db, receipt["templateSha256"]
+
+
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_restore_readback_pins_exact_physical_clone_and_keeps_integrity_pending(self):
+        source, clone, _, pin = restore_readback_fixture()
+
+        def aws(service, operation, *args):
+            key = (service, operation, *args)
+            return clone.pop(key) if key in clone else source.pop((service, operation))
+
+        result = FOUNDATION.verify_foundation_restore(STACK, RESTORE_STACK, SNAPSHOT, RUN_ID, pin, aws)
+        self.assertEqual((source, clone), ({}, {}))
+        self.assertEqual(result["cloneResourceId"], "db-RESTORE123")
+        self.assertTrue(result["deploymentExecuted"] and result["closedIngress"] and result["tlsRequired"])
+        self.assertFalse(result["ledgerIntegrityVerified"] or result["restoreTestPerformed"] or result["financialExecutionEnabled"])
+        self.assertNotIn("test-secret", str(result))
+
+    def test_restore_readback_rejects_drift_and_source_substitution(self):
+        for field, value in [("DbiResourceId", "db-EXACT123"), ("PubliclyAccessible", True), ("StorageEncrypted", False),
+                             ("KmsKeyId", "wrong"), ("IAMDatabaseAuthenticationEnabled", True),
+                             ("DBParameterGroups", [{"DBParameterGroupName": "DatabaseParameters", "ParameterApplyStatus": "pending-reboot"}])]:
+            source, clone, db, pin = restore_readback_fixture()
+            db[field] = value
+
+            def aws(service, operation, *args):
+                key = (service, operation, *args)
+                return clone[key] if key in clone else source[(service, operation)]
+
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Restored instance identity"):
+                FOUNDATION.verify_foundation_restore(STACK, RESTORE_STACK, SNAPSHOT, RUN_ID, pin, aws)
+        source, clone, _, pin = restore_readback_fixture()
+        key = ("cloudformation", "get-template", "--stack-name", RESTORE_STACK, "--template-stage", "Original")
+        clone[key]["TemplateBody"] += "\n"
+        with self.assertRaisesRegex(ValueError, "Deployed restore template differs"):
+            FOUNDATION.verify_foundation_restore(STACK, RESTORE_STACK, SNAPSHOT, RUN_ID, pin,
+                lambda service, operation, *args: clone.get((service, operation, *args)) or source[(service, operation)])
+
     def test_restore_template_is_source_bound_closed_and_disposable(self):
         fixture = restore_fixture()
 

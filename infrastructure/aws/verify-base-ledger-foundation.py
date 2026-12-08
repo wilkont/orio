@@ -169,6 +169,7 @@ def verify_foundation(stack_arn, aws=aws_read):
         "databaseHost": endpoint["Address"], "databaseResourceId": db["DbiResourceId"],
         "vpcId": vpc, "databaseGroupId": ids["DatabaseSecurity"],
         "databaseSubnetGroup": ids["DatabaseSubnets"], "databaseParameterGroup": ids["DatabaseParameters"],
+        "databaseDataSubnets": sorted(data_subnets),
         "databaseEngineVersion": db["EngineVersion"], "databaseEncryptionKeyArn": db.get("KmsKeyId"),
         "computeSubnets": [{"id": s["SubnetId"], "availabilityZoneId": s["AvailabilityZoneId"],
                             "availabilityZone": s.get("AvailabilityZone")} for s in sorted(subnets, key=lambda item: item["SubnetId"])
@@ -230,9 +231,66 @@ def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read):
     receipt = {"status": "PRIVATE_BASE_LEDGER_RESTORE_TEMPLATE_PREPARED", "sourceStackArn": stack_arn,
                "sourceResourceId": source["databaseResourceId"], "snapshotArn": snapshot_arn,
                "snapshotDatabaseTime": snapshot.get("SnapshotDatabaseTime"), "cloneIdentifier": clone_id,
+               "encryptionKeyArn": snapshot["KmsKeyId"], "postgresVersion": snapshot["EngineVersion"],
+               "vpcId": source["vpcId"], "dataSubnets": source["databaseDataSubnets"],
                "templateSha256": sha256(body).hexdigest(), "deploymentExecuted": False,
                "restoreTestPerformed": False, "financialExecutionEnabled": False}
     return body, receipt
+
+
+def verify_foundation_restore(stack_arn, restore_stack_arn, snapshot_arn, run_id, template_sha256, aws=aws_read):
+    require(re.fullmatch(r"[a-f0-9]{12}", run_id) and re.fullmatch(r"[a-f0-9]{64}", template_sha256),
+            "Expected the exact reviewed restore run ID and template SHA-256")
+    clone_id = "orio-base-ledger-restore-" + run_id
+    require(re.fullmatch(rf"{CF_PREFIX}:stack/{clone_id}/{UUID}", restore_stack_arn),
+            "Expected the exact disposable restore stack ARN")
+    body, expected = prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws)
+    require(expected["templateSha256"] == template_sha256, "Current source or checkpoint differs from the approved restore template")
+    found = aws("cloudformation", "describe-stacks", "--stack-name", restore_stack_arn)["Stacks"]
+    require(len(found) == 1 and found[0]["StackId"] == restore_stack_arn and found[0]["StackName"] == clone_id
+            and found[0]["StackStatus"] == "CREATE_COMPLETE" and not found[0].get("ParentId"),
+            "Exact disposable restore stack is unavailable")
+    deployed = aws("cloudformation", "get-template", "--stack-name", restore_stack_arn,
+                   "--template-stage", "Original")["TemplateBody"]
+    require(isinstance(deployed, str) and deployed.encode("utf-8") == body, "Deployed restore template differs from the exact checkpoint plan")
+    rows = aws("cloudformation", "list-stack-resources", "--stack-name", restore_stack_arn)["StackResourceSummaries"]
+    resources = {row["LogicalResourceId"]: row for row in rows}
+    kinds = {"RestoreDatabase": "AWS::RDS::DBInstance", "RestoreGroup": "AWS::EC2::SecurityGroup"}
+    require(len(rows) == len(kinds) and resources.keys() == kinds.keys()
+            and all(resources[name]["ResourceType"] == kind and resources[name]["ResourceStatus"] == "CREATE_COMPLETE"
+                    for name, kind in kinds.items()) and resources["RestoreDatabase"]["PhysicalResourceId"] == clone_id,
+            "Disposable restore resources differ from the reviewed stack")
+    group_id = resources["RestoreGroup"]["PhysicalResourceId"]
+    require(re.fullmatch(r"sg-(?:[0-9a-f]{8}|[0-9a-f]{17})", group_id), "Invalid disposable restore security group identity")
+    groups = aws("ec2", "describe-security-groups", "--group-ids", group_id)["SecurityGroups"]
+    require(len(groups) == 1 and groups[0]["GroupId"] == group_id and groups[0]["VpcId"] == expected["vpcId"]
+            and groups[0]["OwnerId"] == ACCOUNT and groups[0]["IpPermissions"] == [], "Restore database ingress is not closed")
+    egress = groups[0]["IpPermissionsEgress"]
+    require(len(egress) == 1 and egress[0]["IpProtocol"] == "tcp" and egress[0]["FromPort"] == egress[0]["ToPort"] == 1
+            and [rule["CidrIp"] for rule in egress[0]["IpRanges"]] == ["127.0.0.1/32"]
+            and not any(egress[0].get(field) for field in ("Ipv6Ranges", "PrefixListIds", "UserIdGroupPairs")),
+            "Restore database egress differs from the closed group")
+    databases = aws("rds", "describe-db-instances", "--db-instance-identifier", clone_id)["DBInstances"]
+    require(len(databases) == 1, "Expected one disposable restored instance")
+    clone = databases[0]
+    subnet, endpoint = clone["DBSubnetGroup"], clone["Endpoint"]
+    properties = json.loads(body)["Resources"]["RestoreDatabase"]["Properties"]
+    require(clone["DBInstanceIdentifier"] == clone_id and clone["DBInstanceArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:db:{clone_id}"
+            and re.fullmatch(r"db-[A-Z0-9]{8,64}", clone["DbiResourceId"]) and clone["DbiResourceId"] != expected["sourceResourceId"]
+            and clone["DBInstanceStatus"] == "available" and clone["Engine"] == "postgres"
+            and clone["EngineVersion"] == expected["postgresVersion"] and clone["DBInstanceClass"] == "db.t4g.medium"
+            and clone["StorageEncrypted"] is True and clone["KmsKeyId"] == expected["encryptionKeyArn"] and clone["AllocatedStorage"] == 20
+            and all(clone[setting] is False for setting in ("PubliclyAccessible", "MultiAZ", "IAMDatabaseAuthenticationEnabled", "DeletionProtection"))
+            and clone["BackupRetentionPeriod"] == 0 and clone["MasterUsername"] == "orio_base_admin"
+            and re.fullmatch(rf"{clone_id}\.[a-z0-9]+\.{REGION}\.rds\.amazonaws\.com", endpoint["Address"]) and endpoint["Port"] == 5432
+            and clone["VpcSecurityGroups"] == [{"VpcSecurityGroupId": group_id, "Status": "active"}]
+            and subnet["DBSubnetGroupName"] == properties["DBSubnetGroupName"] and subnet["VpcId"] == expected["vpcId"]
+            and sorted(item["SubnetIdentifier"] for item in subnet["Subnets"]) == expected["dataSubnets"]
+            and clone["DBParameterGroups"] == [{"DBParameterGroupName": properties["DBParameterGroupName"], "ParameterApplyStatus": "in-sync"}],
+            "Restored instance identity, encryption or isolation differs from the reviewed foundation")
+    return {**expected, "status": "PRIVATE_BASE_LEDGER_RESTORE_OBSERVED", "observedAt": datetime.now(timezone.utc).isoformat(),
+            "restoreStackArn": restore_stack_arn, "cloneResourceId": clone["DbiResourceId"], "cloneSecurityGroupId": group_id,
+            "deploymentExecuted": True, "closedIngress": True, "tlsRequired": True, "ledgerIntegrityVerified": False}
 
 
 def main():
@@ -243,6 +301,8 @@ def main():
                        help="Verify an available, unexecuted foundation change set")
     modes.add_argument("--prepare-restore", nargs=3, metavar=("CHECKPOINT_ARN", "RUN_ID", "NEW_TEMPLATE"),
                        help="Prepare an isolated restore template from an existing verified checkpoint")
+    modes.add_argument("--verify-restore", nargs=4, metavar=("RESTORE_STACK_ARN", "CHECKPOINT_ARN", "RUN_ID", "TEMPLATE_SHA256"),
+                       help="Verify an already restored, isolated instance without opening a database session")
     args = parser.parse_args()
     try:
         if args.prepare_restore:
@@ -252,6 +312,8 @@ def main():
                 template.write(body)
         elif args.review_change_set:
             result = verify_foundation_change_set(args.stack_arn, *args.review_change_set)
+        elif args.verify_restore:
+            result = verify_foundation_restore(args.stack_arn, *args.verify_restore)
         else:
             result = verify_foundation(args.stack_arn)
         print(json.dumps(result))
