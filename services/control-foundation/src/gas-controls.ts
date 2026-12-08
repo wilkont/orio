@@ -12,6 +12,7 @@ import { verifyCompanyBundleSigningApproval } from './company-bundle-signing-app
 import type { CompanyBundleSigningApproval,CompanyBundleSigningTrust } from './company-bundle-signing-approval.ts';
 import { validateCompanyBundleBroadcastReadiness,verifyCompanyBundleBroadcastApproval } from './company-bundle-broadcast-approval.ts';
 import type { CompanyBundleBroadcastApproval,CompanyBundleBroadcastReadiness,CompanyBundleBroadcastTrust } from './company-bundle-broadcast-approval.ts';
+import type { CompanyBundleBroadcastRecoveryTarget } from './company-bundle-broadcast-recovery.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -594,6 +595,22 @@ export class GasControls {
         approvalDigest,readinessDigest:readiness.evidenceDigest,claimedAt:(claimed.claimed_at as Date).toISOString(),
         expiresAt:approval.expiresAt,broadcastAuthorized:false,submitted:false};
     });
+  }
+
+  /** Retrieve a committed attempt after a lost acknowledgment, even after the quote has expired. */
+  async companyBundleBroadcastRecoveryTargetRehearsal(id:string):Promise<CompanyBundleBroadcastRecoveryTarget>{
+    const db=this.companySubmissionDatabase();
+    gasReference(id);
+    const row=(await this.pool.query(`
+      SELECT s.native_hash,s.relayer,s.calldata_digest,p.binding,c.approval_digest,c.readiness_digest
+      FROM orio_gas.local_company_bundle_broadcast_claims c
+      JOIN orio_gas.local_company_bundle_submissions s USING(transaction_id)
+      JOIN orio_gas.local_company_bundle_preparations p USING(transaction_id)
+      WHERE c.transaction_id=$1 AND current_database()=$2 AND session_user='postgres'`,[id,db])).rows[0];
+    if(!row)throw Error('No committed company broadcast attempt found');
+    return {transactionId:id,transactionHash:row.native_hash,relayer:row.relayer,relayerNonce:row.binding.relayerNonce,
+      entryPoint:row.binding.entryPoint,calldataSha256:row.calldata_digest,approvalDigest:row.approval_digest,
+      readinessDigest:row.readiness_digest};
   }
 
   /** Atomic company-relayer settlement against a trusted, pre-staged submission in a local fixture. */

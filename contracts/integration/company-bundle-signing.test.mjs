@@ -4,11 +4,13 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {Readable} from 'node:stream';
 import test from 'node:test';
-import {Interface,Wallet,id,keccak256,ZeroAddress,ZeroHash} from 'ethers';
+import {Interface,Transaction,Wallet,id,keccak256,ZeroAddress,ZeroHash} from 'ethers';
 import {ControlLedger} from '../../services/control-foundation/src/ledger.ts';
 import {GasControls,gasAccounts} from '../../services/control-foundation/src/gas-controls.ts';
 import {companyBundleSigningApprovalBytes} from '../../services/control-foundation/src/company-bundle-signing-approval.ts';
 import {companyBundleBroadcastApprovalBytes} from '../../services/control-foundation/src/company-bundle-broadcast-approval.ts';
+import {observeCompanyBundleBroadcastRecovery} from '../../services/control-foundation/src/company-bundle-broadcast-recovery.ts';
+import {HttpsBaseTreasuryReader} from '../../services/control-foundation/src/chain-rpc.ts';
 import {prepareSyntheticCompanyBundle} from '../scripts/base-company-archive-qualification-fixture.mjs';
 import {observeCompanyBaseBundleLiquidity} from '../sdk/base-company-bundle-liquidity.mjs';
 import {rehearseProtectedCompanyBundleSigning} from '../sdk/base-company-bundle-protected-signing.mjs';
@@ -179,6 +181,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,
    approved({...broadcastTerms,expiresAt:broadcastTerms.issuedAt},companyBundleBroadcastApprovalBytes),broadcastTrust),/expired/);
   await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal({...readiness,submitted:true},broadcastApproval,broadcastTrust),/Invalid company broadcast readiness/);
+  await assert.rejects(controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId),/No committed company broadcast attempt/);
   const claims=await Promise.allSettled([controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),
    controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust)]);
   assert.equal(claims.filter(result=>result.status==='fulfilled').length,1);
@@ -189,6 +192,40 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   assert.equal(claimed.broadcastAuthorized,false);
   await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),/already consumed/);
   await assert.rejects(pool.query('DELETE FROM orio_gas.local_company_bundle_broadcast_claims'),/append-only/);
+  const target=await controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId);
+  assert.equal(target.approvalDigest,claimed.approvalDigest);
+  assert.equal(target.transactionHash,recorded.transactionHash);
+  const tx={hash:target.transactionHash,from:target.relayer,to:target.entryPoint,type:'0x2',chainId:'0x2105',
+   nonce:hex(target.relayerNonce),value:'0x0',input:Transaction.from(draft.unsignedType2).data,
+   blockNumber:header.number,blockHash:header.hash};
+  const provider=(sourceId,{transaction=tx,receiptStatus='0x1',finalized=true}={})=>new HttpsBaseTreasuryReader(
+   {sourceId,endpoint:'https://'+sourceId+'.example'},{sender:target.relayer,transactionHash:target.transactionHash},async(_url,request)=>{
+    const {method,params}=JSON.parse(request.body);
+    let result;
+    if(method==='eth_chainId')result='0x2105';
+    if(method==='eth_getTransactionByHash'||method==='eth_getTransactionReceipt')assert.deepEqual(params,[target.transactionHash]);
+    if(method==='eth_getTransactionByHash')result=transaction;
+    if(method==='eth_getTransactionReceipt')result=receiptStatus===null?null:
+     {status:receiptStatus,transactionHash:target.transactionHash,blockNumber:transaction.blockNumber,blockHash:transaction.blockHash};
+    if(method==='eth_getBlockByNumber')result=!finalized&&params[0]==='finalized'?{...header,number:'0x9'}:header;
+    assert.notEqual(result,undefined);
+    return Response.json({jsonrpc:'2.0',id:1,result});
+   });
+  const observe=(one,two)=>observeCompanyBundleBroadcastRecovery(provider('first',one),provider('second',two),target);
+  const missing={transaction:null,receiptStatus:null};
+  const pending={transaction:{...tx,blockHash:null,blockNumber:null},receiptStatus:null};
+  const cases=[[missing,missing,'NOT_OBSERVED'],[pending,pending,'PENDING'],[pending,missing,'INCONCLUSIVE'],
+   [{},{finalized:false},'INCONCLUSIVE'],[{finalized:false},{finalized:false},'INCLUSION_UNCONFIRMED'],
+   [{},{},'FINALIZED_OUTER_SUCCESS'],[{receiptStatus:'0x0'},{receiptStatus:'0x0'},'FINALIZED_OUTER_REVERT']];
+  for(const [one,two,state] of cases){
+   const recovered=await observe(one,two);
+   assert.equal(recovered.observation.state,state);
+   assert.equal(recovered.rebroadcastAuthorized,false);
+   assert.equal(recovered.userOperationOutcomeVerified,false);
+  }
+  await assert.rejects(observe({},{receiptStatus:'0x0'}),/disagree on the finalized outcome/);
+  await assert.rejects(observe({},{transaction:{...tx,nonce:'0x0'}}),/differs from the committed target/);
+  await assert.rejects(observe({},{transaction:{...tx,input:tx.input.slice(0,-2)+'ff'}}),/calldata differs/);
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool){await pool.end();await root.query('DROP DATABASE '+name);await root.query('DROP ROLE IF EXISTS '+runtime);}
