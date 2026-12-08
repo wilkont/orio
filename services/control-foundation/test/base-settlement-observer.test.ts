@@ -9,6 +9,7 @@ import { autonomousTopics } from '../src/finalized-autonomous.ts';
 import type { AutonomousDeployment } from '../src/finalized-autonomous.ts';
 import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
 import { baseLedgerAdmissionBytes, prepareBaseLedgerInstallCommand, prepareBaseLedgerWriterEvidence, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
+import { collectPausedBaseLedgerAwsReadback } from '../src/base-ledger-aws-readback.ts';
 import type { BaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { approvalBytes, gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
@@ -227,6 +228,23 @@ test('paused readback requires the exact physical RDS identity, immutable Lambda
    }}},concurrency:{ReservedConcurrentExecutions:0},
  };
  const result=verifyPausedBaseLedgerAwsReadback(admission,readback,960001);
+ const configuration={...readback.function,Version:p.functionVersionArn.split(':').at(-1),Runtime:'nodejs24.x',Handler:'src/base-ledger-writer-lambda-entry.handler',
+  EnvironmentKeys:Object.keys(readback.function.Environment.Variables)};
+ const calls:string[]=[];
+ const inspect=(service:string,method:string,...args:string[])=>{
+  calls.push(`${service}:${method}`);
+  if(service==='sts')return readback.identity;
+  if(service==='rds')return readback.rds;
+  if(method==='get-function-concurrency')return readback.concurrency;
+  assert.equal(args[args.indexOf('--qualifier')+1],configuration.Version);
+  return configuration;
+ };
+ assert.deepEqual(collectPausedBaseLedgerAwsReadback(inspect,p,()=>readback.observedAt),readback);
+ assert.deepEqual(calls,['sts:get-caller-identity','rds:describe-db-instances','lambda:get-function-configuration','lambda:get-function-concurrency']);
+ assert.throws(()=>collectPausedBaseLedgerAwsReadback(()=>({Account:'710096437887'}),p,()=>960001),/Unexpected AWS account/);
+ assert.throws(()=>collectPausedBaseLedgerAwsReadback((service,method,...args)=>method==='get-function-configuration'
+  ? {...configuration,EnvironmentKeys:[...configuration.EnvironmentKeys,'PGPASSWORD']}
+  : inspect(service,method,...args),p,()=>960001),/environment key set/);
  assert.equal(result.status,'PAUSED_BASE_LEDGER_TARGET_MATCHED');
  assert.equal(result.policyAuditRequired,true);
  assert.equal(result.authorizationConsumed,false);
