@@ -90,5 +90,9 @@ jobs:
         working-directory: services/control-foundation
       - run: python3 -m unittest discover -p 'test_*.py'
         working-directory: packages/monetary-reference
-      - run: python3 -m unittest discover -p 'test_*.py'
+      - name: Install pinned CloudFormation test dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/orio-cfn-tests"
+          "$RUNNER_TEMP/orio-cfn-tests/bin/python" -m pip install 'cfn-lint==1.60.0'
+      - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/python" -m unittest discover -p "test_*.py"'
         working-directory: infrastructure/aws
