@@ -15,6 +15,7 @@ import {companyBundleSigningApprovalBytes} from '../../services/control-foundati
 import {companyBundleBroadcastApprovalBytes} from '../../services/control-foundation/src/company-bundle-broadcast-approval.ts';
 import {observeCompanyBundleBroadcastRecovery} from '../../services/control-foundation/src/company-bundle-broadcast-recovery.ts';
 import {HttpsBaseTreasuryReader} from '../../services/control-foundation/src/chain-rpc.ts';
+import {userOperationEventTopic} from '../../services/control-foundation/src/finalized-user-operation.ts';
 import {prepareSyntheticCompanyBundle} from '../scripts/base-company-archive-qualification-fixture.mjs';
 import {observeCompanyBaseBundleLiquidity} from '../sdk/base-company-bundle-liquidity.mjs';
 import {rehearseProtectedCompanyBundleSigning} from '../sdk/base-company-bundle-protected-signing.mjs';
@@ -25,6 +26,7 @@ import {companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthoriz
 import {fixtureKeyArn,kmsFixtureClient} from '../test/helpers/kms-signing-fixture.mjs';
 import {createFixture} from '../test/helpers/vm.mjs';
 import {compileContracts} from '../scripts/compile.mjs';
+import {quoteBaseWalletAction} from '../sdk/base-wallet-quote.mjs';
 
 const {Pool}=createRequire(new URL('../../services/control-foundation/package.json',import.meta.url))('pg');
 const rootUrl=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank');
@@ -34,6 +36,7 @@ const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const json=data=>Buffer.from(JSON.stringify(data));
 const evidence='a'.repeat(64);
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
+const openingEth=2_000_000_000_000n;
 
 async function createCompanyVm(keys){
  const artifacts=compileContracts(true,undefined,true),f=await createFixture(artifacts,8453);
@@ -53,7 +56,7 @@ async function createCompanyVm(keys){
  ok(await f.call(factory,'createAccount',accountArgs));
  const account={address:sender,api:new Interface(artifacts[gasSource].ORIOBaseRecoverableGasAccount.abi)};
  ok(await f.govern(paymaster,'configure',[keys.reservation.address,true,0]));
- ok(await f.call(paymaster,'deposit',[],f.key,2000000000000n));
+ ok(await f.call(paymaster,'deposit',[],f.key,openingEth));
  const currency=await f.deploy('test/MonetaryFixtures.sol','MockMasterToken',[18]);
  ok(await f.call(currency,'mintFixture',[sender,10n]));
  const localVm={sender:sender.toLowerCase(),currency:currency.address,paymaster:paymaster.address,factory:factory.address,
@@ -78,15 +81,17 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   }
   const ledger=new ControlLedger(pool),controls=new GasControls(pool);
   const keys={owner:Wallet.createRandom(),reservation:Wallet.createRandom(),relayer:Wallet.createRandom()};
+  const relayerAccount='gas_base_relayer_eth_'+keys.relayer.address.toLowerCase();
   const vmFixture=await createCompanyVm(keys);
   const {input,permit,quote}=await prepareSyntheticCompanyBundle({qualificationId:runId,keys,localVm:vmFixture.localVm,loadReservation:async quote=>{
    const accounts=gasAccounts(quote);
    const cash='gas_cash_fixture',capital='gas_company_capital_fixture',eth='native:8453:ETH';
    for(const [id,asset,normalSide] of [[accounts.prepaid,quote.paymentAsset,'credit'],[cash,quote.paymentAsset,'debit'],
-    [accounts.ethAvailable,eth,'debit'],[capital,eth,'credit']])await ledger.createAccount({id,asset,normalSide,allowNegative:false});
+    [accounts.ethAvailable,eth,'debit'],[relayerAccount,eth,'debit'],[capital,eth,'credit']])await ledger.createAccount({id,asset,normalSide,allowNegative:false});
    await ledger.post({idempotencyKey:'fund',externalRef:'company-archive-fixture-funding',description:'Synthetic gas funding',postings:[
     {accountId:accounts.prepaid,side:'credit',units:'10000'},{accountId:cash,side:'debit',units:'10000'},
-    {accountId:accounts.ethAvailable,side:'debit',units:'2000000000000'},{accountId:capital,side:'credit',units:'2000000000000'},
+    {accountId:accounts.ethAvailable,side:'debit',units:String(openingEth)},
+    {accountId:relayerAccount,side:'debit',units:String(openingEth)},{accountId:capital,side:'credit',units:String(2n*openingEth)},
    ]});
    await controls.reserve(quote,{ownerRef:quote.ownerRef,quoteDigest:quote.digest,actionDigest:quote.actionDigest,
     maximumPaymentUnits:quote.maximumPaymentUnits,authorizationDigest:evidence});
@@ -219,7 +224,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   await assert.rejects(controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId),/No committed company broadcast attempt/);
   const transportInput={draftBytes,expectedDraftSha256:draftSha256,archiveBytes:signed.archiveBytes,readiness,
    approval:broadcastApproval,trust:broadcastTrust};
-  let exchanges=0,claimed,exchangeFailure;
+  let exchanges=0,claimed,exchangeFailure,execution;
   const claim=async(...args)=>claimed=await controls.claimCompanyBundleBroadcastRehearsal(...args);
   const exchange=async request=>{
    exchanges+=1;
@@ -233,12 +238,13 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    const committed=await controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId);
    assert.equal(committed.transactionHash,submitted.hash);
    const f=vmFixture,relayer=createAddressFromString(submitted.from);
-   await f.vm.stateManager.putAccount(relayer,createAccount({nonce:BigInt(submitted.nonce),balance:2000000000000n}));
+   await f.vm.stateManager.putAccount(relayer,createAccount({nonce:BigInt(submitted.nonce),balance:openingEth}));
    const execute=(vm,timestamp)=>runTx(vm,{tx:createTxFromRLP(hexToBytes(request.params[0]),{common:vm.common}),
     block:createBlock({header:{number:10n,timestamp,gasLimit:30000000n,baseFeePerGas:100000n}},{common:vm.common})});
    const expired=await execute(await f.vm.shallowCopy(),BigInt(draft.validUntil)+1n);
    assert.notEqual(expired.execResult.exceptionError,undefined);
-   const completed=await execute(f.vm,BigInt(Math.floor(Date.now()/1000)));
+   const includedAt=BigInt(Math.floor(Date.now()/1000));
+   const completed=await execute(f.vm,includedAt);
    f.ok(completed);
    const events=f.logs(completed,f.entry).filter(event=>event.name==='UserOperationEvent');
    assert.equal(events.length,1);
@@ -249,8 +255,9 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    assert.equal((await f.read(f.currency,'balanceOf',[input.operation.sender]))[0],9n);
    assert.equal((await f.read(f.currency,'balanceOf',[input.quoteInput.input.recipient]))[0],1n);
    assert.equal((await f.read(f.paymaster,'usedReservations',[permit.permit.reservationId]))[0],true);
-   assert.equal((await f.read(f.entry,'balanceOf',[f.paymaster.address]))[0],2000000000000n-event.args.actualGasCost);
+   assert.equal((await f.read(f.entry,'balanceOf',[f.paymaster.address]))[0],openingEth-event.args.actualGasCost);
    assert.equal(await f.balance(input.operation.sender),0n);
+   execution={includedAt,completed,entryPointDebit:event.args.actualGasCost};
    return {jsonrpc:'2.0',id:1,result:submitted.hash};
   };
   await assert.rejects(rehearseCompanyBaseBundleBroadcast({...transportInput,archiveBytes:Buffer.from('{}')},{claim,exchange}),/independently pinned archive/);
@@ -317,6 +324,57 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   await assert.rejects(observe({},{receiptStatus:'0x0'}),/disagree on the finalized outcome/);
   await assert.rejects(observe({},{transaction:{...tx,nonce:'0x0'}}),/differs from the committed target/);
   await assert.rejects(observe({},{transaction:{...tx,input:tx.input.slice(0,-2)+'ff'}}),/calldata differs/);
+
+  // Receipt logs and L2 execution come from the exact VM transaction. Base-only fees and anchors are fixtures.
+  const l1Fee=17_000_000_000n;
+  const logs=execution.completed.execResult.logs.map(([emitter,topics,data],index)=>({address:bytesToHex(emitter),
+   topics:topics.map(bytesToHex),data:bytesToHex(data),logIndex:hex(index),blockHash:header.hash,blockNumber:header.number,
+   transactionHash:target.transactionHash,removed:false}));
+  const finalLog=logs.find(log=>log.address===entryPoint&&log.topics[0]===userOperationEventTopic);
+  assert.ok(finalLog);
+  const {totalGasSpent,amountSpent}=execution.completed;
+  assert.equal(amountSpent,totalGasSpent*200_000n);
+  const settlementReader=(sourceId,l1=l1Fee)=>new HttpsBaseTreasuryReader(
+   {sourceId,endpoint:'https://'+sourceId+'.example'},{sender:target.relayer,transactionHash:target.transactionHash},async(_url,request)=>{
+    const {method,params}=JSON.parse(request.body);
+    const registered={eth_chainId:'0x2105',eth_getTransactionByHash:tx,
+     eth_getBlockByNumber:{...header,timestamp:hex(execution.includedAt)},
+     eth_getTransactionReceipt:{status:'0x1',transactionHash:target.transactionHash,blockHash:header.hash,blockNumber:header.number,
+      type:'0x2',to:entryPoint,from:target.relayer,logs,gasUsed:hex(totalGasSpent),effectiveGasPrice:hex(amountSpent/totalGasSpent),
+      l1Fee:hex(l1),operatorFee:'0x0'},eth_call:'0x'+'0'.repeat(64)};
+    if(method==='eth_call')assert.deepEqual(params,[{to:'0x420000000000000000000000000000000000000f',
+     data:'0x275aedd2'+totalGasSpent.toString(16).padStart(64,'0')},{blockHash:header.hash,requireCanonical:true}]);
+    assert.ok(Object.hasOwn(registered,method));
+    return Response.json({jsonrpc:'2.0',id:1,result:registered[method]});
+   });
+  const {walletActionDigest,feeBasisDigest}=quoteBaseWalletAction(input.quoteInput);
+  const settlementInput={quote,operationId:draft.operationId,relayerAddress:target.relayer,
+   walletActionDigest,feeBasisDigest,bundleCalldataSha256:target.calldataSha256,
+   operation:{chainId:'8453',entryPointAddress:entryPoint,accountAddress:input.operation.sender,
+    paymasterAddress:vmFixture.paymaster.address,userOperationHash:draft.userOperationHash,nonce:input.operation.nonce,
+    transactionHash:target.transactionHash,logIndex:BigInt(finalLog.logIndex).toString()}};
+  const settle=(secondL1=l1Fee,payload=draft.signedEnvelopeDigest)=>controls.rehearseCompanyBaseGasReceipt(
+   settlementReader('settlement-a'),settlementReader('settlement-b',secondL1),settlementInput,evidence,payload);
+  const held=(await ledger.verify()).head;
+  await assert.rejects(settle(l1Fee+1n),/providers disagree on finalized outer fees/);
+  await assert.rejects(settle(l1Fee,'f'.repeat(64)),/exact staged relayer transaction/);
+  assert.deepEqual((await ledger.verify()).head,held);
+  const [closed,replayed]=await Promise.all([settle(),settle()]);
+  assert.equal(closed.status,'DISPOSABLE_COMPANY_BASE_GAS_SETTLED');
+  assert.deepEqual(closed,replayed);
+  assert.equal(closed.treasury.entryPointDecreaseWei,String(execution.entryPointDebit));
+  assert.equal(closed.treasury.relayerNetworkExpenseWei,String(amountSpent+l1Fee));
+  const settledCharge=(amountSpent+l1Fee)*3n/1_000_000_000n;
+  assert.equal(closed.closure.chargeUnits,String(settledCharge));
+  assert.equal(closed.closure.refundUnits,String(BigInt(quote.maximumPaymentUnits)-settledCharge));
+  const accounts=gasAccounts(quote),balances=await ledger.balances();
+  const balance=accountId=>BigInt(balances.find(row=>row.id===accountId).units);
+  assert.equal(balance(accounts.ethHeld),0n);
+  assert.equal(balance(accounts.ethAvailable),await vmFixture.read(vmFixture.entry,'balanceOf',[vmFixture.paymaster.address]).then(([units])=>units));
+  assert.equal(balance(relayerAccount),(await vmFixture.balance(target.relayer))-l1Fee);
+  assert.equal(balance(accounts.prepaid),10000n-settledCharge);
+  for(const table of ['costs','closures','local_company_bundle_receipts'])
+   assert.equal((await pool.query('SELECT count(*)::int AS n FROM orio_gas.'+table)).rows[0].n,1);
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool){await pool.end();await root.query('DROP DATABASE '+name);await root.query('DROP ROLE IF EXISTS '+runtime);}
