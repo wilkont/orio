@@ -11,6 +11,7 @@ import type { GasCost, GasQuote } from '../src/gas-policy.ts';
 import { fixture as baseFeeInput,packCompanyRevertBundle,source as baseFeeSource } from './fixtures/base-final-fee.ts';
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 import { bindCompanyBaseBundleQuote } from '../src/base-company-bundle-fees.ts';
+import { companyBundleSigningApprovalBytes } from '../src/company-bundle-signing-approval.ts';
 import { chainObject } from '../src/chain-evidence.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
@@ -177,7 +178,8 @@ test({
  'outer-revert':'late reverted company transaction refunds once using the pinned post-expiry nonce and charges relayer ETH only',
 }[scenario],async()=>fixture(async(pool,ledger,controls)=>{
  for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql',
-  '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql','034_base_company_bundle_local_liquidity.sql'])
+  '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql','034_base_company_bundle_local_liquidity.sql',
+  '035_base_company_bundle_local_signing_claim.sql'])
   await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
  const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
@@ -272,6 +274,33 @@ test({
  const refreshed=packLiquidity(baseBinding,draft,{}, {blockHash:'0x'+'7'.repeat(64)});
  assert.equal((await stage(refreshed)).liquidityEvidenceDigest,refreshed.evidenceDigest);
  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_company_bundle_liquidity')).rows[0].n,'2');
+ await assert.rejects(submit(),/consumed signing claim/);
+ const authority=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(authority.publicKey.export({format:'pem',type:'spki'}));
+ const keyArn='arn:aws:kms:us-east-1:720232346199:key/00000000-0000-4000-8000-000000000001';
+ const trust={publicKeyPem,expectedPublicKeySha256:digestBytes(publicKeyPem),expectedPackageSha256:evidence,
+  expectedKeyArn:keyArn,expectedRelayer:input.relayerAddress};
+ const approval=(overrides:Record<string,unknown>={})=>{
+  const now=Date.now();
+  const body={transactionId:q.transactionId,quoteDigest:q.digest,draftSha256:draft.draftSha256,
+   liquidityEvidenceDigest:liquidity.evidenceDigest,signingDigest:baseBinding.signingDigest,relayer:input.relayerAddress,keyArn,
+   packageSha256:evidence,issuedAt:now,expiresAt:Math.min(now+3000,staged[0]!.liquidityExpiresAt),...overrides};
+  return {...body,signature:sign(null,companyBundleSigningApprovalBytes(body),authority.privateKey).toString('base64')};
+ };
+ await assert.rejects(controls.claimCompanyBundleSigningRehearsal(approval({signingDigest:'0x'+'f'.repeat(64)}),trust),
+  /lacks the exact open draft/);
+ await assert.rejects(controls.claimCompanyBundleSigningRehearsal(approval({packageSha256:'7'.repeat(64)}),trust),
+  /Untrusted or expired/);
+ await assert.rejects(controls.claimCompanyBundleSigningRehearsal(approval({expiresAt:staged[0]!.liquidityExpiresAt+100}),trust),
+  /outside the staged liquidity window/);
+ const detached=approval();
+ const claims=await Promise.allSettled([detached,detached].map(item=>controls.claimCompanyBundleSigningRehearsal(item,trust)));
+ const one=claims.filter(row=>row.status==='fulfilled'),rejected=claims.find(row=>row.status==='rejected');
+ assert.equal(one.length,1);
+ assert.match(String(rejected?.reason),/already consumed/);
+ assert.equal(one[0]!.value.status,'LOCAL_COMPANY_BUNDLE_SIGNING_CLAIM_CONSUMED');
+ assert.equal(one[0]!.value.signingAuthorized,false);
+ await assert.rejects(controls.claimCompanyBundleSigningRehearsal(approval({liquidityEvidenceDigest:refreshed.evidenceDigest}),trust),
+  /already consumed/);
  await assert.rejects(pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES ($1,$2,$3,$4,$4,$4,$5,now())',
   [q.transactionId,input.relayerAddress,'29',evidence,baseBinding.signingDigest]),/local_base_relayer_nonce_claims_pkey/);
  await assert.rejects(submit({},'6'.repeat(64)),/submission digest/);

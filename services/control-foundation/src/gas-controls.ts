@@ -7,6 +7,8 @@ import { observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } fro
 import { createHash } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
 import { readCompanyBundleDraft,readCompanyBundleLiquidity,readCompanyBundleSubmission } from './company-bundle-archive.ts';
+import { verifyCompanyBundleSigningApproval } from './company-bundle-signing-approval.ts';
+import type { CompanyBundleSigningApproval,CompanyBundleSigningTrust } from './company-bundle-signing-approval.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -465,6 +467,42 @@ export class GasControls {
     });
   }
 
+  /** Consume one exact detached approval in the local rehearsal. Never calls KMS. */
+  async claimCompanyBundleSigningRehearsal(input:CompanyBundleSigningApproval,trustInput:CompanyBundleSigningTrust){
+    const db=this.companySubmissionDatabase(),approval=structuredClone(input);
+    const trust={...trustInput,publicKeyPem:Buffer.from(trustInput.publicKeyPem)};
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected company signing rehearsal database identity');
+      const id=approval.transactionId,{quote}=await this.locked(client,id);
+      const stage=(await client.query(`
+        SELECT p.binding,p.draft_sha256,l.observed_at,l.expires_at
+        FROM orio_gas.local_company_bundle_preparations p
+        JOIN orio_gas.local_company_bundle_liquidity l USING(transaction_id)
+        WHERE p.transaction_id=$1 AND l.evidence_digest=$2`,[id,approval.liquidityEvidenceDigest])).rows[0];
+      if(!stage||stage.draft_sha256!==approval.draftSha256||stage.binding.signingDigest!==approval.signingDigest||
+        stage.binding.relayer!==approval.relayer||quote.chainId!=='8453'||quote.digest!==approval.quoteDigest||
+        await this.closure(client,id))throw Error('Company signing approval lacks the exact open draft and liquidity evidence');
+      const now=await this.now(client),milliseconds=Date.parse(now);
+      const approvalDigest=verifyCompanyBundleSigningApproval(approval,trust,milliseconds);
+      validateGasQuote(quote,now);
+      if(!(stage.observed_at instanceof Date)||!(stage.expires_at instanceof Date)||
+        stage.observed_at.getTime()>approval.issuedAt||stage.expires_at.getTime()<approval.expiresAt||
+        BigInt(approval.expiresAt)>gasUnits(stage.binding.validUntil)*1000n)
+        throw Error('Company signing approval is outside the staged liquidity window');
+      const claimed=(await client.query(`
+        INSERT INTO orio_gas.local_company_bundle_signing_claims(
+          transaction_id,liquidity_evidence_digest,signing_digest,approval_digest,key_arn,package_sha256,claimed_at,expires_at)
+        SELECT $1,$2,$3,$4,$5,$6,clock_timestamp(),$7::timestamptz WHERE clock_timestamp()<$7::timestamptz
+        ON CONFLICT DO NOTHING RETURNING claimed_at`,[id,approval.liquidityEvidenceDigest,approval.signingDigest,
+        approvalDigest,approval.keyArn,approval.packageSha256,new Date(approval.expiresAt)])).rows[0];
+      if(!claimed)throw Error('Company signing claim is already consumed or expired');
+      return {status:'LOCAL_COMPANY_BUNDLE_SIGNING_CLAIM_CONSUMED' as const,transactionId:id,approvalDigest,
+        liquidityEvidenceDigest:approval.liquidityEvidenceDigest,signingDigest:approval.signingDigest,expiresAt:approval.expiresAt,
+        claimedAt:(claimed.claimed_at as Date).toISOString(),signingAuthorized:false,broadcastAuthorized:false};
+    });
+  }
+
   /** The trusted stager independently pins output from the native signature verifier. */
   async recordCompanyBundleSubmissionRehearsal(bytes:Buffer,expectedReportSha256:string,expectedArchiveSha256:string){
     const db=this.companySubmissionDatabase(),proof=readCompanyBundleSubmission(bytes,expectedReportSha256,expectedArchiveSha256);
@@ -472,10 +510,11 @@ export class GasControls {
     return this.transaction(async client=>{
       const quote=await this.lockCompanySubmission(client,db,b);
       const staged=(await client.query(`
-        SELECT p.* FROM orio_gas.local_company_bundle_preparations p WHERE p.transaction_id=$1
-          AND EXISTS (SELECT 1 FROM orio_gas.local_company_bundle_liquidity l WHERE l.transaction_id=p.transaction_id)`,[id])).rows[0];
+        SELECT p.*,c.signing_digest FROM orio_gas.local_company_bundle_preparations p
+        JOIN orio_gas.local_company_bundle_signing_claims c USING(transaction_id) WHERE p.transaction_id=$1`,[id])).rows[0];
       if(staged?.draft_sha256!==proof.draftSha256||staged.preparation_digest!==proof.preparationDigest||
-        gasDigest(staged.binding)!==gasDigest(b))throw Error('Signed company bundle lacks the exact staged nonce preparation');
+        staged.signing_digest!==proof.signingDigest||gasDigest(staged.binding)!==gasDigest(b))
+        throw Error('Signed company bundle lacks the exact staged nonce preparation and consumed signing claim');
       const previous=(await client.query(`
         SELECT p.*,s.native_hash FROM orio_gas.local_company_bundle_submission_proofs p
         JOIN orio_gas.local_company_bundle_submissions s USING(transaction_id) WHERE p.transaction_id=$1`,[id])).rows[0];
