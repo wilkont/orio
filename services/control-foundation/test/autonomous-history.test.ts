@@ -17,6 +17,17 @@ test('history coverage stops skipped transfers, disagreement, duplicated positio
  await assert.rejects(verifyAutonomousCoverage(reader('a',[{...cp,address:c.master}]),reader('b',[cp]),c,cursor,target,['2']));
  await verifyAutonomousCoverage(reader('a',[cp]),reader('b',[cp]),c,cursor,target,['2']);
 });
+test('an activation-block cursor cannot skip a later event in the same block',async()=>{
+ const base={...c,chainId:'8453' as const};
+ const cutover={block_number:'5',log_index:'3'};
+ const before=event(5,2,1),firstPurchase=event(5,7,2),later=event(6,2,3);
+ const sourceLogs=[before,firstPurchase,later];
+ const peers=[reader('first',sourceLogs),reader('second',sourceLogs)] as const;
+ const next={blockNumber:'5',logIndex:'7',transactionHash:hash(2),blockHash:hash(5)};
+ await verifyAutonomousCoverage(reader('first',sourceLogs.slice(0,2)),reader('second',sourceLogs.slice(0,2)),base,cutover,next,['7']);
+ await assert.rejects(verifyAutonomousCoverage(...peers,base,cutover,
+  {blockNumber:'6',logIndex:'2',transactionHash:hash(3),blockHash:hash(6)},['2']),/Missing preceding autonomous event/);
+});
 test('empty catch-up requires an actually empty interval and range limits cannot be silently bypassed',async()=>{
  await verifyAutonomousCoverage(reader('a',[]),reader('b',[]),c,cursor,target,null);
  await assert.rejects(verifyAutonomousCoverage(reader('a',[event(2,2,2)]),reader('b',[event(2,2,2)]),c,cursor,target,null),/Missing preceding/);
