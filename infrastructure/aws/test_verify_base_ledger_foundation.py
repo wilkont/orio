@@ -126,7 +126,64 @@ def restore_readback_fixture():
     return source, clone, db, receipt["templateSha256"]
 
 
+def restore_teardown_fixture():
+    source, clone, db, pin = restore_readback_fixture()
+
+    def readback(service, operation, *args):
+        key = (service, operation, *args)
+        return clone[key] if key in clone else source[(service, operation)]
+
+    receipt = FOUNDATION.verify_foundation_restore(STACK, RESTORE_STACK, SNAPSHOT, RUN_ID, pin, readback)
+    body = json.dumps(receipt).encode()
+    delete_stack = ("cloudformation", "describe-stacks", "--stack-name", RESTORE_STACK)
+    delete_rows = ("cloudformation", "list-stack-resources", "--stack-name", RESTORE_STACK)
+    clone[delete_stack]["Stacks"][0]["StackStatus"] = "DELETE_COMPLETE"
+    for row in clone[delete_rows]["StackResourceSummaries"]:
+        row["ResourceStatus"] = "DELETE_COMPLETE"
+    fixture = {
+        ("sts", "get-caller-identity"): {"Account": ACCOUNT}, delete_stack: clone[delete_stack], delete_rows: clone[delete_rows],
+        ("rds", "describe-db-instances", "--db-instance-identifier", DATABASE): source[("rds", "describe-db-instances")],
+    }
+    for service, operation, selector, key in (
+        ("rds", "describe-db-instances", f"Name=dbi-resource-id,Values={db['DbiResourceId']}", "DBInstances"),
+        ("rds", "describe-db-instances", f"Name=db-instance-id,Values={CLONE}", "DBInstances"),
+        ("rds", "describe-db-snapshots", f"Name=dbi-resource-id,Values={db['DbiResourceId']}", "DBSnapshots"),
+        ("rds", "describe-db-snapshots", f"Name=db-snapshot-id,Values={SNAPSHOT_ID}", "DBSnapshots"),
+        ("rds", "describe-db-instance-automated-backups", f"Name=dbi-resource-id,Values={db['DbiResourceId']}", "DBInstanceAutomatedBackups"),
+        ("ec2", "describe-security-groups", f"Name=group-id,Values={RESTORE_GROUP}", "SecurityGroups"),
+        ("ec2", "describe-network-interfaces", f"Name=group-id,Values={RESTORE_GROUP}", "NetworkInterfaces"),
+    ):
+        fixture[(service, operation, "--filters", selector, "--no-paginate")] = {key: []}
+    return body, fixture
+
+
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_teardown_checks_stack_and_physical_absence_and_source_availability(self):
+        body, fixture = restore_teardown_fixture()
+        report = FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(),
+                                                               lambda *args: fixture.pop(args))
+        self.assertEqual(fixture, {})
+        self.assertTrue(report["checkpointDeleted"] and report["originalInstanceAvailable"])
+        self.assertFalse(report["financialExecutionEnabled"])
+        self.assertEqual(report["restoreStackArn"], RESTORE_STACK)
+
+    def test_teardown_rejects_each_leftover_partial_read_and_replaced_source(self):
+        body, shape = restore_teardown_fixture()
+        for key, page in shape.items():
+            if "--filters" not in key:
+                continue
+            for changed in ({next(iter(page)): ["present"]}, {**page, "Marker": "more"}):
+                fixture = {**shape, key: changed}
+                with self.subTest(key=key, changed=changed), self.assertRaisesRegex(ValueError, "may still exist"):
+                    FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(), lambda *args: fixture[args])
+        _, fixture = restore_teardown_fixture()
+        fixture[("rds", "describe-db-instances", "--db-instance-identifier", DATABASE)]["DBInstances"][0]["DbiResourceId"] = "db-REPLACEMENT"
+        with self.assertRaisesRegex(ValueError, "Original private ledger"):
+            FOUNDATION.verify_foundation_restore_teardown(STACK, body, sha256(body).hexdigest(), lambda *args: fixture[args])
+        with self.assertRaisesRegex(ValueError, "independently pinned"):
+            FOUNDATION.verify_foundation_restore_teardown(STACK, body + b"\n", sha256(body).hexdigest(),
+                                                          lambda *_: self.fail("Unexpected AWS access"))
+
     def test_restore_readback_pins_exact_physical_clone_and_keeps_integrity_pending(self):
         source, clone, _, pin = restore_readback_fixture()
 

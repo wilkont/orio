@@ -293,6 +293,57 @@ def verify_foundation_restore(stack_arn, restore_stack_arn, snapshot_arn, run_id
             "deploymentExecuted": True, "closedIngress": True, "tlsRequired": True, "ledgerIntegrityVerified": False}
 
 
+def verify_foundation_restore_teardown(stack_arn, receipt_bytes, receipt_sha256, aws=aws_read):
+    require(len(receipt_bytes) <= 8192 and sha256(receipt_bytes).hexdigest() == receipt_sha256,
+            "Expected the independently pinned physical restore receipt")
+    receipt = json.loads(receipt_bytes)
+    require(isinstance(receipt, dict) and receipt.get("status") == "PRIVATE_BASE_LEDGER_RESTORE_OBSERVED"
+            and receipt.get("sourceStackArn") == stack_arn and re.fullmatch(rf"{CF_PREFIX}:stack/{STACK}/{UUID}", stack_arn)
+            and receipt.get("deploymentExecuted") is True and receipt.get("financialExecutionEnabled") is False,
+            "Restore receipt does not identify the verified source and disposable deployment")
+    clone = receipt["cloneIdentifier"]
+    clone_id = receipt["cloneResourceId"]
+    source_id = receipt["sourceResourceId"]
+    group = receipt["cloneSecurityGroupId"]
+    restore_arn = receipt["restoreStackArn"]
+    match = re.fullmatch(r"orio-base-ledger-restore-([a-f0-9]{12})", clone)
+    require(match and re.fullmatch(rf"{CF_PREFIX}:stack/{clone}/{UUID}", restore_arn)
+            and clone_id != source_id and all(re.fullmatch(r"db-[A-Z0-9]{8,64}", value) for value in (clone_id, source_id))
+            and re.fullmatch(r"sg-(?:[0-9a-f]{8}|[0-9a-f]{17})", group), "Invalid physical teardown identities")
+    checkpoint = "orio-base-ledger-checkpoint-" + match.group(1)
+    require(receipt["snapshotArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:snapshot:{checkpoint}", "Unexpected teardown checkpoint")
+    require(aws("sts", "get-caller-identity")["Account"] == ACCOUNT, "Unexpected AWS account")
+    stacks = aws("cloudformation", "describe-stacks", "--stack-name", restore_arn)["Stacks"]
+    require(len(stacks) == 1 and stacks[0]["StackId"] == restore_arn and stacks[0]["StackStatus"] == "DELETE_COMPLETE",
+            "Disposable restore stack is still present or deletion is unverified")
+    rows = aws("cloudformation", "list-stack-resources", "--stack-name", restore_arn)["StackResourceSummaries"]
+    expected = {"RestoreDatabase": ("AWS::RDS::DBInstance", clone), "RestoreGroup": ("AWS::EC2::SecurityGroup", group)}
+    require(len(rows) == 2 and {row["LogicalResourceId"]: (row["ResourceType"], row["PhysicalResourceId"]) for row in rows} == expected
+            and all(row["ResourceStatus"] == "DELETE_COMPLETE" for row in rows), "Physical restore stack deletions did not match")
+
+    for service, operation, selector, field, reason in (
+        ("rds", "describe-db-instances", f"Name=dbi-resource-id,Values={clone_id}", "DBInstances", "restored database"),
+        ("rds", "describe-db-instances", f"Name=db-instance-id,Values={clone}", "DBInstances", "restore identifier"),
+        ("rds", "describe-db-snapshots", f"Name=dbi-resource-id,Values={clone_id}", "DBSnapshots", "restore snapshot"),
+        ("rds", "describe-db-snapshots", f"Name=db-snapshot-id,Values={checkpoint}", "DBSnapshots", "test checkpoint"),
+        ("rds", "describe-db-instance-automated-backups", f"Name=dbi-resource-id,Values={clone_id}", "DBInstanceAutomatedBackups", "restore backup"),
+        ("ec2", "describe-security-groups", f"Name=group-id,Values={group}", "SecurityGroups", "restore security group"),
+        ("ec2", "describe-network-interfaces", f"Name=group-id,Values={group}", "NetworkInterfaces", "restore network interface"),
+    ):
+        result = aws(service, operation, "--filters", selector, "--no-paginate")
+        require(result[field] == [] and not result.get("NextToken") and not result.get("Marker"),
+                f"The {reason} may still exist")
+    sources = aws("rds", "describe-db-instances", "--db-instance-identifier", DATABASE)["DBInstances"]
+    require(len(sources) == 1 and sources[0]["DbiResourceId"] == source_id
+            and sources[0]["DBInstanceArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:db:{DATABASE}"
+            and sources[0]["DBInstanceStatus"] == "available" and sources[0]["StorageEncrypted"] is True
+            and sources[0]["PubliclyAccessible"] is False, "Original private ledger instance is not verified available")
+    return {"status": "PRIVATE_BASE_LEDGER_RESTORE_TEARDOWN_VERIFIED", "observedAt": datetime.now(timezone.utc).isoformat(),
+            "sourceStackArn": stack_arn, "restoreStackArn": restore_arn, "sourceResourceId": source_id,
+            "cloneResourceId": clone_id, "restoreReceiptSha256": receipt_sha256, "checkpointDeleted": True,
+            "originalInstanceAvailable": True, "financialExecutionEnabled": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stack_arn")
@@ -303,6 +354,8 @@ def main():
                        help="Prepare an isolated restore template from an existing verified checkpoint")
     modes.add_argument("--verify-restore", nargs=4, metavar=("RESTORE_STACK_ARN", "CHECKPOINT_ARN", "RUN_ID", "TEMPLATE_SHA256"),
                        help="Verify an already restored, isolated instance without opening a database session")
+    modes.add_argument("--verify-restore-teardown", nargs=2, metavar=("RESTORE_RECEIPT", "RECEIPT_SHA256"),
+                       help="Read back completed teardown for the exact previously inspected restore")
     args = parser.parse_args()
     try:
         if args.prepare_restore:
@@ -314,6 +367,10 @@ def main():
             result = verify_foundation_change_set(args.stack_arn, *args.review_change_set)
         elif args.verify_restore:
             result = verify_foundation_restore(args.stack_arn, *args.verify_restore)
+        elif args.verify_restore_teardown:
+            receipt_path, receipt_sha256 = args.verify_restore_teardown
+            with Path(receipt_path).open("rb") as receipt:
+                result = verify_foundation_restore_teardown(args.stack_arn, receipt.read(8193), receipt_sha256)
         else:
             result = verify_foundation(args.stack_arn)
         print(json.dumps(result))
