@@ -6,7 +6,7 @@ import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
 import { observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
 import { createHash } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
-import { readCompanyBundleDraft,readCompanyBundleSubmission } from './company-bundle-archive.ts';
+import { readCompanyBundleDraft,readCompanyBundleLiquidity,readCompanyBundleSubmission } from './company-bundle-archive.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -416,30 +416,52 @@ export class GasControls {
     return quote;
   }
 
-  /** Record the trusted draft's digests and fence its native nonce in a disposable database. */
-  async stageCompanyBundleRehearsal(bytes:Buffer,expectedDraftSha256:string){
+  /** Record the trusted draft and live funding evidence when fencing its native nonce. */
+  async stageCompanyBundleRehearsal(bytes:Buffer,expectedDraftSha256:string,liquidityBytes:Buffer,expectedLiquiditySha256:string){
     const db=this.companySubmissionDatabase(),draft=readCompanyBundleDraft(bytes,expectedDraftSha256);
     const b=draft.binding,id=b.transactionId;
+    const liquidity=readCompanyBundleLiquidity(liquidityBytes,expectedLiquiditySha256);
+    if(liquidity.transactionId!==id||liquidity.quoteDigest!==b.quoteDigest||liquidity.preparationDigest!==draft.preparationDigest||
+      liquidity.signingDigest!==b.signingDigest||liquidity.relayer!==b.relayer||liquidity.relayerNonce!==b.relayerNonce||
+      liquidity.unsignedBytes!==BigInt(draft.unsignedBytes))
+      throw Error('Company liquidity evidence differs from the exact signing draft');
     return this.transaction(async client=>{
       const quote=await this.lockCompanySubmission(client,db,b);
+      const planned=quote.operations[0]!,maxFee=gasUnits(planned.maxFeePerGasWei),l1=gasUnits(planned.l1DataFeeCapWei),
+        operator=gasUnits(planned.otherNetworkFeeCapWei);
+      if(liquidity.outerGasLimit>gasUnits(planned.executionGasLimit)||liquidity.baseFee>maxFee||liquidity.l1Fee>l1||
+        liquidity.operatorFee>operator||liquidity.required!==liquidity.outerGasLimit*maxFee+l1+operator||
+        liquidity.expiresAt>Date.parse(quote.expiresAt)||BigInt(liquidity.expiresAt)>gasUnits(b.validUntil)*1000n||
+        BigInt(liquidity.observedAt)<gasUnits(b.validAfter)*1000n)
+        throw Error('Company liquidity evidence exceeds the committed quote');
       const previous=(await client.query('SELECT * FROM orio_gas.local_company_bundle_preparations WHERE transaction_id=$1',[id])).rows[0];
-      if(previous){
-        if(previous.draft_sha256!==draft.draftSha256||previous.preparation_digest!==draft.preparationDigest||
-          gasDigest(previous.binding)!==gasDigest(b))throw Error('Conflicting company nonce preparation');
+      if(previous&&(previous.draft_sha256!==draft.draftSha256||previous.preparation_digest!==draft.preparationDigest||
+        gasDigest(previous.binding)!==gasDigest(b)))throw Error('Conflicting company nonce preparation');
+      const retained=(await client.query('SELECT report_sha256 FROM orio_gas.local_company_bundle_liquidity WHERE transaction_id=$1 AND evidence_digest=$2',
+        [id,liquidity.evidenceDigest])).rows[0];
+      if(retained){
+        if(!previous||retained.report_sha256!==liquidity.reportSha256)throw Error('Conflicting pinned company liquidity report');
       }else{
         const now=await this.now(client);
         validateGasQuote(quote,now);
+        if(Date.parse(now)<liquidity.observedAt||Date.parse(now)>=liquidity.expiresAt)
+          throw Error('Company liquidity proof expired before staging');
         const seconds=BigInt(Math.floor(Date.parse(now)/1000));
         if(seconds<=gasUnits(b.validAfter)||seconds>=gasUnits(b.validUntil))throw Error('Company permit is outside its signing window');
         if(await this.closure(client,id))throw Error('Company gas hold is already closed');
-        const claim=await client.query(`INSERT INTO orio_gas.local_base_relayer_nonce_claims
-          VALUES($1,$2,$3,'COMPANY_BUNDLE') ON CONFLICT DO NOTHING`,[b.relayer,b.relayerNonce,id]);
-        if(claim.rowCount!==1)throw Error('Company relayer nonce is already reserved');
-        await client.query('INSERT INTO orio_gas.local_company_bundle_preparations VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)',
-          [id,b.operationId,b.relayer,b.relayerNonce,draft.draftSha256,draft.preparationDigest,JSON.stringify(b)]);
+        if(!previous){
+          const claim=await client.query(`INSERT INTO orio_gas.local_base_relayer_nonce_claims
+            VALUES($1,$2,$3,'COMPANY_BUNDLE') ON CONFLICT DO NOTHING`,[b.relayer,b.relayerNonce,id]);
+          if(claim.rowCount!==1)throw Error('Company relayer nonce is already reserved');
+          await client.query('INSERT INTO orio_gas.local_company_bundle_preparations VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)',
+            [id,b.operationId,b.relayer,b.relayerNonce,draft.draftSha256,draft.preparationDigest,JSON.stringify(b)]);
+        }
+        await client.query('INSERT INTO orio_gas.local_company_bundle_liquidity VALUES($1,$2,$3,$4,$5)',
+          [id,liquidity.evidenceDigest,liquidity.reportSha256,new Date(liquidity.observedAt),new Date(liquidity.expiresAt)]);
       }
       return {status:'LOCAL_COMPANY_BUNDLE_PREPARATION_RECORDED' as const,transactionId:id,relayer:b.relayer,
-        relayerNonce:b.relayerNonce,draftSha256:draft.draftSha256,signingDigest:b.signingDigest,signingAuthorized:false};
+        relayerNonce:b.relayerNonce,draftSha256:draft.draftSha256,signingDigest:b.signingDigest,
+        liquidityEvidenceDigest:liquidity.evidenceDigest,liquidityExpiresAt:liquidity.expiresAt,signingAuthorized:false};
     });
   }
 
@@ -449,7 +471,9 @@ export class GasControls {
     const b=proof.binding,id=b.transactionId;
     return this.transaction(async client=>{
       const quote=await this.lockCompanySubmission(client,db,b);
-      const staged=(await client.query('SELECT * FROM orio_gas.local_company_bundle_preparations WHERE transaction_id=$1',[id])).rows[0];
+      const staged=(await client.query(`
+        SELECT p.* FROM orio_gas.local_company_bundle_preparations p WHERE p.transaction_id=$1
+          AND EXISTS (SELECT 1 FROM orio_gas.local_company_bundle_liquidity l WHERE l.transaction_id=p.transaction_id)`,[id])).rows[0];
       if(staged?.draft_sha256!==proof.draftSha256||staged.preparation_digest!==proof.preparationDigest||
         gasDigest(staged.binding)!==gasDigest(b))throw Error('Signed company bundle lacks the exact staged nonce preparation');
       const previous=(await client.query(`

@@ -177,7 +177,7 @@ test({
  'outer-revert':'late reverted company transaction refunds once using the pinned post-expiry nonce and charges relayer ETH only',
 }[scenario],async()=>fixture(async(pool,ledger,controls)=>{
  for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql',
-  '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql'])
+  '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql','034_base_company_bundle_local_liquidity.sql'])
   await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
  const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
@@ -234,6 +234,22 @@ test({
   return {bytes,preparationDigest,draftSha256:digestBytes(bytes)};
  };
  const draft=packDraft();
+ const packLiquidity=(binding=baseBinding,prepared=draft,overrides:Record<string,unknown>={},feeOverrides:Record<string,unknown>={})=>{
+  const now=Date.now(),observedAt=typeof overrides.observedAt==='number'?overrides.observedAt:now-10;
+  const facts={transactionId:binding.transactionId,quoteDigest:binding.quoteDigest,preparationDigest:prepared.preparationDigest,
+   signingDigest:binding.signingDigest,relayer:binding.relayer,relayerNonce:binding.relayerNonce,
+   requiredNativeWei:'2340',observedNativeWei:'10000',observedAt,expiresAt:Math.min(Date.parse(q.expiresAt),observedAt+10_000),
+   fee:{chainId:'8453',status:'UNFINALIZED_PRICE_ESTIMATE_ONLY',oracle:'0x420000000000000000000000000000000000000f',
+    sources:['provider-a','provider-b'],blockNumber:'10',blockHash:'0x'+'5'.repeat(64),blockTimestamp:String(Math.floor(observedAt/1000)),
+    baseFeeWei:'1',l1FeeWei:'100',operatorFeeWei:'20',unsignedBundleBytes:'2',outerGasLimit:'200',...feeOverrides},
+   ...overrides};
+  const evidenceDigest=gasDigest(['ORIO-COMPANY-BUNDLE-LIQUIDITY/v1',facts]);
+  const bytes=Buffer.from(JSON.stringify({...facts,status:'COMPANY_BUNDLE_RELAYER_LIQUIDITY_OBSERVED',evidenceDigest,
+   onChainNonceLocked:false,signingAuthorized:false,broadcastAuthorized:false,submitted:false}));
+  return {bytes,sha256:digestBytes(bytes),evidenceDigest};
+ };
+ const liquidity=packLiquidity();
+ const stage=(observation=liquidity)=>controls.stageCompanyBundleRehearsal(draft.bytes,draft.draftSha256,observation.bytes,observation.sha256);
  const archiveSha256='4'.repeat(64);
  const submit=(changes:Record<string,unknown>={},expectedArchive=archiveSha256)=>{
   const facts={...baseBinding,preparationDigest:draft.preparationDigest,draftSha256:draft.draftSha256,
@@ -243,10 +259,19 @@ test({
   return controls.recordCompanyBundleSubmissionRehearsal(bytes,digestBytes(bytes),expectedArchive);
  };
  await assert.rejects(submit(),/exact staged nonce/);
- await assert.rejects(controls.stageCompanyBundleRehearsal(draft.bytes,'1'.repeat(64)),/Untrusted/);
- const staged=await Promise.all([1,2].map(()=>controls.stageCompanyBundleRehearsal(draft.bytes,draft.draftSha256)));
+ await assert.rejects(controls.stageCompanyBundleRehearsal(draft.bytes,'1'.repeat(64),liquidity.bytes,liquidity.sha256),/Untrusted/);
+ await assert.rejects(stage(packLiquidity(baseBinding,draft,{relayerNonce:'30'})),/exact signing draft/);
+ await assert.rejects(stage(packLiquidity(baseBinding,draft,{}, {l1FeeWei:'301'})),/exceeds the committed quote/);
+ await assert.rejects(stage(packLiquidity(baseBinding,draft,{observedAt:Date.now()-600,expiresAt:Date.now()-100})),
+  /expired before staging/);
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].n,'0');
+ const staged=await Promise.all([stage(),stage()]);
  assert.deepEqual(staged[0],staged[1]);
  assert.equal(staged[0]!.signingAuthorized,false);
+ assert.equal(staged[0]!.liquidityEvidenceDigest,liquidity.evidenceDigest);
+ const refreshed=packLiquidity(baseBinding,draft,{}, {blockHash:'0x'+'7'.repeat(64)});
+ assert.equal((await stage(refreshed)).liquidityEvidenceDigest,refreshed.evidenceDigest);
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_company_bundle_liquidity')).rows[0].n,'2');
  await assert.rejects(pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES ($1,$2,$3,$4,$4,$4,$5,now())',
   [q.transactionId,input.relayerAddress,'29',evidence,baseBinding.signingDigest]),/local_base_relayer_nonce_claims_pkey/);
  await assert.rejects(submit({},'6'.repeat(64)),/submission digest/);
@@ -305,8 +330,8 @@ test({
   await controls.bindExecution(competingQuote.transactionId,input.operationId,competingPrepared,'eip155:8453:userop:'+competingHash.slice(2),signed);
   const competing={...baseBinding,transactionId:competingQuote.transactionId,quoteDigest:competingQuote.digest,userOperationHash:competingHash};
   const attempt=(relayerNonce:string)=>{
-   const other=packDraft({...competing,relayerNonce});
-   return controls.stageCompanyBundleRehearsal(other.bytes,other.draftSha256);
+   const next={...competing,relayerNonce},other=packDraft(next),funding=packLiquidity(next,other);
+   return controls.stageCompanyBundleRehearsal(other.bytes,other.draftSha256,funding.bytes,funding.sha256);
   };
   await assert.rejects(attempt('29'),/nonce is already reserved/);
   for(let count=0;count<2;count++){

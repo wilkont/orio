@@ -41,7 +41,41 @@ export function readCompanyBundleDraft(bytes:Buffer,expected:string){
  if(status!=='UNSIGNED_COMPANY_BASE_BUNDLE_DRAFT'||broadcastAuthorized!==false||submitted!==false||
   gasDigest(['ORIO-COMPANY-BASE-BUNDLE-DRAFT/v1',{...binding,unsignedType2:payload}])!==preparationDigest)
   throw Error('Invalid company bundle preparation digest');
- return {binding,preparationDigest,draftSha256:expected};
+ return {binding,preparationDigest,draftSha256:expected,unsignedBytes:(payload.length-2)/2};
+}
+
+export function readCompanyBundleLiquidity(bytes:Buffer,expected:string){
+ const {status,evidenceDigest,onChainNonceLocked,signingAuthorized,broadcastAuthorized,submitted,...facts}=read(bytes,expected,8192);
+ const {transactionId,quoteDigest,preparationDigest,signingDigest,relayer,relayerNonce,requiredNativeWei,observedNativeWei,
+  fee:feeInput,observedAt,expiresAt}=facts;
+ const fee=chainObject(feeInput);
+ const {chainId,oracle,sources,blockHash,blockNumber,blockTimestamp,baseFeeWei,l1FeeWei,operatorFeeWei,
+  unsignedBundleBytes,outerGasLimit}=fee;
+ const text=(v:unknown)=>identifier(v,/^[\x21-\x7e]{1,180}$/);
+ const number=(v:unknown)=>{
+  if(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)throw Error('Invalid company liquidity observation timestamp');
+  return v;
+ };
+ gasReference(text(transactionId));
+ if(status!=='COMPANY_BUNDLE_RELAYER_LIQUIDITY_OBSERVED'||[onChainNonceLocked,signingAuthorized,broadcastAuthorized,submitted]
+  .some(v=>v!==false)||Object.keys(facts).length!==11||
+  gasDigest(['ORIO-COMPANY-BUNDLE-LIQUIDITY/v1',facts])!==evidenceDigest||
+  fee.status!=='UNFINALIZED_PRICE_ESTIMATE_ONLY'||chainId!=='8453'||oracle!=='0x420000000000000000000000000000000000000f'||
+  !Array.isArray(sources)||sources.length!==2||sources[0]===sources[1]||
+  !sources.every(v=>typeof v==='string'&&v.trim().length>0&&v.length<=180))
+  throw Error('Invalid company liquidity observation');
+ identifier(blockHash,hash);
+ gasUnits(text(blockNumber),true);
+ const start=number(observedAt),end=number(expiresAt),checkpoint=gasUnits(text(blockTimestamp),true)*1000n;
+ const required=gasUnits(text(requiredNativeWei),true),available=gasUnits(text(observedNativeWei),true);
+ if(required>available||BigInt(start)<checkpoint||end<=start||BigInt(end)>checkpoint+15_000n)
+  throw Error('Company liquidity evidence is insufficient or expired');
+ return {transactionId:text(transactionId),quoteDigest:identifier(quoteDigest,digest),
+  preparationDigest:identifier(preparationDigest,digest),signingDigest:identifier(signingDigest,hash),
+  relayer:identifier(relayer,address),relayerNonce:text(relayerNonce),required,available,
+  baseFee:gasUnits(text(baseFeeWei)),l1Fee:gasUnits(text(l1FeeWei),true),operatorFee:gasUnits(text(operatorFeeWei)),
+  unsignedBytes:gasUnits(text(unsignedBundleBytes),true),outerGasLimit:gasUnits(text(outerGasLimit),true),
+  observedAt:start,expiresAt:end,evidenceDigest:identifier(evidenceDigest,digest),reportSha256:expected};
 }
 
 export function readCompanyBundleSubmission(bytes:Buffer,expected:string,expectedArchiveSha256:string){
