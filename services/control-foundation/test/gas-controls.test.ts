@@ -176,7 +176,9 @@ test({
  'user-revert':'finalized company-paid revert releases the full prepayment and posts over-cap expense once',
  'outer-revert':'late reverted company transaction refunds once using the pinned post-expiry nonce and charges relayer ETH only',
 }[scenario],async()=>fixture(async(pool,ledger,controls)=>{
- await pool.query(await readFile(new URL('../pending-migrations/032_base_company_bundle_local_close.sql',import.meta.url),'utf8'));
+ for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql',
+  '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql'])
+  await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
  const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
   input.walletActionDigest,input.feeBasisDigest,input.relayerAddress)},input.quote.estimatedAt);
@@ -219,8 +221,41 @@ test({
  await controls.bindExecution(q.transactionId,input.operationId,prepared,execution,signed);
  const held=(await ledger.verify()).head;
  await assert.rejects(settle(),/exact staged relayer/);
- await pool.query('INSERT INTO orio_gas.local_company_bundle_submissions VALUES($1,$2,$3,$4,$5)',
-  [q.transactionId,input.operationId,operation.transactionHash,input.relayerAddress,bundleCalldataSha256]);
+ const baseBinding={transactionId:q.transactionId,operationId:input.operationId,quoteDigest:q.digest,authorizationDigest:evidence,
+  userOperationHash:operation.userOperationHash,signedEnvelopeDigest:signed,relayer:input.relayerAddress,relayerNonce:'29',
+  entryPoint:operation.entryPointAddress,bundleCalldataSha256,validAfter:String(Math.floor(Date.parse(q.estimatedAt)/1000)),
+  validUntil:String(expiry),signingDigest:'0x'+'7'.repeat(64)};
+ const digestBytes=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+ const packDraft=(binding=baseBinding)=>{
+  const draft={...binding,unsignedType2:'0x02c0'};
+  const preparationDigest=gasDigest(['ORIO-COMPANY-BASE-BUNDLE-DRAFT/v1',draft]);
+  const bytes=Buffer.from(JSON.stringify({...draft,preparationDigest,status:'UNSIGNED_COMPANY_BASE_BUNDLE_DRAFT',
+   broadcastAuthorized:false,submitted:false}));
+  return {bytes,preparationDigest,draftSha256:digestBytes(bytes)};
+ };
+ const draft=packDraft();
+ const archiveSha256='4'.repeat(64);
+ const submit=(changes:Record<string,unknown>={},expectedArchive=archiveSha256)=>{
+  const facts={...baseBinding,preparationDigest:draft.preparationDigest,draftSha256:draft.draftSha256,
+   submissionArchiveSha256:archiveSha256,transactionHash:operation.transactionHash,signedNativePayloadSha256:'5'.repeat(64),...changes};
+  const bytes=Buffer.from(JSON.stringify({...facts,bindingDigest:gasDigest(['ORIO-COMPANY-BASE-BUNDLE-SUBMISSION/v1',facts]),
+   status:'VERIFIED_COMPANY_BASE_BUNDLE_SUBMISSION',recorded:false,broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false}));
+  return controls.recordCompanyBundleSubmissionRehearsal(bytes,digestBytes(bytes),expectedArchive);
+ };
+ await assert.rejects(submit(),/exact staged nonce/);
+ await assert.rejects(controls.stageCompanyBundleRehearsal(draft.bytes,'1'.repeat(64)),/Untrusted/);
+ const staged=await Promise.all([1,2].map(()=>controls.stageCompanyBundleRehearsal(draft.bytes,draft.draftSha256)));
+ assert.deepEqual(staged[0],staged[1]);
+ assert.equal(staged[0]!.signingAuthorized,false);
+ await assert.rejects(pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES ($1,$2,$3,$4,$4,$4,$5,now())',
+  [q.transactionId,input.relayerAddress,'29',evidence,baseBinding.signingDigest]),/local_base_relayer_nonce_claims_pkey/);
+ await assert.rejects(submit({},'6'.repeat(64)),/submission digest/);
+ await assert.rejects(submit({relayerNonce:'30'}),/exact staged nonce/);
+ const recorded=await Promise.all([submit(),submit()]);
+ assert.deepEqual(recorded[0],recorded[1]);
+ assert.equal(recorded[0]!.broadcastAuthorized,false);
+ await assert.rejects(submit({transactionHash:'0x'+'6'.repeat(64)}),/Conflicting verified/);
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].n,'1');
  await assert.rejects(settle({},'e'.repeat(64)),/exact staged relayer/);
  assert.equal((await settle({reverted:true})).status,'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED');
  await assert.rejects(settle({},signed,'COMPANY_PAYS_REVERT'),/requires a finalized UserOperation revert/);
@@ -261,6 +296,25 @@ test({
  await assert.rejects(settle({...observed,debit:1202,l1:101},signed,failurePolicy),/Conflicting company bundle closure/);
  if(companyPaysRevert)await assert.rejects(settle(observed),isOuter?/receipt mismatch/:/Conflicting company bundle closure/);
  assert.deepEqual((await ledger.verify()).head,closed.head);
+ if(scenario==='success'){
+  const competingQuote=quoteGas({...q,transactionId:'competing-company-bundle'},q.estimatedAt);
+  const competingPrepared='eip155:8453:reservation:'+'8'.repeat(64),competingHash='0x'+'3'.repeat(64);
+  await controls.reserve(competingQuote,authorization(competingQuote));
+  await controls.prepare(competingQuote.transactionId,input.operationId,competingPrepared,competingQuote.operations[0]!.callDigest);
+  await controls.prepareProtectedSignature(competingQuote.transactionId,input.operationId,competingPrepared,'0x'+'d'.repeat(64));
+  await controls.bindExecution(competingQuote.transactionId,input.operationId,competingPrepared,'eip155:8453:userop:'+competingHash.slice(2),signed);
+  const competing={...baseBinding,transactionId:competingQuote.transactionId,quoteDigest:competingQuote.digest,userOperationHash:competingHash};
+  const attempt=(relayerNonce:string)=>{
+   const other=packDraft({...competing,relayerNonce});
+   return controls.stageCompanyBundleRehearsal(other.bytes,other.draftSha256);
+  };
+  await assert.rejects(attempt('29'),/nonce is already reserved/);
+  for(let count=0;count<2;count++){
+   await pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES ($1,$2,$3,$4,$4,$4,$5,now()) ON CONFLICT DO NOTHING',
+    [competingQuote.transactionId,input.relayerAddress,'30',evidence,baseBinding.signingDigest]);
+  }
+  await assert.rejects(attempt('30'),/nonce is already reserved/);
+ }
  await assert.rejects(pool.query('TRUNCATE orio_gas.local_company_bundle_receipts'),/append-only/i);
 }));
 }

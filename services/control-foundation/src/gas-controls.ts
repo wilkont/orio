@@ -6,6 +6,7 @@ import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
 import { observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
 import { createHash } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
+import { readCompanyBundleDraft,readCompanyBundleSubmission } from './company-bundle-archive.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -388,6 +389,92 @@ export class GasControls {
     });
   }
 
+  private companySubmissionDatabase(){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Company gas rehearsal requires a disposable local PostgreSQL database');
+    return db;
+  }
+
+  private async lockCompanySubmission(client:PoolClient,db:string,binding:ReturnType<typeof readCompanyBundleDraft>['binding']){
+    const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+    if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected company submission database identity');
+    const {transactionId,operationId,userOperationHash,signedEnvelopeDigest}=binding;
+    const {quote,authorization_digest}=await this.locked(client,transactionId);
+    const execution=(await client.query(`
+      SELECT b.execution_ref,b.signed_payload_digest FROM orio_gas.execution_bindings b
+      JOIN orio_gas.submissions s USING(transaction_id,operation_id)
+      JOIN orio_gas.signing_preparations p ON p.transaction_id=s.transaction_id AND p.operation_id=s.operation_id
+        AND p.prepared_ref=s.execution_ref
+      WHERE b.transaction_id=$1 AND b.operation_id=$2`,[transactionId,operationId])).rows[0];
+    if(quote.chainId!=='8453'||quote.digest!==binding.quoteDigest||authorization_digest!==binding.authorizationDigest||
+      quote.operations.length!==1||quote.operations[0]?.operationId!==operationId||
+      String(Math.floor(Date.parse(quote.expiresAt)/1000))!==binding.validUntil||
+      execution?.execution_ref!=='eip155:8453:userop:'+userOperationHash.slice(2)||execution.signed_payload_digest!==signedEnvelopeDigest)
+      throw Error('Company submission differs from the committed quote or signed UserOperation');
+    return quote;
+  }
+
+  /** Record the trusted draft's digests and fence its native nonce in a disposable database. */
+  async stageCompanyBundleRehearsal(bytes:Buffer,expectedDraftSha256:string){
+    const db=this.companySubmissionDatabase(),draft=readCompanyBundleDraft(bytes,expectedDraftSha256);
+    const b=draft.binding,id=b.transactionId;
+    return this.transaction(async client=>{
+      const quote=await this.lockCompanySubmission(client,db,b);
+      const previous=(await client.query('SELECT * FROM orio_gas.local_company_bundle_preparations WHERE transaction_id=$1',[id])).rows[0];
+      if(previous){
+        if(previous.draft_sha256!==draft.draftSha256||previous.preparation_digest!==draft.preparationDigest||
+          gasDigest(previous.binding)!==gasDigest(b))throw Error('Conflicting company nonce preparation');
+      }else{
+        const now=await this.now(client);
+        validateGasQuote(quote,now);
+        const seconds=BigInt(Math.floor(Date.parse(now)/1000));
+        if(seconds<=gasUnits(b.validAfter)||seconds>=gasUnits(b.validUntil))throw Error('Company permit is outside its signing window');
+        if(await this.closure(client,id))throw Error('Company gas hold is already closed');
+        const claim=await client.query(`INSERT INTO orio_gas.local_base_relayer_nonce_claims
+          VALUES($1,$2,$3,'COMPANY_BUNDLE') ON CONFLICT DO NOTHING`,[b.relayer,b.relayerNonce,id]);
+        if(claim.rowCount!==1)throw Error('Company relayer nonce is already reserved');
+        await client.query('INSERT INTO orio_gas.local_company_bundle_preparations VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)',
+          [id,b.operationId,b.relayer,b.relayerNonce,draft.draftSha256,draft.preparationDigest,JSON.stringify(b)]);
+      }
+      return {status:'LOCAL_COMPANY_BUNDLE_PREPARATION_RECORDED' as const,transactionId:id,relayer:b.relayer,
+        relayerNonce:b.relayerNonce,draftSha256:draft.draftSha256,signingDigest:b.signingDigest,signingAuthorized:false};
+    });
+  }
+
+  /** The trusted stager independently pins output from the native signature verifier. */
+  async recordCompanyBundleSubmissionRehearsal(bytes:Buffer,expectedReportSha256:string,expectedArchiveSha256:string){
+    const db=this.companySubmissionDatabase(),proof=readCompanyBundleSubmission(bytes,expectedReportSha256,expectedArchiveSha256);
+    const b=proof.binding,id=b.transactionId;
+    return this.transaction(async client=>{
+      const quote=await this.lockCompanySubmission(client,db,b);
+      const staged=(await client.query('SELECT * FROM orio_gas.local_company_bundle_preparations WHERE transaction_id=$1',[id])).rows[0];
+      if(staged?.draft_sha256!==proof.draftSha256||staged.preparation_digest!==proof.preparationDigest||
+        gasDigest(staged.binding)!==gasDigest(b))throw Error('Signed company bundle lacks the exact staged nonce preparation');
+      const previous=(await client.query(`
+        SELECT p.*,s.native_hash FROM orio_gas.local_company_bundle_submission_proofs p
+        JOIN orio_gas.local_company_bundle_submissions s USING(transaction_id) WHERE p.transaction_id=$1`,[id])).rows[0];
+      if(previous){
+        if(previous.archive_sha256!==proof.submissionArchiveSha256||previous.report_sha256!==proof.reportSha256||
+          previous.native_payload_sha256!==proof.signedNativePayloadSha256||previous.binding_digest!==proof.bindingDigest||
+          previous.native_hash!==proof.transactionHash)throw Error('Conflicting verified company submission');
+      }else{
+        const now=await this.now(client);
+        validateGasQuote(quote,now);
+        const seconds=BigInt(Math.floor(Date.parse(now)/1000));
+        if(seconds<=gasUnits(b.validAfter)||seconds>=gasUnits(b.validUntil))throw Error('Company permit is outside its signing window');
+        if(await this.closure(client,id))throw Error('Company gas hold is already closed');
+        await client.query('INSERT INTO orio_gas.local_company_bundle_submissions VALUES($1,$2,$3,$4,$5)',
+          [id,b.operationId,proof.transactionHash,b.relayer,b.bundleCalldataSha256]);
+        await client.query('INSERT INTO orio_gas.local_company_bundle_submission_proofs VALUES($1,$2,$3,$4,$5)',
+          [id,proof.submissionArchiveSha256,proof.reportSha256,proof.bindingDigest,proof.signedNativePayloadSha256]);
+      }
+      return {status:'LOCAL_COMPANY_BUNDLE_SUBMISSION_RECORDED' as const,transactionId:id,transactionHash:proof.transactionHash,
+        archiveSha256:proof.submissionArchiveSha256,reportSha256:proof.reportSha256,broadcastAuthorized:false};
+    });
+  }
+
   /** Atomic company-relayer settlement against a trusted, pre-staged submission in a local fixture. */
   async rehearseCompanyBaseGasReceipt(
     first:Parameters<typeof previewFinalizedCompanyBaseGas>[0],second:Parameters<typeof previewFinalizedCompanyBaseGas>[1],
@@ -397,10 +484,7 @@ export class GasControls {
     const context=structuredClone(input),failure=structuredClone(failurePolicy);
     if(![policyDigest,signedPayloadDigest].every(value=>/^[a-f0-9]{64}(?![\s\S])/.test(value)))
       throw Error('Exact company gas policy and signed payload identity required');
-    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
-    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
-      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
-      throw Error('Company gas rehearsal requires a disposable local PostgreSQL database');
+    const db=this.companySubmissionDatabase();
 
     if(failure!==undefined&&failure!=='COMPANY_PAYS_REVERT'&&
       (failure?.mode!=='COMPANY_PAYS_OUTER_REVERT'||!failure.nonceCheckpoint))
@@ -435,6 +519,7 @@ export class GasControls {
       const binding=(await client.query(`
         SELECT c.native_hash,c.relayer,c.calldata_digest,b.execution_ref,b.signed_payload_digest
         FROM orio_gas.local_company_bundle_submissions c
+        JOIN orio_gas.local_company_bundle_submission_proofs v USING(transaction_id)
         JOIN orio_gas.execution_bindings b USING(transaction_id,operation_id)
         JOIN orio_gas.submissions s USING(transaction_id,operation_id)
         JOIN orio_gas.signing_preparations p ON p.transaction_id=s.transaction_id AND p.operation_id=s.operation_id
