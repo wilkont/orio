@@ -358,10 +358,14 @@ test('company relayer verifies the archived native signature against the exact q
   assert.equal(requests,0);
   const signed=await rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture()});
   assert.equal(signed.broadcastAuthorized,false);
+  assert.equal(signed.completion.approvalDigest,approvalDigest);
+  assert.equal(signed.completion.archiveSha256,signed.archiveSha256);
+  assert.ok(!JSON.stringify(signed.completion).includes(raw));
   assert.equal(signed.transactionHash,proof.transactionHash);
   const confirmed=verifySignedCompanyBaseBundleSubmission({draftBytes,expectedDraftSha256,archiveBytes:signed.archiveBytes,
    expectedArchiveSha256:signed.archiveSha256},clock);
   assert.equal(confirmed.transactionHash,signed.transactionHash);
+  assert.equal(signed.completion.signedNativePayloadSha256,confirmed.signedNativePayloadSha256);
   await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture()}),/already consumed/);
   assert.equal(requests,1);
   used=false;

@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {GetPublicKeyCommand,SignCommand} from '@aws-sdk/client-kms';
 import {Signature,getBytes,recoverAddress} from 'ethers';
 import {verifyCompanyBundleSigningApproval} from '../../services/control-foundation/src/company-bundle-signing-approval.ts';
+import {companyBundleCompletionDigest} from '../../services/control-foundation/src/company-bundle-archive.ts';
 import {derSignature,publicAddress} from './aws-kms-gas-signer.mjs';
 import {parseUnsignedCompanyBaseBundle} from './base-company-bundle-submission.mjs';
 
@@ -49,10 +50,16 @@ export async function rehearseProtectedCompanyBundleSigning(input,{clock=Date.no
    const completedAt=clock();
    if(!Number.isSafeInteger(completedAt)||completedAt<latest||completedAt>=approval.expiresAt)throw Error('Signing deadline reached');
    tx.signature=signature;
-   const archiveBytes=Buffer.from(JSON.stringify({schemaVersion:1,preparationDigest,signedTransaction:tx.serialized}));
+   const signedTransaction=tx.serialized;
+   const archiveBytes=Buffer.from(JSON.stringify({schemaVersion:1,preparationDigest,signedTransaction}));
+   const facts={transactionId:binding.transactionId,approvalDigest:approved,signingDigest:binding.signingDigest,
+    archiveSha256:sha(archiveBytes),signedNativePayloadSha256:sha(Buffer.from(signedTransaction.slice(2),'hex')),
+    transactionHash:tx.hash,completedAt};
+   const flags={broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
    return {status:'PROTECTED_COMPANY_BUNDLE_SIGNATURE_REHEARSED',transactionHash:tx.hash,approvalDigest:approved,
-    signingDigest:binding.signingDigest,archiveBytes,archiveSha256:sha(archiveBytes),completedAt,
-    broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+    signingDigest:binding.signingDigest,archiveBytes,archiveSha256:facts.archiveSha256,completedAt,
+    completion:{status:'LOCAL_COMPANY_BUNDLE_SIGNING_COMPLETION_PROVEN',...facts,
+     completionDigest:companyBundleCompletionDigest(facts),...flags},...flags};
   }catch{throw Error('Company signing claim consumed; reconcile the signing outcome before taking further action');}
  }finally{
   draftBytes.fill(0);

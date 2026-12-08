@@ -6,7 +6,8 @@ import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
 import { observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
 import { createHash } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
-import { readCompanyBundleDraft,readCompanyBundleLiquidity,readCompanyBundleSubmission } from './company-bundle-archive.ts';
+import { readCompanyBundleDraft,readCompanyBundleLiquidity,readCompanyBundleSigningCompletion,
+  readCompanyBundleSubmission } from './company-bundle-archive.ts';
 import { verifyCompanyBundleSigningApproval } from './company-bundle-signing-approval.ts';
 import type { CompanyBundleSigningApproval,CompanyBundleSigningTrust } from './company-bundle-signing-approval.ts';
 
@@ -503,38 +504,52 @@ export class GasControls {
     });
   }
 
-  /** The trusted stager independently pins output from the native signature verifier. */
-  async recordCompanyBundleSubmissionRehearsal(bytes:Buffer,expectedReportSha256:string,expectedArchiveSha256:string){
+  /** The trusted stager pins the broker completion and independent archive verification. */
+  async recordCompanyBundleSubmissionRehearsal(bytes:Buffer,expectedReportSha256:string,expectedArchiveSha256:string,
+    completionBytes:Buffer,expectedCompletionSha256:string){
     const db=this.companySubmissionDatabase(),proof=readCompanyBundleSubmission(bytes,expectedReportSha256,expectedArchiveSha256);
+    const completion=readCompanyBundleSigningCompletion(completionBytes,expectedCompletionSha256);
     const b=proof.binding,id=b.transactionId;
+    if(completion.transactionId!==id||completion.transactionHash!==proof.transactionHash||
+      completion.signedNativePayloadSha256!==proof.signedNativePayloadSha256||
+      completion.archiveSha256!==proof.submissionArchiveSha256||completion.signingDigest!==proof.signingDigest)
+      throw Error('Company signing completion differs from the verified archive');
     return this.transaction(async client=>{
       const quote=await this.lockCompanySubmission(client,db,b);
       const staged=(await client.query(`
-        SELECT p.*,c.signing_digest FROM orio_gas.local_company_bundle_preparations p
+        SELECT p.*,c.signing_digest,c.approval_digest,c.claimed_at,c.expires_at FROM orio_gas.local_company_bundle_preparations p
         JOIN orio_gas.local_company_bundle_signing_claims c USING(transaction_id) WHERE p.transaction_id=$1`,[id])).rows[0];
       if(staged?.draft_sha256!==proof.draftSha256||staged.preparation_digest!==proof.preparationDigest||
         staged.signing_digest!==proof.signingDigest||gasDigest(staged.binding)!==gasDigest(b))
         throw Error('Signed company bundle lacks the exact staged nonce preparation and consumed signing claim');
+      if(staged.approval_digest!==completion.approvalDigest||!(staged.claimed_at instanceof Date)||!(staged.expires_at instanceof Date)||
+        completion.completedAt<staged.claimed_at.getTime()||completion.completedAt>=staged.expires_at.getTime())
+        throw Error('Company signing completion differs from the consumed approval window');
       const previous=(await client.query(`
-        SELECT p.*,s.native_hash FROM orio_gas.local_company_bundle_submission_proofs p
-        JOIN orio_gas.local_company_bundle_submissions s USING(transaction_id) WHERE p.transaction_id=$1`,[id])).rows[0];
+        SELECT p.*,s.native_hash,c.completion_digest,c.report_sha256 AS completion_report_sha256
+        FROM orio_gas.local_company_bundle_submission_proofs p
+        JOIN orio_gas.local_company_bundle_submissions s USING(transaction_id)
+        JOIN orio_gas.local_company_bundle_signing_completions c USING(transaction_id) WHERE p.transaction_id=$1`,[id])).rows[0];
       if(previous){
         if(previous.archive_sha256!==proof.submissionArchiveSha256||previous.report_sha256!==proof.reportSha256||
           previous.native_payload_sha256!==proof.signedNativePayloadSha256||previous.binding_digest!==proof.bindingDigest||
-          previous.native_hash!==proof.transactionHash)throw Error('Conflicting verified company submission');
+          previous.native_hash!==proof.transactionHash||previous.completion_digest!==completion.completionDigest||
+          previous.completion_report_sha256!==completion.reportSha256)throw Error('Conflicting verified company submission');
       }else{
-        const now=await this.now(client);
-        validateGasQuote(quote,now);
-        const seconds=BigInt(Math.floor(Date.parse(now)/1000));
-        if(seconds<=gasUnits(b.validAfter)||seconds>=gasUnits(b.validUntil))throw Error('Company permit is outside its signing window');
+        const now=Date.parse(await this.now(client));
+        if(completion.completedAt>now)throw Error('Company signing completion is in the future');
+        validateGasQuote(quote,new Date(completion.completedAt).toISOString());
         if(await this.closure(client,id))throw Error('Company gas hold is already closed');
         await client.query('INSERT INTO orio_gas.local_company_bundle_submissions VALUES($1,$2,$3,$4,$5)',
           [id,b.operationId,proof.transactionHash,b.relayer,b.bundleCalldataSha256]);
+        await client.query('INSERT INTO orio_gas.local_company_bundle_signing_completions VALUES($1,$2,$3,$4,$5)',
+          [id,completion.approvalDigest,completion.completionDigest,completion.reportSha256,new Date(completion.completedAt)]);
         await client.query('INSERT INTO orio_gas.local_company_bundle_submission_proofs VALUES($1,$2,$3,$4,$5)',
           [id,proof.submissionArchiveSha256,proof.reportSha256,proof.bindingDigest,proof.signedNativePayloadSha256]);
       }
       return {status:'LOCAL_COMPANY_BUNDLE_SUBMISSION_RECORDED' as const,transactionId:id,transactionHash:proof.transactionHash,
-        archiveSha256:proof.submissionArchiveSha256,reportSha256:proof.reportSha256,broadcastAuthorized:false};
+        archiveSha256:proof.submissionArchiveSha256,reportSha256:proof.reportSha256,completionDigest:completion.completionDigest,
+        broadcastAuthorized:false};
     });
   }
 
@@ -583,6 +598,7 @@ export class GasControls {
         SELECT c.native_hash,c.relayer,c.calldata_digest,b.execution_ref,b.signed_payload_digest
         FROM orio_gas.local_company_bundle_submissions c
         JOIN orio_gas.local_company_bundle_submission_proofs v USING(transaction_id)
+        JOIN orio_gas.local_company_bundle_signing_completions k USING(transaction_id)
         JOIN orio_gas.execution_bindings b USING(transaction_id,operation_id)
         JOIN orio_gas.submissions s USING(transaction_id,operation_id)
         JOIN orio_gas.signing_preparations p ON p.transaction_id=s.transaction_id AND p.operation_id=s.operation_id

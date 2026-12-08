@@ -12,6 +12,7 @@ import { fixture as baseFeeInput,packCompanyRevertBundle,source as baseFeeSource
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 import { bindCompanyBaseBundleQuote } from '../src/base-company-bundle-fees.ts';
 import { companyBundleSigningApprovalBytes } from '../src/company-bundle-signing-approval.ts';
+import { companyBundleCompletionDigest } from '../src/company-bundle-archive.ts';
 import { chainObject } from '../src/chain-evidence.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
@@ -179,7 +180,7 @@ test({
 }[scenario],async()=>fixture(async(pool,ledger,controls)=>{
  for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql',
   '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql','034_base_company_bundle_local_liquidity.sql',
-  '035_base_company_bundle_local_signing_claim.sql'])
+  '035_base_company_bundle_local_signing_claim.sql','036_base_company_bundle_local_signing_completion.sql'])
   await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
  const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
@@ -253,12 +254,19 @@ test({
  const liquidity=packLiquidity();
  const stage=(observation=liquidity)=>controls.stageCompanyBundleRehearsal(draft.bytes,draft.draftSha256,observation.bytes,observation.sha256);
  const archiveSha256='4'.repeat(64);
- const submit=(changes:Record<string,unknown>={},expectedArchive=archiveSha256)=>{
+ let signingApprovalDigest='b'.repeat(64),completedAt=Date.now();
+ const submit=(changes:Record<string,unknown>={},expectedArchive=archiveSha256,changesToCompletion:Record<string,unknown>={})=>{
   const facts={...baseBinding,preparationDigest:draft.preparationDigest,draftSha256:draft.draftSha256,
    submissionArchiveSha256:archiveSha256,transactionHash:operation.transactionHash,signedNativePayloadSha256:'5'.repeat(64),...changes};
   const bytes=Buffer.from(JSON.stringify({...facts,bindingDigest:gasDigest(['ORIO-COMPANY-BASE-BUNDLE-SUBMISSION/v1',facts]),
    status:'VERIFIED_COMPANY_BASE_BUNDLE_SUBMISSION',recorded:false,broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false}));
-  return controls.recordCompanyBundleSubmissionRehearsal(bytes,digestBytes(bytes),expectedArchive);
+  const completion={transactionId:facts.transactionId,signingDigest:facts.signingDigest,transactionHash:facts.transactionHash,
+   archiveSha256:facts.submissionArchiveSha256,signedNativePayloadSha256:facts.signedNativePayloadSha256,
+   approvalDigest:signingApprovalDigest,completedAt,...changesToCompletion};
+  const verifiedCompletion=Buffer.from(JSON.stringify({...completion,completionDigest:companyBundleCompletionDigest(completion),
+   status:'LOCAL_COMPANY_BUNDLE_SIGNING_COMPLETION_PROVEN',broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false}));
+  return controls.recordCompanyBundleSubmissionRehearsal(bytes,digestBytes(bytes),expectedArchive,
+   verifiedCompletion,digestBytes(verifiedCompletion));
  };
  await assert.rejects(submit(),/exact staged nonce/);
  await assert.rejects(controls.stageCompanyBundleRehearsal(draft.bytes,'1'.repeat(64),liquidity.bytes,liquidity.sha256),/Untrusted/);
@@ -299,15 +307,34 @@ test({
  assert.match(String(rejected?.reason),/already consumed/);
  assert.equal(one[0]!.value.status,'LOCAL_COMPANY_BUNDLE_SIGNING_CLAIM_CONSUMED');
  assert.equal(one[0]!.value.signingAuthorized,false);
+ signingApprovalDigest=one[0]!.value.approvalDigest;
+ completedAt=Date.parse(one[0]!.value.claimedAt);
  await assert.rejects(controls.claimCompanyBundleSigningRehearsal(approval({liquidityEvidenceDigest:refreshed.evidenceDigest}),trust),
   /already consumed/);
  await assert.rejects(pool.query('INSERT INTO orio_gas.local_recovery_preparations VALUES ($1,$2,$3,$4,$4,$4,$5,now())',
   [q.transactionId,input.relayerAddress,'29',evidence,baseBinding.signingDigest]),/local_base_relayer_nonce_claims_pkey/);
  await assert.rejects(submit({},'6'.repeat(64)),/submission digest/);
  await assert.rejects(submit({relayerNonce:'30'}),/exact staged nonce/);
+ await assert.rejects(submit({},archiveSha256,{archiveSha256:'7'.repeat(64)}),/differs from the verified archive/);
+ await assert.rejects(submit({},archiveSha256,{approvalDigest:'7'.repeat(64)}),/consumed approval window/);
+ await assert.rejects(submit({},archiveSha256,{completedAt:one[0]!.value.expiresAt}),/consumed approval window/);
+ if(scenario==='success'){
+  await pool.query(`CREATE FUNCTION public.reject_company_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+   BEGIN RAISE EXCEPTION 'tested completion failure'; END $$;
+   CREATE TRIGGER reject_company_completion BEFORE INSERT ON orio_gas.local_company_bundle_signing_completions
+   FOR EACH ROW EXECUTE FUNCTION public.reject_company_completion()`);
+  await assert.rejects(submit(),/tested completion failure/);
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_company_bundle_submissions')).rows[0].n,'0');
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_company_bundle_signing_claims')).rows[0].n,'1');
+  await pool.query('DROP TRIGGER reject_company_completion ON orio_gas.local_company_bundle_signing_completions');
+  // Recovery records the original, timely signing evidence even after the claim expires.
+  await setTimeout(Math.max(1,one[0]!.value.expiresAt-Date.now()+10));
+ }
  const recorded=await Promise.all([submit(),submit()]);
  assert.deepEqual(recorded[0],recorded[1]);
  assert.equal(recorded[0]!.broadcastAuthorized,false);
+ assert.match(recorded[0]!.completionDigest,/^[0-9a-f]{64}$/);
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_company_bundle_signing_completions')).rows[0].n,'1');
  await assert.rejects(submit({transactionHash:'0x'+'6'.repeat(64)}),/Conflicting verified/);
  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].n,'1');
  await assert.rejects(settle({},'e'.repeat(64)),/exact staged relayer/);

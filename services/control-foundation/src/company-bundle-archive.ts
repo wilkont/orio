@@ -90,3 +90,28 @@ export function readCompanyBundleSubmission(bytes:Buffer,expected:string,expecte
   throw Error('Invalid company bundle verified submission digest');
  return {binding,...facts,bindingDigest,reportSha256:expected};
 }
+
+interface CompanyBundleCompletion {
+ transactionId:string;approvalDigest:string;signingDigest:string;archiveSha256:string;
+ signedNativePayloadSha256:string;transactionHash:string;completedAt:number;
+}
+
+export function companyBundleCompletionDigest(facts:CompanyBundleCompletion){
+ return gasDigest(['ORIO-LOCAL-COMPANY-BUNDLE-SIGNING-COMPLETION/v1',facts]);
+}
+
+export function readCompanyBundleSigningCompletion(bytes:Buffer,expected:string){
+ const {status,completionDigest,broadcastAuthorized,submitted,financialExecutionEnabled,...raw}=read(bytes,expected,4096);
+ const facts={transactionId:identifier(raw.transactionId,/^[\x21-\x7e]{1,180}$/),
+  approvalDigest:identifier(raw.approvalDigest,digest),signingDigest:identifier(raw.signingDigest,hash),
+  archiveSha256:identifier(raw.archiveSha256,digest),signedNativePayloadSha256:identifier(raw.signedNativePayloadSha256,digest),
+  transactionHash:identifier(raw.transactionHash,hash),completedAt:raw.completedAt};
+ gasReference(facts.transactionId);
+ if(status!=='LOCAL_COMPANY_BUNDLE_SIGNING_COMPLETION_PROVEN'||Object.keys(raw).length!==7||
+  [broadcastAuthorized,submitted,financialExecutionEnabled].some(value=>value!==false)||
+  typeof facts.completedAt!=='number'||!Number.isSafeInteger(facts.completedAt)||facts.completedAt<=0)
+  throw Error('Invalid pinned company signing completion');
+ const parsed={...facts,completedAt:facts.completedAt};
+ if(companyBundleCompletionDigest(parsed)!==completionDigest)throw Error('Invalid company signing completion digest');
+ return {...parsed,completionDigest,reportSha256:expected};
+}
