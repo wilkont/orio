@@ -9,6 +9,7 @@ import {runTx} from '@ethereumjs/vm';
 import { compileContracts } from '../scripts/compile.mjs';
 import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
+import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
@@ -149,7 +150,6 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const addresses=guardians.map(g=>g.address.toLowerCase()),salt=id('synthetic recovery salt');
  const args=[owner.address,addresses,2,172800,salt];
  const predicted=(await f.read(factory,'getAddress',args))[0].toLowerCase();
- ok(await f.call(factory,'createAccount',args));
  const artifact=artifacts[file].ORIOBaseRecoverableGasAccount;
  const account={address:predicted,api:new Interface(artifact.abi)};
  const initCodeHash=keccak256('0x'+artifact.evm.bytecode.object+
@@ -158,9 +158,6 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const roles=[['entry-point',entry],['paymaster',pm],['wallet-factory',factory]];
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:await Promise.all(roles.map(async ([role,c])=>
   ({role,address:c.address,runtimeSha256:sha(await runtime(c.address))})))}));
- const enrollment={schemaVersion:1,chainId:'8453',account:predicted,contractSetDigest:sha(runtimeManifest),
-  walletRuntimeSha256:sha(await runtime(predicted)),initCodeHash,salt,guardians:addresses,threshold:'2',delaySeconds:'172800'};
- const pack=e=>{const enrollmentBytes=Buffer.from(JSON.stringify(e));return {enrollmentBytes,expectedEnrollmentDigest:sha(enrollmentBytes)};};
  const blockHash=id('disconnected recovery checkpoint'),pin={blockHash,requireCanonical:true};
  let queue=Promise.resolve();
  const reader=(sourceId,alternateOwner=false)=>({sourceId,async request(method,params){
@@ -179,6 +176,31 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
   queue=job.then(()=>{},()=>{});
   return job;
  }});
+ const creationCode=Buffer.from(artifact.evm.bytecode.object,'hex');
+ const enrollmentInput={owner:owner.address,guardians:addresses,threshold:'2',delaySeconds:'172800',salt,creationCode,
+  expectedCreationSha256:sha(creationCode),contractSetDigest:sha(runtimeManifest),runtimeManifest,
+  first:reader('enroll-one'),second:reader('enroll-two'),nowSeconds:Number(f.time())};
+ const enrollmentDraft=await prepareBaseWalletEnrollment(enrollmentInput);
+ assert.equal(enrollmentDraft.account,predicted);
+ assert.equal(enrollmentDraft.initCodeHash,initCodeHash);
+ assert.equal(enrollmentDraft.transaction.data,factory.api.encodeFunctionData('createAccount',args));
+ assert.equal(enrollmentDraft.customerConsentVerified,false);
+ assert.equal(enrollmentDraft.submitted,false);
+ assert.equal(await runtime(predicted).then(bytes=>bytes.length),0);
+ await assert.rejects(prepareBaseWalletEnrollment({...enrollmentInput,expectedCreationSha256:'0'.repeat(64)}),/creation bytecode/);
+ await assert.rejects(prepareBaseWalletEnrollment({...enrollmentInput,guardians:addresses.toReversed()}),/owner or recovery/);
+ const original=enrollmentInput.second;
+ await assert.rejects(prepareBaseWalletEnrollment({...enrollmentInput,second:{...original,request(method,params){
+  if(method==='eth_call'&&params[0].data.startsWith(factory.api.getFunction('getAddress').selector))
+   return factory.api.encodeFunctionResult('getAddress',[ZeroAddress]);
+  return original.request(method,params);
+ }}}),/binding disagrees: getAddress/);
+ ok(await f.call(factory,'createAccount',args));
+ await assert.rejects(prepareBaseWalletEnrollment(enrollmentInput),/already has runtime/);
+ const enrollment={schemaVersion:1,chainId:'8453',account:enrollmentDraft.account,contractSetDigest:enrollmentDraft.contractSetDigest,
+  walletRuntimeSha256:sha(await runtime(predicted)),initCodeHash:enrollmentDraft.initCodeHash,salt:enrollmentDraft.salt,
+  guardians:enrollmentDraft.guardians,threshold:enrollmentDraft.threshold,delaySeconds:enrollmentDraft.delaySeconds};
+ const pack=e=>{const enrollmentBytes=Buffer.from(JSON.stringify(e));return {enrollmentBytes,expectedEnrollmentDigest:sha(enrollmentBytes)};};
  const get=extra=>observeBaseWalletRecovery({...pack(enrollment),runtimeManifest,first:reader('one'),second:reader('two'),
   nowSeconds:Number(f.time()),...extra});
  const recovery={...pack(enrollment),runtimeManifest,first:reader('relay-one'),second:reader('relay-two')};
