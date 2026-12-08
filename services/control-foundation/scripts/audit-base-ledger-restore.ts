@@ -2,7 +2,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {Pool} from 'pg';
-import {observeBaseLedgerRestoreSnapshot,readBaseLedgerRestoreBaseline} from '../src/base-ledger-restore-audit.ts';
+import {observeBaseLedgerRestoreSnapshot,readBaseLedgerRestoreBaseline,requireBaseLedgerManagedCredential} from '../src/base-ledger-restore-audit.ts';
 import {metadataCaSha256} from '../src/metadata-iam.ts';
 
 const account='720232346199',region='us-east-1',source='orio-base-ledger-prod';
@@ -10,7 +10,6 @@ const identity=/^db-[A-Z0-9]{8,64}(?![\s\S])/;
 const digest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const awsEnv: NodeJS.ProcessEnv={...process.env,
  AWS_IGNORE_CONFIGURED_ENDPOINT_URLS:'true', AWS_STS_REGIONAL_ENDPOINTS:'regional'};
-delete awsEnv.ORIO_BASE_LEDGER_AUDIT_PASSWORD;
 const aws=(...args:string[])=>JSON.parse(execFileSync('aws',[...args,'--region',region,'--output','json','--no-cli-pager'],
  {encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:20000,maxBuffer:256000,env:awsEnv}));
 
@@ -20,7 +19,8 @@ try{
  const capture=mode==='--capture-paused-base-ledger-baseline';
  if((!capture&&mode!=='--audit-isolated-base-ledger-restore')||!metadataPath||!metadataDigest||!caPath||!checkpointArg||!output||
   (capture?(baselinePath!==undefined||baselineDigest!==undefined):(!baselinePath||!baselineDigest))||extra.length||
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED==='0')throw Error('Explicit capture or restore audit arguments required');
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED==='0'||process.env.ORIO_BASE_LEDGER_AUDIT_PASSWORD!==undefined)
+  throw Error('Explicit audit arguments and scoped managed credential access required');
  const checkpoint=new RegExp(`^arn:aws:rds:${region}:${account}:snapshot:orio-base-ledger-checkpoint-([a-f0-9]{12})$`).exec(checkpointArg);
  if(!checkpoint||checkpoint[0]!==checkpointArg)throw Error('Expected the exact restore checkpoint');
  const clone='orio-base-ledger-restore-'+checkpoint[1];
@@ -48,10 +48,14 @@ try{
   (capture?host!==evidence.databaseHost:db.KmsKeyId!==evidence.encryptionKeyArn||db.BackupRetentionPeriod!==0||db.MultiAZ!==false))
   throw Error('Unexpected physical restore audit target');
 
- const password=process.env.ORIO_BASE_LEDGER_AUDIT_PASSWORD;
- if(!password)throw Error('Use the separately authorized ephemeral maintenance session');
- delete process.env.ORIO_BASE_LEDGER_AUDIT_PASSWORD;
- pool=new Pool({host,port:5432,user:'orio_base_admin',password,database:'orio_base_ledger',max:1,connectionTimeoutMillis:5000,
+ const credential=requireBaseLedgerManagedCredential(db.MasterUserSecret,baseline?.sourceCredentialArnSha256);
+ const response=aws('secretsmanager','get-secret-value','--secret-id',credential.arn,'--version-stage','AWSCURRENT');
+ if(response.ARN!==credential.arn||!Array.isArray(response.VersionStages)||!response.VersionStages.includes('AWSCURRENT'))
+  throw Error('Unexpected managed credential response');
+ const secret=JSON.parse(response.SecretString);
+ if(secret?.username!=='orio_base_admin'||typeof secret.password!=='string'||!secret.password)
+  throw Error('Unexpected managed administrator identity');
+ pool=new Pool({host,port:5432,user:'orio_base_admin',password:secret.password,database:'orio_base_ledger',max:1,connectionTimeoutMillis:5000,
   query_timeout:60000,ssl:{ca:ca.toString('utf8'),rejectUnauthorized:true},options:'-c default_transaction_read_only=on'});
  const client=await pool.connect();
  let snapshot;
@@ -70,7 +74,9 @@ try{
  }
  const status=capture?'BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED':'BASE_LEDGER_RESTORED_JOURNAL_MATCHED';
  const report={status,sourceResourceId,checkpointArn:checkpointArg,metadataSha256:metadataDigest,checkedAt:new Date().toISOString(),snapshot,
-  ...(baseline?{cloneResourceId:expectedResourceId,baselineSha256:baselineDigest}:{}),financialExecutionEnabled:false};
+  sourceCredentialArnSha256:baseline?.sourceCredentialArnSha256??credential.arnSha256,
+  ...(baseline?{cloneResourceId:expectedResourceId,baselineSha256:baselineDigest,cloneManagedSecretArn:credential.arn}:{}),
+  financialExecutionEnabled:false};
  await writeFile(output,JSON.stringify(report,null,2)+'\n',{flag:'wx',mode:0o600});
  console.log(JSON.stringify({status,financialExecutionEnabled:false}));
 }catch{

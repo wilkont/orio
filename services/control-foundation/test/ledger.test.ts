@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { ControlLedger } from '../src/ledger.ts';
-import { observeBaseLedgerRestoreSnapshot,readBaseLedgerRestoreBaseline } from '../src/base-ledger-restore-audit.ts';
+import { observeBaseLedgerRestoreSnapshot,readBaseLedgerRestoreBaseline,requireBaseLedgerManagedCredential } from '../src/base-ledger-restore-audit.ts';
 import type { JournalRequest,Receipt } from '../src/ledger.ts';
 
 const url=process.env.ORIO_TEST_DATABASE_URL;
@@ -60,7 +60,15 @@ test('restore comparison requires an exact external head and private balance dig
  assert.equal(expected.outbox,'1');
  assert.doesNotMatch(JSON.stringify(expected),/9007199254740993123456789|"customer"/);
  const source='db-VERIFIEDSOURCE1',arn='arn:aws:rds:us-east-1:720232346199:snapshot:orio-base-ledger-checkpoint-123456789abc';
- const file=Buffer.from(JSON.stringify({status:'BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED',sourceResourceId:source,checkpointArn:arn,snapshot:expected}));
+ const secretPrefix='arn:aws:secretsmanager:us-east-1:720232346199:secret:rds!db-';
+ const sourceSecret={SecretStatus:'active',SecretArn:secretPrefix+'12345678-1234-1234-1234-123456789abc-Src123'};
+ const credential=requireBaseLedgerManagedCredential(sourceSecret);
+ const cloneSecret={...sourceSecret,SecretArn:secretPrefix+'12345678-1234-1234-1234-123456789abd-Cln123'};
+ assert.equal(requireBaseLedgerManagedCredential(cloneSecret,credential.arnSha256).arn,cloneSecret.SecretArn);
+ assert.throws(()=>requireBaseLedgerManagedCredential(sourceSecret,credential.arnSha256),/must differ/);
+ assert.throws(()=>requireBaseLedgerManagedCredential({...sourceSecret,SecretStatus:'creating'}),/active, account-bound/);
+ const file=Buffer.from(JSON.stringify({status:'BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED',sourceResourceId:source,checkpointArn:arn,
+  sourceCredentialArnSha256:credential.arnSha256,snapshot:expected}));
  const digest=createHash('sha256').update(file).digest('hex');
  assert.deepEqual(await snapshot(readBaseLedgerRestoreBaseline(file,digest,source,arn).snapshot),expected);
  assert.throws(()=>readBaseLedgerRestoreBaseline(file,digest,'db-OTHERRESOURCE1',arn),/Baseline identity/);

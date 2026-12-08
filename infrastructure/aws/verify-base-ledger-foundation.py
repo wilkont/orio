@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,7 @@ STACK = "orio-base-ledger-production-foundation"
 LIFECYCLE_COMPLETE = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
 CF_PREFIX = f"arn:aws:cloudformation:{REGION}:{ACCOUNT}"
 UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+RDS_SECRET_ARN = rf"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:rds!db-{UUID}-[A-Za-z0-9]{{6}}"
 RESOURCE_TYPES = {
     "Network": "AWS::EC2::VPC", "DatabaseSecurity": "AWS::EC2::SecurityGroup",
     "DataRoutes": "AWS::EC2::RouteTable", "ComputeRoutes": "AWS::EC2::RouteTable",
@@ -34,6 +36,7 @@ def aws_read(service, operation, *args):
     result = subprocess.run(
         ["aws", service, operation, *args, "--region", REGION, "--output", "json", "--no-cli-pager"],
         capture_output=True, check=True, timeout=35,
+        env={**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"},
     )
     return json.loads(result.stdout)
 
@@ -293,7 +296,7 @@ def verify_foundation_restore(stack_arn, restore_stack_arn, snapshot_arn, run_id
             "deploymentExecuted": True, "closedIngress": True, "tlsRequired": True, "ledgerIntegrityVerified": False}
 
 
-def verify_foundation_restore_teardown(stack_arn, receipt_bytes, receipt_sha256, aws=aws_read):
+def verify_foundation_restore_teardown(stack_arn, receipt_bytes, receipt_sha256, audit_bytes, audit_sha256, aws=aws_read):
     require(len(receipt_bytes) <= 8192 and sha256(receipt_bytes).hexdigest() == receipt_sha256,
             "Expected the independently pinned physical restore receipt")
     receipt = json.loads(receipt_bytes)
@@ -312,6 +315,19 @@ def verify_foundation_restore_teardown(stack_arn, receipt_bytes, receipt_sha256,
             and re.fullmatch(r"sg-(?:[0-9a-f]{8}|[0-9a-f]{17})", group), "Invalid physical teardown identities")
     checkpoint = "orio-base-ledger-checkpoint-" + match.group(1)
     require(receipt["snapshotArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:snapshot:{checkpoint}", "Unexpected teardown checkpoint")
+    require(0 < len(audit_bytes) <= 8192 and sha256(audit_bytes).hexdigest() == audit_sha256,
+            "Expected the independently pinned restore SQL audit")
+    audit = json.loads(audit_bytes)
+    require(isinstance(audit, dict) and audit.get("status") == "BASE_LEDGER_RESTORED_JOURNAL_MATCHED"
+            and audit.get("sourceResourceId") == source_id and audit.get("cloneResourceId") == clone_id
+            and audit.get("metadataSha256") == receipt_sha256 and audit.get("checkpointArn") == receipt["snapshotArn"]
+            and audit.get("financialExecutionEnabled") is False, "SQL audit differs from the exact disposable restore")
+    secret = audit.get("cloneManagedSecretArn")
+    source_secret_digest = audit.get("sourceCredentialArnSha256")
+    require(isinstance(secret, str) and re.fullmatch(RDS_SECRET_ARN, secret)
+            and isinstance(source_secret_digest, str) and re.fullmatch(r"[a-f0-9]{64}", source_secret_digest)
+            and sha256(secret.encode()).hexdigest() != source_secret_digest,
+            "Unexpected or reused restore credential")
     require(aws("sts", "get-caller-identity")["Account"] == ACCOUNT, "Unexpected AWS account")
     stacks = aws("cloudformation", "describe-stacks", "--stack-name", restore_arn)["Stacks"]
     require(len(stacks) == 1 and stacks[0]["StackId"] == restore_arn and stacks[0]["StackStatus"] == "DELETE_COMPLETE",
@@ -338,9 +354,23 @@ def verify_foundation_restore_teardown(stack_arn, receipt_bytes, receipt_sha256,
             and sources[0]["DBInstanceArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:db:{DATABASE}"
             and sources[0]["DBInstanceStatus"] == "available" and sources[0]["StorageEncrypted"] is True
             and sources[0]["PubliclyAccessible"] is False, "Original private ledger instance is not verified available")
+    live_source_secret = sources[0].get("MasterUserSecret", {})
+    source_arn = live_source_secret.get("SecretArn")
+    require(live_source_secret.get("SecretStatus") == "active" and isinstance(source_arn, str)
+            and re.fullmatch(RDS_SECRET_ARN, source_arn) and sha256(source_arn.encode()).hexdigest() == source_secret_digest,
+            "Original managed credential does not match the audited source")
+    try:
+        aws("secretsmanager", "describe-secret", "--secret-id", secret)
+    except subprocess.CalledProcessError as error:
+        require(isinstance(error.stderr, bytes) and re.search(
+            rb"\(ResourceNotFoundException\) when calling the DescribeSecret operation", error.stderr),
+            "AWS did not confirm the clone credential was removed")
+    else:
+        raise ValueError("The clone credential may still exist or be pending deletion")
     return {"status": "PRIVATE_BASE_LEDGER_RESTORE_TEARDOWN_VERIFIED", "observedAt": datetime.now(timezone.utc).isoformat(),
             "sourceStackArn": stack_arn, "restoreStackArn": restore_arn, "sourceResourceId": source_id,
             "cloneResourceId": clone_id, "restoreReceiptSha256": receipt_sha256, "checkpointDeleted": True,
+            "restoreAuditSha256": audit_sha256, "cloneCredentialRemoved": True,
             "originalInstanceAvailable": True, "financialExecutionEnabled": False}
 
 
@@ -354,7 +384,8 @@ def main():
                        help="Prepare an isolated restore template from an existing verified checkpoint")
     modes.add_argument("--verify-restore", nargs=4, metavar=("RESTORE_STACK_ARN", "CHECKPOINT_ARN", "RUN_ID", "TEMPLATE_SHA256"),
                        help="Verify an already restored, isolated instance without opening a database session")
-    modes.add_argument("--verify-restore-teardown", nargs=2, metavar=("RESTORE_RECEIPT", "RECEIPT_SHA256"),
+    modes.add_argument("--verify-restore-teardown", nargs=4,
+                       metavar=("RESTORE_RECEIPT", "RECEIPT_SHA256", "RESTORE_AUDIT", "AUDIT_SHA256"),
                        help="Read back completed teardown for the exact previously inspected restore")
     args = parser.parse_args()
     try:
@@ -368,9 +399,10 @@ def main():
         elif args.verify_restore:
             result = verify_foundation_restore(args.stack_arn, *args.verify_restore)
         elif args.verify_restore_teardown:
-            receipt_path, receipt_sha256 = args.verify_restore_teardown
-            with Path(receipt_path).open("rb") as receipt:
-                result = verify_foundation_restore_teardown(args.stack_arn, receipt.read(8193), receipt_sha256)
+            receipt_path, receipt_sha256, audit_path, audit_sha256 = args.verify_restore_teardown
+            with Path(receipt_path).open("rb") as receipt, Path(audit_path).open("rb") as audit:
+                result = verify_foundation_restore_teardown(args.stack_arn, receipt.read(8193), receipt_sha256,
+                                                            audit.read(8193), audit_sha256)
         else:
             result = verify_foundation(args.stack_arn)
         print(json.dumps(result))
