@@ -4,10 +4,16 @@ Parameters:
   WriterVersionArn:
     Type: String
     AllowedPattern: 'arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod:[1-9][0-9]{0,11}'
+  OperationsTopicArn:
+    Type: String
+    Default: ''
+    Description: Existing approved standard SNS topic for on-call notifications. Leave empty to keep actions disabled.
+    AllowedPattern: '(|arn:aws:sns:us-east-1:720232346199:[A-Za-z0-9_-]{1,256})'
 Conditions:
   Target: !And
     - !Equals [!Ref 'AWS::AccountId', '720232346199']
     - !Equals [!Ref 'AWS::Region', us-east-1]
+  HasOperationsTopic: !Not [!Equals [!Ref OperationsTopicArn, '']]
 Resources:
   WorkflowRole:
     Type: AWS::IAM::Role
@@ -117,12 +123,57 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Condition: Target
     Properties:
-      AlarmDescription: The Base ledger catch-up workflow failed. Inspect the durable cursor before resuming.
-      Namespace: AWS/States
-      MetricName: ExecutionsFailed
-      Dimensions: [{Name: StateMachineArn, Value: !Ref WriterWorkflow}]
-      Statistic: Sum
-      Period: 60
+      AlarmName: orio-base-ledger-catch-up-faults
+      AlarmDescription: The Base ledger catch-up workflow or its scheduled delivery failed. Inspect the durable cursor before resuming.
+      ActionsEnabled: !If [HasOperationsTopic, true, false]
+      AlarmActions: !If [HasOperationsTopic, [!Ref OperationsTopicArn], !Ref 'AWS::NoValue']
+      Metrics:
+        - {Id: faults, Expression: 'SUM(METRICS())', ReturnData: true}
+        - Id: failed
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionsFailed
+              Dimensions: [{Name: StateMachineArn, Value: !Ref WriterWorkflow}]
+            Period: 60
+            Stat: Sum
+        - Id: timedout
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionsTimedOut
+              Dimensions: [{Name: StateMachineArn, Value: !Ref WriterWorkflow}]
+            Period: 60
+            Stat: Sum
+        - Id: aborted
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionsAborted
+              Dimensions: [{Name: StateMachineArn, Value: !Ref WriterWorkflow}]
+            Period: 60
+            Stat: Sum
+        - Id: deliveryerror
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Scheduler
+              MetricName: TargetErrorCount
+              Dimensions: [{Name: ScheduleGroup, Value: !Ref ScheduleGroup}]
+            Period: 60
+            Stat: Sum
+        - Id: deliverydropped
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Scheduler
+              MetricName: InvocationDroppedCount
+              Dimensions: [{Name: ScheduleGroup, Value: !Ref ScheduleGroup}]
+            Period: 60
+            Stat: Sum
       EvaluationPeriods: 1
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold

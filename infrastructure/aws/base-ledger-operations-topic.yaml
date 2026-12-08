@@ -1,0 +1,34 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Dedicated ORIO ledger settlement alarm topic. Subscriptions are managed separately.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  OperationsTopic:
+    Type: AWS::SNS::Topic
+    Condition: Target
+    Properties:
+      TopicName: orio-base-ledger-operations
+  AlarmPublicationPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: Target
+    Properties:
+      Topics: [!Ref OperationsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublishFromExactLedgerAlarm
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref OperationsTopic
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': arn:aws:cloudwatch:us-east-1:720232346199:alarm:orio-base-ledger-catch-up-faults
+              StringEquals:
+                'aws:SourceAccount': '720232346199'
+Outputs:
+  OperationsTopicArn:
+    Condition: Target
+    Value: !Ref OperationsTopic
