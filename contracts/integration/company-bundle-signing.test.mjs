@@ -15,6 +15,7 @@ import {prepareSyntheticCompanyBundle} from '../scripts/base-company-archive-qua
 import {observeCompanyBaseBundleLiquidity} from '../sdk/base-company-bundle-liquidity.mjs';
 import {rehearseProtectedCompanyBundleSigning} from '../sdk/base-company-bundle-protected-signing.mjs';
 import {verifyCompanyBaseBundleBroadcastReadiness} from '../sdk/base-company-bundle-broadcast-readiness.mjs';
+import {rehearseCompanyBaseBundleBroadcast} from '../sdk/base-company-bundle-broadcast.mjs';
 import {companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
  verifyVersionedCompanyBaseBundleSubmission} from '../sdk/base-company-bundle-archive-store.mjs';
 import {fixtureKeyArn,kmsFixtureClient} from '../test/helpers/kms-signing-fixture.mjs';
@@ -182,14 +183,47 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    approved({...broadcastTerms,expiresAt:broadcastTerms.issuedAt},companyBundleBroadcastApprovalBytes),broadcastTrust),/expired/);
   await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal({...readiness,submitted:true},broadcastApproval,broadcastTrust),/Invalid company broadcast readiness/);
   await assert.rejects(controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId),/No committed company broadcast attempt/);
-  const claims=await Promise.allSettled([controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),
-   controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust)]);
-  assert.equal(claims.filter(result=>result.status==='fulfilled').length,1);
-  assert.match(String(claims.find(result=>result.status==='rejected').reason),/reconcile the exact transaction hash/);
-  const claimed=claims.find(result=>result.status==='fulfilled').value;
-  assert.equal(claimed.transactionHash,recorded.transactionHash);
-  assert.equal(claimed.submitted,false);
-  assert.equal(claimed.broadcastAuthorized,false);
+  const transportInput={draftBytes,expectedDraftSha256:draftSha256,archiveBytes:signed.archiveBytes,readiness,
+   approval:broadcastApproval,trust:broadcastTrust};
+  let exchanges=0,claimed;
+  const claim=async(...args)=>claimed=await controls.claimCompanyBundleBroadcastRehearsal(...args);
+  const exchange=async request=>{
+   exchanges+=1;
+   assert.equal(request.method,'eth_sendRawTransaction');
+   assert.equal(request.id,1);
+   assert.equal(request.jsonrpc,'2.0');
+   assert.equal(request.params.length,1);
+   const submitted=Transaction.from(request.params[0]);
+   assert.equal(submitted.hash,recorded.transactionHash);
+   assert.equal(submitted.serialized,JSON.parse(signed.archiveBytes).signedTransaction);
+   const committed=await controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId);
+   assert.equal(committed.transactionHash,submitted.hash);
+   return {jsonrpc:'2.0',id:1,result:submitted.hash};
+  };
+  await assert.rejects(rehearseCompanyBaseBundleBroadcast({...transportInput,archiveBytes:Buffer.from('{}')},{claim,exchange}),/independently pinned archive/);
+  assert.equal(exchanges,0);
+  const attempts=await Promise.allSettled([rehearseCompanyBaseBundleBroadcast(transportInput,{claim,exchange}),
+   rehearseCompanyBaseBundleBroadcast(transportInput,{claim,exchange})]);
+  assert.equal(exchanges,1);
+  assert.equal(attempts.filter(result=>result.status==='fulfilled').length,1);
+  assert.match(String(attempts.find(result=>result.status==='rejected').reason),/reconcile the exact transaction hash/);
+  const acknowledgment=attempts.find(result=>result.status==='fulfilled').value;
+  assert.equal(acknowledgment.transactionHash,recorded.transactionHash);
+  assert.equal(acknowledgment.submitted,false);
+  assert.equal(acknowledgment.broadcastAuthorized,false);
+  for(const response of [async()=>{throw Error('Disconnected');},async()=>({jsonrpc:'2.0',id:1,result:ZeroHash})]){
+   let called=0;
+   await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{claim:async()=>claimed,
+    exchange:async request=>{called+=1;return response(request);}}),/outcome is uncertain/);
+   assert.equal(called,1);
+  }
+  let skipped=true;
+  await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{claim:async()=>({...claimed,transactionHash:ZeroHash}),
+   exchange:async()=>{skipped=false;}}),/claim is unverified or expired/);
+  const delayedClock=[broadcastApproval.issuedAt,broadcastApproval.expiresAt];
+  await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{claim:async()=>claimed,clock:()=>delayedClock.shift(),
+   exchange:async()=>{skipped=false;}}),/claim is unverified or expired/);
+  assert.equal(skipped,true);
   await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),/already consumed/);
   await assert.rejects(pool.query('DELETE FROM orio_gas.local_company_bundle_broadcast_claims'),/append-only/);
   const target=await controls.companyBundleBroadcastRecoveryTargetRehearsal(recorded.transactionId);
