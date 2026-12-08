@@ -76,7 +76,35 @@ class BaseLedgerCatchUpScheduleTest(unittest.TestCase):
             {"Variable": "$.Payload.completedSteps", "NumericLessThanEquals": 8},
             {"Or": [{"Variable": "$.Payload.stop", "StringEquals": stop} for stop in ("WAITING", "TIME_BUDGET", "STEP_LIMIT")]},
         ])
+
+    def test_alarm_covers_failed_executions_and_missed_delivery_without_a_default_recipient(self):
         alarm = self.resources["WorkflowFailureAlarm"]["Properties"]
-        self.assertEqual(alarm["MetricName"], "ExecutionsFailed")
-        self.assertEqual(alarm["Dimensions"], [{"Name": "StateMachineArn", "Value": {"Ref": "WriterWorkflow"}}])
-        self.assertNotIn("AlarmActions", alarm)
+        self.assertEqual(alarm["Metrics"], [{"Id": "faults", "Expression": "SUM(METRICS())", "ReturnData": True}] + [
+            {"Id": metric_id, "ReturnData": False, "MetricStat": {"Metric": {
+                "Namespace": namespace, "MetricName": name,
+                "Dimensions": [{"Name": dimension, "Value": {"Ref": resource}}],
+            }, "Period": 60, "Stat": "Sum"}}
+            for metric_id, namespace, name, dimension, resource in (
+                ("failed", "AWS/States", "ExecutionsFailed", "StateMachineArn", "WriterWorkflow"),
+                ("timedout", "AWS/States", "ExecutionsTimedOut", "StateMachineArn", "WriterWorkflow"),
+                ("aborted", "AWS/States", "ExecutionsAborted", "StateMachineArn", "WriterWorkflow"),
+                ("deliveryerror", "AWS/Scheduler", "TargetErrorCount", "ScheduleGroup", "ScheduleGroup"),
+                ("deliverydropped", "AWS/Scheduler", "InvocationDroppedCount", "ScheduleGroup", "ScheduleGroup"),
+            )
+        ])
+        self.assertEqual(alarm["Threshold"], 1)
+        self.assertEqual(alarm["EvaluationPeriods"], 1)
+        self.assertEqual(alarm["ComparisonOperator"], "GreaterThanOrEqualToThreshold")
+        self.assertEqual(alarm["TreatMissingData"], "notBreaching")
+        topic = self.template["Parameters"]["OperationsTopicArn"]
+        self.assertEqual(topic["Default"], "")
+        self.assertIsNotNone(re.fullmatch(topic["AllowedPattern"], "arn:aws:sns:us-east-1:720232346199:orio-on-call"))
+        self.assertIsNone(re.fullmatch(topic["AllowedPattern"], "arn:aws:sns:us-east-1:710096437887:orio-on-call"))
+        self.assertIsNone(re.fullmatch(topic["AllowedPattern"], "arn:aws:sns:us-east-2:720232346199:orio-on-call"))
+        self.assertEqual(self.template["Conditions"]["HasOperationsTopic"], {
+            "Fn::Not": [{"Fn::Equals": [{"Ref": "OperationsTopicArn"}, ""]}],
+        })
+        self.assertEqual(alarm["ActionsEnabled"], {"Fn::If": ["HasOperationsTopic", True, False]})
+        self.assertEqual(alarm["AlarmActions"], {"Fn::If": [
+            "HasOperationsTopic", [{"Ref": "OperationsTopicArn"}], {"Ref": "AWS::NoValue"},
+        ]})
