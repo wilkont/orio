@@ -73,8 +73,16 @@ test('restore comparison requires an exact external head and private balance dig
  assert.deepEqual(await snapshot(readBaseLedgerRestoreBaseline(file,digest,source,arn).snapshot),expected);
  assert.throws(()=>readBaseLedgerRestoreBaseline(file,digest,'db-OTHERRESOURCE1',arn),/Baseline identity/);
  await assert.rejects(snapshot({...expected,balancesDigest:'f'.repeat(64)}),/differs from the exact checkpoint/);
- await ledger.post(deposit('after-checkpoint','1'));
+ const [delivery]=await ledger.claim(1,30);
+ assert.ok(delivery);
+ assert.equal(await ledger.finish(delivery.sequence,delivery.token,true),true);
+ const delivered=await snapshot();
+ assert.deepEqual({...delivered,outboxDigest:expected.outboxDigest},expected);
+ assert.notEqual(delivered.outboxDigest,expected.outboxDigest);
  await assert.rejects(snapshot(expected),/differs from the exact checkpoint/);
+ assert.deepEqual(await snapshot(delivered),delivered);
+ await ledger.post(deposit('after-checkpoint','1'));
+ await assert.rejects(snapshot(delivered),/differs from the exact checkpoint/);
  const client=await admin.connect();
  try{await assert.rejects(observeBaseLedgerRestoreSnapshot(client),/read-only repeatable snapshot/);}
  finally{client.release();}

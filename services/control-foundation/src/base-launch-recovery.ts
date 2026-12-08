@@ -56,7 +56,7 @@ export function verifyBaseLaunchRecovery(deployment:Deployment,operations:Buffer
   const snapshot=chainObject(audit.snapshot),head=chainObject(snapshot.head);
   const count=/^(?:0|[1-9][0-9]{0,19})(?![\s\S])/;
   if(![head.sequence,snapshot.accounts,snapshot.postings,snapshot.outbox].every(value=>text(value,count))||
-    snapshot.outbox!==head.sequence||!text(head.eventHash,hash)||!text(snapshot.balancesDigest,hash))throw Error();
+    snapshot.outbox!==head.sequence||!text(head.eventHash,hash)||!text(snapshot.balancesDigest,hash)||!text(snapshot.outboxDigest,hash))throw Error();
   return {databaseResourceId:policy.databaseResourceId,documentDigests,completedAt};
  }catch{
   throw Error('Signed operations evidence lacks the exact completed production ledger restore drill');
