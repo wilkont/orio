@@ -28,3 +28,10 @@ test('public metadata preparation bounds backend traffic and excludes request pa
  for(const name of r.MetadataStage.DependsOn)assert.ok(name.endsWith('Route')||name.endsWith('Permission'));
  for(const resource of Object.values<{Condition:string}>(r))assert.equal(resource.Condition,'Target');
 });
+test('the public metadata burst fits the reserved Lambda capacity',async()=>{
+ const gateway=JSON.parse(await readFile(new URL('../../../infrastructure/aws/metadata-public-api.json',import.meta.url),'utf8'));
+ const backend=JSON.parse(await readFile(new URL('../../../infrastructure/aws/metadata-private-lambda.json',import.meta.url),'utf8'));
+ const capacity=Object.values<{Type:string;Properties:{ReservedConcurrentExecutions?:number}}>(backend.Resources)
+  .find(resource=>resource.Type==='AWS::Lambda::Function')?.Properties.ReservedConcurrentExecutions;
+ assert.equal(capacity,gateway.Resources.MetadataStage.Properties.DefaultRouteSettings.ThrottlingBurstLimit);
+});
