@@ -145,8 +145,11 @@ test('Base-only gas candidate rejects Sepolia even at the pinned EntryPoint addr
  await assert.rejects(f.deploy(file,'ORIOBaseTreasuryPaymaster',[entryHash,f.authority.address]),/deployment/);
 });
 
-test('two-source Base recovery status follows actual factory-enrolled account freeze, delay and replacement',async()=>{
+test('two-source Base recovery status follows actual factory-enrolled account freeze, delay and replacement',async t=>{
  const f=await createFixture(artifacts,8453),entryHash=await localEntry(f);
+ const ledgerFixture=process.env.ORIO_WALLET_ENROLLMENT_LEDGER==='1'
+  ?await (await import('./helpers/wallet-enrollment-ledger.mjs')).createWalletEnrollmentLedger(t):undefined;
+ if(ledgerFixture)f.setTime(Math.floor(await ledgerFixture.now()/1000));
  const runtime=target=>f.vm.stateManager.getCode(createAddressFromString(target));
  const pm=await f.deploy(file,'ORIOBaseTreasuryPaymaster',[entryHash,f.authority.address]);
  const pmHash=keccak256(await runtime(pm.address));
@@ -339,12 +342,44 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,broker),/already consumed/);
  assert.equal(signingRequests,3);
 
- const creationBlock=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
+ let durableArchive,creationTimestamp=f.time();
+ if(ledgerFixture){
+  const {controls,now,fundAndReserve}=ledgerFixture;
+  await fundAndReserve(gas.quote,enrollmentAuthorization.authorization);
+  let current=await now();
+  const issued={...draftInput,loadHeldReservation:id=>controls.signingReservation(id),clock:()=>new Date(current).toISOString()};
+  const draft=await prepareBaseWalletEnrollmentSigningDraft(issued);
+  const draftBytes=Buffer.from(JSON.stringify(draft)),draftSha256=sha(draftBytes);
+  const stage=await controls.stageBaseWalletEnrollmentRehearsal(draftBytes,draftSha256);
+  current=await now();
+  const permitted={...fields,draftSha256,signingDigest:draft.signingDigest,issuedAt:current,expiresAt:current+5000};
+  const detached={...permitted,signature:signApproval(null,walletEnrollmentSigningApprovalBytes(permitted),authority.privateKey).toString('base64')};
+  const prepared={draftBytes,expectedDraftDigest:draftSha256,approval:detached,trust,preparation:issued,staged:stage};
+  let calls=0;
+  const adapters={clock:()=>current,createFixtureKmsClient:()=>kmsFixtureClient(new Wallet(bytesToHex(f.key)),()=>{calls++;}),
+   claim:async (approval,trust)=>{
+    const result=await controls.claimWalletEnrollmentSigningRehearsal(approval,trust);
+    current=Date.parse(result.claimedAt);
+    return result;
+   },retainSubmission:async (...proof)=>{
+    await controls.bindBaseWalletEnrollmentRehearsal(...proof);
+    throw Error('simulated response loss after the PostgreSQL commit');
+   }};
+  await assert.rejects(rehearseProtectedWalletEnrollmentSigning(prepared,adapters),/reconcile the signature/);
+  await assert.rejects(rehearseProtectedWalletEnrollmentSigning(prepared,adapters),/already consumed/);
+  assert.equal(calls,1);
+  durableArchive=await controls.readWalletEnrollmentArchiveRehearsal(gas.quote.transactionId);
+  const signed=JSON.parse(String(durableArchive.archiveBytes));
+  assert.equal(signed.signedTransaction,signedCreation);
+  creationTimestamp=BigInt(Math.floor(Date.parse(signed.consentVerifiedAt)/1000));
+ }
+ const vmTransaction=durableArchive?JSON.parse(String(durableArchive.archiveBytes)).signedTransaction:signedCreation;
+ const creationBlock=createBlock({header:{number:1n,timestamp:creationTimestamp,gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const expiredFork=await f.vm.shallowCopy();
  const lateCreationBlock=createBlock({header:{number:1n,timestamp:f.time()+60n,gasLimit:30_000_000n,baseFeePerGas:7n}},{common:expiredFork.common});
  const failedCreation=await runTx(expiredFork,{tx:createTxFromRLP(hexToBytes(signedCreation),{common:expiredFork.common}),block:lateCreationBlock});
  rejected(failedCreation);
- const creation=await runTx(f.vm,{tx:createTxFromRLP(hexToBytes(signedCreation),{common:f.vm.common}),block:creationBlock});
+ const creation=await runTx(f.vm,{tx:createTxFromRLP(hexToBytes(vmTransaction),{common:f.vm.common}),block:creationBlock});
  ok(creation);
  const [enrolled]=f.logs(creation,factory);
  assert.equal(enrolled.name,'WalletEnrolled');
@@ -353,7 +388,7 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  const reply=(sourceId,drift)=>({sourceId,async request(method,params){
   const reverted=drift==='late-revert';
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:rpcHex(f.time()+(drift==='late'||reverted?60n:0n))};
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:rpcHex(creationTimestamp+(drift==='late'||reverted?60n:0n))};
   if(method==='eth_getCode')return bytesToHex(await runtime(params[0]));
   if(method==='eth_call')return '0x'+(2n).toString(16).padStart(64,'0');
   assert.deepEqual(params,[creationHash]);
@@ -375,6 +410,25 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(creationReceipt.projection.chargeUnits,String(creation.totalGasSpent*9n+5n));
  assert.equal(creationReceipt.projection.refundUnits,String(80000050n-creation.totalGasSpent*9n-5n));
  assert.equal(creationReceipt.chargeAuthorized,false);
+ if(durableArchive){
+  const {controls,ledger,balance,funding}=ledgerFixture;
+  const {gasAccounts}=await import('../../services/control-foundation/src/gas-controls.ts');
+  const observed=await verifyFinalizedBaseWalletEnrollment({...creationEvidence,...durableArchive});
+  assert.equal(observed.cost.executionRef,durableArchive.executionRef);
+  const bytes=Buffer.from(JSON.stringify(observed)),args=[bytes,sha(bytes),durableArchive.expectedArchiveDigest,'d'.repeat(64)];
+  const closed=await Promise.all(Array.from({length:2},()=>controls.rehearseBaseWalletEnrollmentReceipt(...args)));
+  assert.deepEqual(closed[0],closed[1]);
+  assert.equal(closed[0].closure.chargeUnits,observed.projection.chargeUnits);
+  const accounts=gasAccounts(gas.quote),charge=BigInt(observed.projection.chargeUnits);
+  assert.equal(await balance(accounts.held),'0');
+  assert.equal(await balance(accounts.ethHeld),'0');
+  assert.equal(await balance(accounts.prepaid),String(BigInt(funding)-charge));
+  assert.equal(await balance(accounts.expense),String(charge));
+  const settled=(await ledger.verify()).head;
+  await controls.rehearseBaseWalletEnrollmentReceipt(...args);
+  assert.deepEqual((await ledger.verify()).head,settled);
+  t.diagnostic('Recovered the exact committed archive and reconciled the VM receipt once in PostgreSQL');
+ }
  for(const [drift,error] of [['missing-event',/one finalized paid wallet/],['late',/deadline/],['fees',/gas limits/],['disagree',/providers disagree/]])
   await assert.rejects(verifyFinalizedBaseWalletEnrollment({...creationEvidence,second:reply('enroll-two',drift)}),error);
  const failedReceipt=await verifyFinalizedBaseWalletEnrollmentFailure({...creationEvidence,
@@ -564,9 +618,11 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(fees.newRevision,'1');
  assert.equal(fees.networkWei,String(finalized.totalGasSpent*9n+5n));
  assert.equal(fees.cost.outcome,'SUCCESS');
+ assert.equal(fees.cost.executionRef,'eip155:8453:tx:'+submission.transactionHash);
  assert.equal(fees.ledgerPosted,false);
  const failed=await verifyFinalizedBaseRecoveryFailure({...receiptInput,first:chain('one','late-failure'),second:chain('two','late-failure')});
  assert.equal(failed.cost.outcome,'REVERT');
+ assert.equal(failed.cost.executionRef,fees.cost.executionRef);
  assert.equal(failed.outsideQuoteDeadline,true);
  assert.equal(failed.outsideQuotedFees,true);
  assert.equal(failed.customerChargeAllowed,false);

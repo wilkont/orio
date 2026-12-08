@@ -105,7 +105,7 @@ async function verifyFinalized(input,failed){
   chainId:'8453',account:intent.account,
   transactionId:intent.transactionId,transactionHash:hash,authorizationDigest,quoteDigest:quote.digest,
   submissionArchiveSha256:expectedArchiveDigest,...a,
-  cost:{operationId:intent.operationId,executionRef:`eip155:8453/tx:${hash}`,evidenceDigest,outcome:failed?'REVERT':'SUCCESS',
+  cost:{operationId:intent.operationId,executionRef:`eip155:8453:tx:${hash}`,evidenceDigest,outcome:failed?'REVERT':'SUCCESS',
    executionWei:a.executionWei,l1DataWei:a.l1DataWei,otherNetworkWei:a.otherNetworkWei},
   ledgerPosted:false,financialExecutionEnabled:false};
 }

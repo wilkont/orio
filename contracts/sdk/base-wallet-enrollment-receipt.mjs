@@ -103,7 +103,8 @@ async function verifyFinalizedEnrollment(input,failed){
   const outsideQuoteDeadline=timestamp>=BigInt(intent.validUntil);
   const outsideQuotedFees=BigInt(fees.outerL1Wei)>gasUnits(operation.l1DataFeeCapWei)||
    BigInt(fees.outerOperatorWei)>gasUnits(operation.otherNetworkFeeCapWei)||total>gasUnits(quote.maximumNetworkWei);
-  if(factoryHash!==intent.factoryRuntimeSha256||timestamp*1000n<BigInt(Date.parse(consentVerifiedAt))||
+  // A Base block commits seconds, while the retained consent records milliseconds.
+  if(factoryHash!==intent.factoryRuntimeSha256||timestamp<BigInt(Math.floor(Date.parse(consentVerifiedAt)/1000))||
     BigInt(fees.outerGasUsed)>signed.gasLimit||BigInt(fees.outerEffectiveGasPriceWei)>signed.maxFeePerGas||
     (!failed&&(outsideQuoteDeadline||outsideQuotedFees)))
    throw Error('Finalized wallet creation differs from the authorized runtime, deadline, or gas limits');
@@ -120,7 +121,7 @@ async function verifyFinalizedEnrollment(input,failed){
  const [a,b]=observed;
  if(gasDigest(a)!==gasDigest(b))throw Error('Finalized wallet enrollment providers disagree');
  const tag=failed?'ORIO-BASE-WALLET-ENROLLMENT-FAILURE/v1':'ORIO-BASE-WALLET-ENROLLMENT-RECEIPT/v1';
- const cost={operationId:operation.operationId,executionRef:`eip155:8453/tx:${hash}`,outcome:failed?'REVERT':'SUCCESS',
+ const cost={operationId:operation.operationId,executionRef:`eip155:8453:tx:${hash}`,outcome:failed?'REVERT':'SUCCESS',
   executionWei:a.outerExecutionWei,l1DataWei:a.outerL1Wei,otherNetworkWei:a.outerOperatorWei,
   evidenceDigest:gasDigest([tag,expectedArchiveDigest,authorizationDigest,hash,a])};
  return {status:failed?'FINALIZED_BASE_WALLET_ENROLLMENT_FAILURE_OBSERVED':'FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED',
