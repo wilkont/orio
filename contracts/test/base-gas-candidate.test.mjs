@@ -11,7 +11,7 @@ import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
 import {prepareBaseWalletEnrollmentRelay,quoteBaseWalletEnrollmentGas,verifyBaseWalletEnrollmentGasConsent} from '../sdk/base-wallet-enrollment-gas.mjs';
-import {verifyFinalizedBaseWalletEnrollment,verifySignedBaseWalletEnrollmentSubmission} from '../sdk/base-wallet-enrollment-receipt.mjs';
+import {verifyFinalizedBaseWalletEnrollment,verifyFinalizedBaseWalletEnrollmentFailure,verifySignedBaseWalletEnrollmentSubmission} from '../sdk/base-wallet-enrollment-receipt.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
 import {prepareBaseRecoverySigningDraft} from '../sdk/base-wallet-recovery-preparation.mjs';
@@ -233,6 +233,10 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.ok(!JSON.stringify(binding).includes(signedCreation));
  assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...archivedCreation,now:enrollmentNow(60)}),/authorized time window/);
  const creationBlock=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
+ const expiredFork=await f.vm.shallowCopy();
+ const lateCreationBlock=createBlock({header:{number:1n,timestamp:f.time()+60n,gasLimit:30_000_000n,baseFeePerGas:7n}},{common:expiredFork.common});
+ const failedCreation=await runTx(expiredFork,{tx:createTxFromRLP(hexToBytes(signedCreation),{common:expiredFork.common}),block:lateCreationBlock});
+ rejected(failedCreation);
  const creation=await runTx(f.vm,{tx:createTxFromRLP(hexToBytes(signedCreation),{common:f.vm.common}),block:creationBlock});
  ok(creation);
  const [enrolled]=f.logs(creation,factory);
@@ -240,8 +244,9 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.deepEqual([...enrolled.args].map(value=>value.toLowerCase()),[predicted,owner.address.toLowerCase(),f.sender.toLowerCase(),salt]);
  const creationHash=keccak256(signedCreation),rpcHex=value=>'0x'+value.toString(16);
  const reply=(sourceId,drift)=>({sourceId,async request(method,params){
+  const reverted=drift==='late-revert';
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:rpcHex(f.time()+(drift==='late'?60n:0n))};
+  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:rpcHex(f.time()+(drift==='late'||reverted?60n:0n))};
   if(method==='eth_getCode')return bytesToHex(await runtime(params[0]));
   if(method==='eth_call')return '0x'+(2n).toString(16).padStart(64,'0');
   assert.deepEqual(params,[creationHash]);
@@ -249,10 +254,11 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
   if(method==='eth_getTransactionByHash')return {...shared,hash:creationHash,chainId:'0x2105',value:'0x0',nonce:rpcHex(enrollmentNonce),
    gas:rpcHex(8000000n),input:guardedDraft.transaction.data,maxFeePerGas:'0xa',maxPriorityFeePerGas:'0x2',accessList:[]};
   assert.equal(method,'eth_getTransactionReceipt');
-  const logs=drift==='missing-event'?[]:creation.execResult.logs.map(([address,topics,data],index)=>({address:bytesToHex(address),
+  const logs=drift==='missing-event'||reverted?[]:creation.execResult.logs.map(([address,topics,data],index)=>({address:bytesToHex(address),
    topics:topics.map(bytesToHex),data:bytesToHex(data),removed:false,logIndex:rpcHex(index),blockHash,blockNumber:'0x1',transactionHash:creationHash}));
-  return {...shared,transactionHash:creationHash,status:'0x1',gasUsed:rpcHex(creation.totalGasSpent),effectiveGasPrice:'0x9',
-   l1Fee:drift==='fees'?'0x15':drift==='disagree'?'0x4':'0x3',operatorFee:'0x2',logs};
+  return {...shared,transactionHash:creationHash,status:reverted?'0x0':'0x1',
+   gasUsed:rpcHex(reverted?failedCreation.totalGasSpent:creation.totalGasSpent),effectiveGasPrice:'0x9',
+   l1Fee:drift==='fees'||reverted?'0x15':drift==='disagree'?'0x4':'0x3',operatorFee:'0x2',logs};
  }});
  const creationEvidence={...archivedCreation,first:reply('enroll-one'),second:reply('enroll-two')};
  const creationReceipt=await verifyFinalizedBaseWalletEnrollment(creationEvidence);
@@ -264,6 +270,13 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(creationReceipt.chargeAuthorized,false);
  for(const [drift,error] of [['missing-event',/one finalized paid wallet/],['late',/deadline/],['fees',/gas limits/],['disagree',/providers disagree/]])
   await assert.rejects(verifyFinalizedBaseWalletEnrollment({...creationEvidence,second:reply('enroll-two',drift)}),error);
+ const failedReceipt=await verifyFinalizedBaseWalletEnrollmentFailure({...creationEvidence,
+  first:reply('enroll-one','late-revert'),second:reply('enroll-two','late-revert')});
+ assert.equal(failedReceipt.cost.outcome,'REVERT');
+ assert.equal(failedReceipt.receipt.outsideQuoteDeadline,true);
+ assert.equal(failedReceipt.receipt.outsideQuotedFees,true);
+ assert.deepEqual(failedReceipt.projection,{customerCharged:false,chargeUnits:'0',refundUnits:gas.quote.maximumPaymentUnits});
+ await assert.rejects(verifyFinalizedBaseWalletEnrollmentFailure(creationEvidence),/failed or receipt mismatch/);
  rejected(await f.call(factory,'createAccountFor',guardedArgs));
  assert.deepEqual(f.logs(await f.call(factory,'createAccount',args),factory),[]);
  await assert.rejects(prepareBaseWalletEnrollment(enrollmentInput),/already has runtime/);

@@ -33,9 +33,10 @@ export function gasAccounts(quote: Pick<GasQuote, 'ownerRef' | 'paymentAsset' | 
 }
 interface Reservation { quote: GasQuote; authorization_digest: string; reserve_sequence: string }
 type CompanyBundleRevertClosure = {status:'COMPANY_PAID_BUNDLE_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
+type WalletEnrollmentRevertClosure = {status:'COMPANY_PAID_WALLET_ENROLLMENT_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
 type CompanyOuterRevertPolicy = {mode:'COMPANY_PAYS_OUTER_REVERT';expectedPaymasterRuntimeSha256:string;
   nonceCheckpoint:{blockNumber:string;blockHash:string}};
-interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure; policy_digest: string | null; journal_sequence: string }
+interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure | WalletEnrollmentRevertClosure; policy_digest: string | null; journal_sequence: string }
 function unbookedExpense(quote: GasQuote, item: { evidence: GasCost; expense_sequence: string | null }): boolean {
   return !item.expense_sequence && validateGasCost(quote, item.evidence) > 0n;
 }
@@ -1078,7 +1079,7 @@ export class GasControls {
     });
   }
 
-  /** Settle one independently verified guarded creation from the exact bound native submission. */
+  /** Settle one independently verified guarded creation or company-paid revert from the exact bound native submission. */
   async rehearseBaseWalletEnrollmentReceipt(bytes:Buffer,expectedReportDigest:string,expectedArchiveDigest:string,policyDigest:string){
     const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
     if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
@@ -1094,18 +1095,21 @@ export class GasControls {
     const {outerExecutionWei,outerL1Wei,outerOperatorWei,outerGasUsed,outerEffectiveGasPriceWei,blockTimestamp}=receipt;
     const operationId='create-base-wallet',executionRef='eip155:8453:tx:'+transactionHash;
     const {evidenceDigest}=rawCost;
-    if(report.status!=='FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED'||report.chainId!=='8453'||
+    const failed=report.status==='FINALIZED_BASE_WALLET_ENROLLMENT_FAILURE_OBSERVED';
+    const outcome=failed?'REVERT':'SUCCESS';
+    const tag=failed?'ORIO-BASE-WALLET-ENROLLMENT-FAILURE/v1':'ORIO-BASE-WALLET-ENROLLMENT-RECEIPT/v1';
+    if((!failed&&report.status!=='FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED')||report.chainId!=='8453'||
       [report.chargeAuthorized,report.ledgerPosted,report.financialExecutionEnabled].some(value=>value!==false)||
       report.submissionArchiveSha256!==expectedArchiveDigest||!address(account)||!address(ownerRef)||account===ownerRef||
       transactionId!=='base-wallet-enrollment:'+account||typeof transactionHash!=='string'||!transactionHash.startsWith('0x')||
-      !digest(transactionHash.slice(2))||![quoteDigest,authorizationDigest,receipt.walletRuntimeSha256].every(digest)||
-      rawCost.operationId!==operationId||rawCost.executionRef!==executionRef||rawCost.outcome!=='SUCCESS'||
+      !digest(transactionHash.slice(2))||![quoteDigest,authorizationDigest].every(digest)||
+      (!failed&&!digest(receipt.walletRuntimeSha256))||rawCost.operationId!==operationId||rawCost.executionRef!==executionRef||rawCost.outcome!==outcome||
       rawCost.executionWei!==outerExecutionWei||rawCost.l1DataWei!==outerL1Wei||rawCost.otherNetworkWei!==outerOperatorWei||
       typeof outerExecutionWei!=='string'||typeof outerL1Wei!=='string'||typeof outerOperatorWei!=='string'||
       typeof outerGasUsed!=='string'||typeof outerEffectiveGasPriceWei!=='string'||typeof blockTimestamp!=='string'||!digest(evidenceDigest)||
-      evidenceDigest!==gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-RECEIPT/v1',expectedArchiveDigest,authorizationDigest,transactionHash,receipt]))
+      evidenceDigest!==gasDigest([tag,expectedArchiveDigest,authorizationDigest,transactionHash,receipt]))
       throw Error('Invalid finalized wallet enrollment evidence');
-    const cost:GasCost={operationId,executionRef,outcome:'SUCCESS',evidenceDigest,
+    const cost:GasCost={operationId,executionRef,outcome,evidenceDigest,
       executionWei:outerExecutionWei,l1DataWei:outerL1Wei,otherNetworkWei:outerOperatorWei};
     const blockTime=gasUnits(blockTimestamp,true),gasUsed=gasUnits(outerGasUsed,true),price=gasUnits(outerEffectiveGasPriceWei,true);
     if(gasUsed*price!==gasUnits(cost.executionWei,true))throw Error('Wallet enrollment execution cost is inconsistent');
@@ -1118,16 +1122,20 @@ export class GasControls {
         quote.paymentMethod!=='PREPAID'||quote.paymentKind!=='STABLECOIN'||
         quote.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
         reservation.authorization_digest!==authorizationDigest||quote.operations.length!==1||operation?.operationId!==operationId||
-        blockTime*1000n<BigInt(Date.parse(quote.estimatedAt))||blockTime>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000)))
+        blockTime*1000n<BigInt(Date.parse(quote.estimatedAt)))
         throw Error('Finalized wallet creation differs from the committed gas hold');
       const submission=(await client.query(`SELECT execution_ref,archive_sha256 FROM orio_gas.local_wallet_enrollment_submissions
         WHERE transaction_id=$1 AND operation_id=$2`,[transactionId,operationId])).rows[0];
       if(submission?.execution_ref!==executionRef||submission.archive_sha256!==expectedArchiveDigest)
         throw Error('Finalized wallet creation lacks the exact bound native submission');
+      const actual=validateGasCost(quote,cost),held=gasUnits(quote.maximumNetworkWei);
+      const expired=blockTime>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000));
+      const overCap=gasUnits(cost.l1DataWei)>gasUnits(operation.l1DataFeeCapWei)||gasUnits(cost.otherNetworkWei)>gasUnits(operation.otherNetworkFeeCapWei)||actual>held;
       const result=reconcileGas(quote,[cost]);
+      const failureProjection={customerCharged:false,chargeUnits:'0',refundUnits:quote.maximumPaymentUnits};
       if(gasUsed>gasUnits(operation.executionGasLimit)||price>gasUnits(operation.maxFeePerGasWei)||
-        gasUnits(cost.l1DataWei)>gasUnits(operation.l1DataFeeCapWei)||gasUnits(cost.otherNetworkWei)>gasUnits(operation.otherNetworkFeeCapWei)||
-        result.status!=='SETTLED'||gasDigest(result)!==gasDigest(report.projection))
+        (failed?(receipt.outsideQuoteDeadline!==expired||receipt.outsideQuotedFees!==overCap||gasDigest(failureProjection)!==gasDigest(report.projection)):
+          (expired||overCap||result.status!=='SETTLED'||gasDigest(result)!==gasDigest(report.projection))))
         throw Error('Wallet enrollment expense is not collectible under the exact quote');
       await client.query('INSERT INTO orio_gas.local_wallet_enrollment_receipts VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
         [transactionId,executionRef,expectedArchiveDigest,expectedReportDigest]);
@@ -1135,11 +1143,39 @@ export class GasControls {
         FROM orio_gas.local_wallet_enrollment_receipts WHERE transaction_id=$1`,[transactionId])).rows[0];
       if(proof?.execution_ref!==executionRef||proof.archive_sha256!==expectedArchiveDigest||proof.report_sha256!==expectedReportDigest)
         throw Error('Conflicting retained wallet enrollment receipt');
+      if(failed){
+        const closure=await this.closeFailedWalletEnrollment(client,quote,cost,policyDigest,actual,held);
+        return {scope:'DISPOSABLE_LOCAL_BASE_WALLET_ENROLLMENT_REHEARSAL' as const,closure,financialExecutionEnabled:false};
+      }
       if(await this.recordCostLocked(client,transactionId,quote,cost)!=='RECORDED')throw Error('Wallet enrollment expense could not be posted');
       const closure=await this.settleLocked(client,transactionId,quote,policyDigest);
       if(closure.status!=='SETTLED')throw Error('Wallet enrollment gas hold could not be closed');
       return {scope:'DISPOSABLE_LOCAL_BASE_WALLET_ENROLLMENT_REHEARSAL' as const,closure,financialExecutionEnabled:false};
     });
+  }
+
+  private async closeFailedWalletEnrollment(client:PoolClient,quote:GasQuote,cost:GasCost,policyDigest:string,actual:bigint,held:bigint){
+    const id=quote.transactionId;
+    const result:WalletEnrollmentRevertClosure={status:'COMPANY_PAID_WALLET_ENROLLMENT_REVERT',actualNetworkWei:String(actual),
+      chargeUnits:'0',refundUnits:quote.maximumPaymentUnits,customerCharged:false};
+    const previous=await this.closure(client,id);
+    if(previous){
+      if(previous.kind!=='SETTLED'||previous.policy_digest!==policyDigest||gasDigest(previous.result)!==gasDigest(result))
+        throw Error('Conflicting failed wallet enrollment closure');
+      return result;
+    }
+    const accounts=gasAccounts(quote);
+    await this.account(client,accounts.expense,'native:8453:ETH','debit');
+    const journal=await this.journal(client,'gas_wallet_enrollment_revert:'+gasDigest(id),'Company-paid enrollment expense and full gas prepayment refund',[
+      {accountId:accounts.held,side:'debit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.prepaid,side:'credit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.ethHeld,side:'credit',units:String(held)},
+      {accountId:accounts.expense,side:'debit',units:String(actual)},
+      {accountId:accounts.ethAvailable,side:actual>held?'credit':'debit',units:String(actual>held?actual-held:held-actual)},
+    ]);
+    await client.query('INSERT INTO orio_gas.costs VALUES($1,$2,$3::jsonb,$4)',[id,cost.operationId,JSON.stringify(cost),journal.sequence]);
+    await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,$4,$5)',[id,'SETTLED',JSON.stringify(result),policyDigest,journal.sequence]);
+    return result;
   }
 
   async cancelUnsubmitted(transactionId: string): Promise<void> {

@@ -243,6 +243,32 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  const stored=(await pool.query('SELECT execution_ref FROM orio_gas.submissions')).rows;
  assert.deepEqual(stored,[{execution_ref:first.executionRef}]);
  assert.equal((await pool.query('SELECT purpose FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].purpose,'WALLET_ENROLLMENT');
+ const failedHash='0x'+'5'.repeat(64),failedArchive='c'.repeat(64);
+ const failedSubmission=await controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,{transactionHash:failedHash,
+  relayNonce:'43',submissionArchiveSha256:failedArchive}));
+ const failedReport=(derive=(report:Record<string,unknown>)=>report)=>{
+  const receipt={outerExecutionWei:'100',outerGasUsed:'50',outerEffectiveGasPriceWei:'2',outerL1Wei:'250',outerOperatorWei:'5',
+   blockTimestamp:String(Math.ceil(Date.parse(q2.expiresAt)/1000)),blockHash:'0x'+'e'.repeat(64),blockNumber:'12',
+   outsideQuoteDeadline:true,outsideQuotedFees:true};
+  const failedCost:GasCost={operationId:'create-base-wallet',executionRef:failedSubmission.executionRef,outcome:'REVERT',
+   executionWei:'100',l1DataWei:'250',otherNetworkWei:'5',
+   evidenceDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-FAILURE/v1',failedArchive,evidence,failedHash,receipt])};
+  const bytes=Buffer.from(JSON.stringify(derive({status:'FINALIZED_BASE_WALLET_ENROLLMENT_FAILURE_OBSERVED',chainId:'8453',transactionId:q2.transactionId,
+   ownerRef,account:other,transactionHash:failedHash,quoteDigest:q2.digest,authorizationDigest:evidence,submissionArchiveSha256:failedArchive,
+   receipt,cost:failedCost,projection:{customerCharged:false,chargeUnits:'0',refundUnits:q2.maximumPaymentUnits},
+   chargeAuthorized:false,ledgerPosted:false,financialExecutionEnabled:false})));
+  return [bytes,createHash('sha256').update(bytes).digest('hex'),failedArchive,policy] as const;
+ };
+ await assert.rejects(controls.rehearseBaseWalletEnrollmentReceipt(...failedReport(report=>({...report,
+  projection:{customerCharged:true,chargeUnits:'1',refundUnits:'102'}}))),/not collectible/);
+ const failedClosures=await Promise.all(Array.from({length:2},()=>controls.rehearseBaseWalletEnrollmentReceipt(...failedReport())));
+ assert.deepEqual(failedClosures[0],failedClosures[1]);
+ assert.deepEqual(failedClosures[0]!.closure,{status:'COMPANY_PAID_WALLET_ENROLLMENT_REVERT',actualNetworkWei:'355',chargeUnits:'0',
+  refundUnits:q2.maximumPaymentUnits,customerCharged:false});
+ assert.equal(await balance(ledger,gasAccounts(q2).prepaid),'947');
+ assert.equal(await balance(ledger,gasAccounts(q2).ethAvailable),'520');
+ assert.equal(await balance(ledger,gasAccounts(q2).expense),'480');
+ assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_wallet_enrollment_receipts')).rows[0].n,'2');
 }));
 
 for(const scenario of ['success','user-revert','outer-revert'] as const){
