@@ -18,8 +18,7 @@ CREATE TABLE orio_gas.local_wallet_enrollment_drafts (
  preparation_digest text NOT NULL CHECK (preparation_digest ~ '^[a-f0-9]{64}$'),
  signing_digest text NOT NULL CHECK (signing_digest ~ '^0x[a-f0-9]{64}$'),
  observed_at timestamptz NOT NULL,
- expires_at timestamptz NOT NULL,
- FOREIGN KEY (relayer,relay_nonce) REFERENCES orio_gas.local_base_relayer_nonce_claims(relayer,nonce)
+ expires_at timestamptz NOT NULL
 );
 CREATE TABLE orio_gas.local_wallet_enrollment_signing_claims (
  transaction_id text PRIMARY KEY REFERENCES orio_gas.local_wallet_enrollment_drafts,
@@ -48,6 +47,37 @@ CREATE TABLE orio_gas.local_wallet_enrollment_receipts (
  archive_sha256 text NOT NULL CHECK (archive_sha256 ~ '^[a-f0-9]{64}$'),
  report_sha256 text NOT NULL CHECK (report_sha256 ~ '^[a-f0-9]{64}$')
 );
+
+-- A staged draft remains immutable even when its unsigned nonce lease is released.
+CREATE FUNCTION orio_gas.require_local_wallet_enrollment_nonce() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM orio_gas.local_base_relayer_nonce_claims
+   WHERE (relayer,nonce,transaction_id,purpose)=(NEW.relayer,NEW.relay_nonce,NEW.transaction_id,'WALLET_ENROLLMENT')) THEN
+  RAISE EXCEPTION 'Wallet enrollment draft lacks its exact nonce claim';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER require_nonce BEFORE INSERT ON orio_gas.local_wallet_enrollment_drafts
+ FOR EACH ROW EXECUTE FUNCTION orio_gas.require_local_wallet_enrollment_nonce();
+
+CREATE FUNCTION orio_gas.guard_local_relayer_nonce_release() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='DELETE' AND OLD.purpose='WALLET_ENROLLMENT' AND EXISTS (
+  SELECT 1 FROM orio_gas.local_wallet_enrollment_drafts d JOIN orio_gas.closures c USING(transaction_id)
+  WHERE (d.transaction_id,d.relayer,d.relay_nonce)=(OLD.transaction_id,OLD.relayer,OLD.nonce)
+   AND d.expires_at<=clock_timestamp() AND c.kind='CANCELLED'
+   AND c.result->>'reason'='EXPIRED_UNSIGNED_WALLET_ENROLLMENT'
+   AND NOT EXISTS (SELECT 1 FROM orio_gas.local_wallet_enrollment_signing_claims s WHERE s.transaction_id=d.transaction_id)
+   AND NOT EXISTS (SELECT 1 FROM orio_gas.submissions s WHERE s.transaction_id=d.transaction_id)) THEN
+  RETURN OLD;
+ END IF;
+ RAISE EXCEPTION 'Relayer nonce claim is immutable without an expired unsigned enrollment refund';
+END $$;
+DROP TRIGGER immutable_rows ON orio_gas.local_base_relayer_nonce_claims;
+CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_base_relayer_nonce_claims
+ FOR EACH ROW EXECUTE FUNCTION orio_gas.guard_local_relayer_nonce_release();
+REVOKE ALL ON FUNCTION orio_gas.require_local_wallet_enrollment_nonce(),orio_gas.guard_local_relayer_nonce_release() FROM PUBLIC;
+
 REVOKE ALL ON orio_gas.local_wallet_enrollment_drafts,orio_gas.local_wallet_enrollment_submissions,
  orio_gas.local_wallet_enrollment_signing_claims,orio_gas.local_wallet_enrollment_receipts FROM PUBLIC;
 CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_wallet_enrollment_drafts

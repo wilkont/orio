@@ -1305,15 +1305,51 @@ export class GasControls {
         throw new Error('Gas reservation supports a pending withdrawal and cannot be cancelled separately');
       if ((await client.query('SELECT 1 FROM orio_gas.submissions WHERE transaction_id=$1', [transactionId])).rowCount)
         throw new Error('Prepared execution requires reconciliation, not cancellation');
-      const accounts = gasAccounts(quote);
-      const receipt = await this.journal(client, 'gas_close:' + gasDigest(transactionId), 'Release unsubmitted gas reservation', [
-        { accountId: accounts.held, side: 'debit', units: quote.maximumPaymentUnits },
-        { accountId: accounts.prepaid, side: 'credit', units: quote.maximumPaymentUnits },
-        { accountId: accounts.ethAvailable, side: 'debit', units: quote.maximumNetworkWei },
-        { accountId: accounts.ethHeld, side: 'credit', units: quote.maximumNetworkWei },
-      ]);
-      await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,NULL,$4)',
-        [transactionId, 'CANCELLED', JSON.stringify({ refundUnits: quote.maximumPaymentUnits }), receipt.sequence]);
+      await this.releaseUnsubmittedGas(client,quote);
     });
+  }
+
+  /** Release an expired draft only when the protected broker never consumed a signing claim. */
+  async expireUnsignedWalletEnrollmentRehearsal(transactionId:string){
+    const db=this.walletEnrollmentDatabase();
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment expiry identity');
+      const {quote}=await this.locked(client,transactionId);
+      const previous=await this.closure(client,transactionId);
+      const reason='EXPIRED_UNSIGNED_WALLET_ENROLLMENT';
+      const result={status:reason,transactionId,refundUnits:quote.maximumPaymentUnits,releaseNetworkWei:quote.maximumNetworkWei,
+        financialExecutionEnabled:false};
+      if(previous){
+        if(previous.kind==='CANCELLED'&&chainObject(previous.result).reason===reason)
+          return {...result,journalSequence:previous.journal_sequence};
+        throw Error('Gas reservation is closed');
+      }
+      const stage=(await client.query(`SELECT relayer,relay_nonce::text AS nonce,expires_at,
+        EXISTS (SELECT 1 FROM orio_gas.local_wallet_enrollment_signing_claims WHERE transaction_id=$1) AS claimed,
+        EXISTS (SELECT 1 FROM orio_gas.submissions WHERE transaction_id=$1) AS submitted
+        FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(!stage)throw Error('Wallet enrollment draft is missing');
+      if(stage.claimed||stage.submitted)throw Error('Wallet enrollment may have been signed and requires reconciliation');
+      if(Date.parse(await this.now(client))<stage.expires_at.getTime())throw Error('Wallet enrollment draft has not expired');
+      const journalSequence=await this.releaseUnsubmittedGas(client,quote,reason);
+      const removed=await client.query(`DELETE FROM orio_gas.local_base_relayer_nonce_claims
+        WHERE (relayer,nonce,transaction_id,purpose)=($1,$2,$3,'WALLET_ENROLLMENT')`,[stage.relayer,stage.nonce,transactionId]);
+      if(removed.rowCount!==1)throw Error('Exact unsigned wallet enrollment nonce lease could not be released');
+      return {...result,journalSequence};
+    });
+  }
+
+  private async releaseUnsubmittedGas(client:PoolClient,quote:GasQuote,reason?:'EXPIRED_UNSIGNED_WALLET_ENROLLMENT'){
+    const accounts=gasAccounts(quote);
+    const receipt=await this.journal(client,'gas_close:'+gasDigest(quote.transactionId),'Release unsubmitted gas reservation',[
+      {accountId:accounts.held,side:'debit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.prepaid,side:'credit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.ethAvailable,side:'debit',units:quote.maximumNetworkWei},
+      {accountId:accounts.ethHeld,side:'credit',units:quote.maximumNetworkWei},
+    ]);
+    await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,NULL,$4)',
+      [quote.transactionId,'CANCELLED',JSON.stringify({refundUnits:quote.maximumPaymentUnits,reason}),receipt.sequence]);
+    return receipt.sequence;
   }
 }

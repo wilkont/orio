@@ -178,10 +178,11 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
   '032_base_company_bundle_local_close.sql','033_base_company_bundle_local_submission.sql','038_base_wallet_enrollment_local_submission.sql'])
   await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
  const ownerRef='0x'+'1'.repeat(40),relayer='0x'+'2'.repeat(40),account='0x'+'3'.repeat(40);
- const enrollmentQuote=(target:string)=>{
+ const enrollmentQuote=(target:string,expiresAt?:string)=>{
   const base=quote();
   return quoteGas({...base,transactionId:'base-wallet-enrollment:'+target,ownerRef,chainId:'8453',action:'OTHER',
    paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+   expiresAt:expiresAt??base.expiresAt,
    operations:[{...base.operations[0]!,operationId:'create-base-wallet'}]},base.estimatedAt);
  };
  const draft=async(q:GasQuote,target:string,nonce='42',time=Math.floor(Date.now()/1000))=>{
@@ -321,6 +322,48 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  assert.equal(await balance(ledger,gasAccounts(q2).ethAvailable),'520');
  assert.equal(await balance(ledger,gasAccounts(q2).expense),'480');
  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.local_wallet_enrollment_receipts')).rows[0].n,'2');
+
+ const deadline=(Math.floor(Date.now()/1000)+4)*1000;
+ const unsignedTarget='0x'+'6'.repeat(40),claimedTarget='0x'+'7'.repeat(40);
+ const unsignedQuote=enrollmentQuote(unsignedTarget,new Date(deadline).toISOString());
+ const claimedQuote=enrollmentQuote(claimedTarget,new Date(deadline).toISOString());
+ await controls.reserve(unsignedQuote,authorization(unsignedQuote));
+ await controls.reserve(claimedQuote,authorization(claimedQuote));
+ const abandoned=await draft(unsignedQuote,unsignedTarget,'44'),uncertain=await draft(claimedQuote,claimedTarget,'45');
+ await controls.stageBaseWalletEnrollmentRehearsal(...abandoned.args);
+ await controls.stageBaseWalletEnrollmentRehearsal(...uncertain.args);
+ await controls.claimWalletEnrollmentSigningRehearsal(approve(claimedQuote,uncertain,{expiresAt:deadline-100}),trust);
+ await assert.rejects(controls.expireUnsignedWalletEnrollmentRehearsal(unsignedQuote.transactionId),/has not expired/);
+ await assert.rejects(pool.query('DELETE FROM orio_gas.local_base_relayer_nonce_claims WHERE transaction_id=$1',
+  [unsignedQuote.transactionId]),/immutable without an expired unsigned enrollment refund/);
+ await setTimeout(Math.max(0,deadline-Date.now()+25));
+ await assert.rejects(controls.expireUnsignedWalletEnrollmentRehearsal(claimedQuote.transactionId),/may have been signed/);
+ const beforeExpiry=(await ledger.verify()).head;
+ await pool.query(`CREATE FUNCTION public.reject_enrollment_nonce_release() RETURNS trigger LANGUAGE plpgsql AS $$
+   BEGIN RAISE EXCEPTION 'tested nonce release failure'; END $$;
+   CREATE TRIGGER reject_test_nonce_release BEFORE DELETE ON orio_gas.local_base_relayer_nonce_claims
+     FOR EACH ROW EXECUTE FUNCTION public.reject_enrollment_nonce_release()`);
+ await assert.rejects(controls.expireUnsignedWalletEnrollmentRehearsal(unsignedQuote.transactionId),/tested nonce release failure/);
+ assert.deepEqual((await ledger.verify()).head,beforeExpiry);
+ assert.equal(await balance(ledger,gasAccounts(unsignedQuote).held),unsignedQuote.maximumPaymentUnits);
+ assert.equal(await balance(ledger,gasAccounts(unsignedQuote).ethHeld),unsignedQuote.maximumNetworkWei);
+ await pool.query('DROP TRIGGER reject_test_nonce_release ON orio_gas.local_base_relayer_nonce_claims');
+ const releases=await Promise.all(Array.from({length:2},()=>controls.expireUnsignedWalletEnrollmentRehearsal(unsignedQuote.transactionId)));
+ assert.deepEqual(releases[0],releases[1]);
+ assert.equal(releases[0]!.status,'EXPIRED_UNSIGNED_WALLET_ENROLLMENT');
+ assert.equal(await balance(ledger,gasAccounts(unsignedQuote).held),'0');
+ assert.equal(await balance(ledger,gasAccounts(unsignedQuote).ethHeld),'0');
+ assert.equal(await balance(ledger,gasAccounts(claimedQuote).held),claimedQuote.maximumPaymentUnits);
+ assert.equal(await balance(ledger,gasAccounts(claimedQuote).ethHeld),claimedQuote.maximumNetworkWei);
+ assert.equal((await pool.query('SELECT draft_sha256 FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1',
+  [unsignedQuote.transactionId])).rows[0].draft_sha256,abandoned.draftSha256);
+ const retryTarget='0x'+'8'.repeat(40),retry=enrollmentQuote(retryTarget);
+ await controls.reserve(retry,authorization(retry));
+ const retryDraft=await draft(retry,retryTarget,'44');
+ await controls.stageBaseWalletEnrollmentRehearsal(...retryDraft.args);
+ const nonce=(await pool.query('SELECT transaction_id FROM orio_gas.local_base_relayer_nonce_claims WHERE relayer=$1 AND nonce=44',[relayer])).rows[0];
+ assert.equal(nonce.transaction_id,retry.transactionId);
+ assert.deepEqual(await controls.expireUnsignedWalletEnrollmentRehearsal(unsignedQuote.transactionId),releases[0]);
 }));
 
 for(const scenario of ['success','user-revert','outer-revert'] as const){
