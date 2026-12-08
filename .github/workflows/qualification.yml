@@ -105,3 +105,4 @@ jobs:
           "$RUNNER_TEMP/orio-cfn-tests/bin/python" -m pip install 'cfn-lint==1.60.0'
       - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/python" -m unittest discover -p "test_*.py"'
         working-directory: infrastructure/aws
+      - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-ledger-recovery-api.yaml'

@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Temporary private STS and RDS metadata access for one ORIO ledger recovery audit.
+Parameters:
+  FoundationVpc:
+    Type: AWS::EC2::VPC::Id
+  MaintenanceSubnet:
+    Type: AWS::EC2::Subnet::Id
+  MaintenanceGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  AuditedDatabase:
+    Type: String
+    AllowedPattern: 'orio-base-ledger-(prod|restore-[a-f0-9]{12})'
+    Description: The sole database whose RDS metadata this audit phase may inspect.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  EndpointGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      GroupDescription: Allow HTTPS from the dedicated recovery maintenance session.
+      VpcId: !Ref FoundationVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref MaintenanceGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 1
+          ToPort: 1
+          CidrIp: 127.0.0.1/32
+  MaintenanceApiEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: Target
+    Properties:
+      GroupId: !Ref MaintenanceGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !GetAtt EndpointGroup.GroupId
+  IdentityEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      ServiceName: com.amazonaws.us-east-1.sts
+      VpcEndpointType: Interface
+      VpcId: !Ref FoundationVpc
+      SubnetIds: [!Ref MaintenanceSubnet]
+      PrivateDnsEnabled: true
+      SecurityGroupIds: [!GetAtt EndpointGroup.GroupId]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: sts:GetCallerIdentity
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: arn:aws:iam::720232346199:root
+  DatabaseMetadataEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      ServiceName: com.amazonaws.us-east-1.rds
+      VpcEndpointType: Interface
+      VpcId: !Ref FoundationVpc
+      SubnetIds: [!Ref MaintenanceSubnet]
+      PrivateDnsEnabled: true
+      SecurityGroupIds: [!GetAtt EndpointGroup.GroupId]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: rds:DescribeDBInstances
+            Resource: !Sub arn:aws:rds:us-east-1:720232346199:db:${AuditedDatabase}
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: arn:aws:iam::720232346199:root
+Outputs:
+  EndpointGroupId:
+    Condition: Target
+    Value: !GetAtt EndpointGroup.GroupId
+  IdentityEndpointId:
+    Condition: Target
+    Value: !Ref IdentityEndpoint
+  DatabaseMetadataEndpointId:
+    Condition: Target
+    Value: !Ref DatabaseMetadataEndpoint
