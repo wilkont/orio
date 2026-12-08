@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One ORIO Base read-only RPC gateway in the isolated, inspected egress VPC.
+Parameters:
+  Gateway:
+    Type: String
+    AllowedValues: [primary, secondary]
+  EgressVpc:
+    Type: AWS::EC2::VPC::Id
+    Description: Reviewed egress VPC separate from production ledger resources.
+  InspectedPrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two private subnets in different zones with inspected egress routes.
+  CertificateArn:
+    Type: String
+    AllowedPattern: 'arn:aws:acm:us-east-1:720232346199:certificate/[0-9a-f-]{36}'
+  ImageSha256:
+    Type: String
+    AllowedPattern: '[0-9a-f]{64}'
+  ProviderHostname:
+    Type: String
+    AllowedPattern: '(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*'
+    MaxLength: 127
+  ProviderSecretSuffix:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9]{6}'
+    Description: Exact ARN suffix of the dedicated provider secret encrypted by the AWS-managed key.
+  ProviderUsesBearer:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+  Bearer: !Equals [!Ref ProviderUsesBearer, 'true']
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Condition: Target
+    Properties:
+      LogGroupName: !Sub '/orio/base-rpc/${Gateway}'
+      RetentionInDays: 30
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': '720232346199'}
+              ArnLike: {'aws:SourceArn': 'arn:aws:ecs:us-east-1:720232346199:*'}
+      Policies:
+        - PolicyName: PullGatewayAndInjectOneProviderSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: arn:aws:ecr:us-east-1:720232346199:repository/orio/base-rpc-gateway
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:aws:secretsmanager:us-east-1:720232346199:secret:orio/base-rpc/${Gateway}-${ProviderSecretSuffix}'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:aws:logs:us-east-1:720232346199:log-group:${Logs}:log-stream:gateway/*'
+  GatewayGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      GroupDescription: RPC task HTTPS egress through the verified egress VPC firewall
+      VpcId: !Ref EgressVpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: '0.0.0.0/0'}
+  ListenerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      GroupDescription: PrivateLink listener to the exact gateway process port
+      VpcId: !Ref EgressVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          DestinationSecurityGroupId: !Ref GatewayGroup
+  GatewayIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Target
+    Properties:
+      GroupId: !Ref GatewayGroup
+      SourceSecurityGroupId: !Ref ListenerGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: Target
+    Properties:
+      Type: network
+      Scheme: internal
+      Subnets: !Ref InspectedPrivateSubnets
+      SecurityGroups: [!Ref ListenerGroup]
+      EnforceSecurityGroupInboundRulesOnPrivateLinkTraffic: 'off'
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: Target
+    Properties:
+      VpcId: !Ref EgressVpc
+      Protocol: TCP
+      Port: 8080
+      TargetType: ip
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      Matcher: {HttpCode: '200'}
+  TlsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: Target
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: TLS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref TargetGroup}]
+  EndpointService:
+    Type: AWS::EC2::VPCEndpointService
+    Condition: Target
+    DependsOn: TlsListener
+    Properties:
+      AcceptanceRequired: true
+      NetworkLoadBalancerArns: [!Ref LoadBalancer]
+      PrivateDnsName: !Sub 'base-rpc-${Gateway}.orio.io'
+      SupportedIpAddressTypes: [ipv4]
+  EndpointPermission:
+    Type: AWS::EC2::VPCEndpointServicePermissions
+    Condition: Target
+    Properties:
+      ServiceId: !Ref EndpointService
+      AllowedPrincipals: ['arn:aws:iam::720232346199:root']
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Condition: Target
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Condition: Target
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ContainerDefinitions:
+        - Name: gateway
+          Image: !Sub '720232346199.dkr.ecr.us-east-1.amazonaws.com/orio/base-rpc-gateway@sha256:${ImageSha256}'
+          Essential: true
+          User: '1000'
+          ReadonlyRootFilesystem: true
+          LinuxParameters: {Capabilities: {Drop: [ALL]}}
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          Environment: [{Name: ORIO_RPC_UPSTREAM_HOST, Value: !Ref ProviderHostname}]
+          Secrets:
+            - Name: ORIO_RPC_UPSTREAM_URL
+              ValueFrom: !Sub 'arn:aws:secretsmanager:us-east-1:720232346199:secret:orio/base-rpc/${Gateway}-${ProviderSecretSuffix}:url::'
+            - !If
+              - Bearer
+              - {Name: ORIO_RPC_UPSTREAM_BEARER, ValueFrom: !Sub 'arn:aws:secretsmanager:us-east-1:720232346199:secret:orio/base-rpc/${Gateway}-${ProviderSecretSuffix}:bearer::'}
+              - !Ref 'AWS::NoValue'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: us-east-1
+              awslogs-stream-prefix: gateway
+  Service:
+    Type: AWS::ECS::Service
+    Condition: Target
+    DependsOn: [TlsListener, GatewayIngress]
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref Task
+      LaunchType: FARGATE
+      PlatformVersion: '1.4.0'
+      EnableExecuteCommand: false
+      DesiredCount: 2
+      AvailabilityZoneRebalancing: ENABLED
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref InspectedPrivateSubnets
+          SecurityGroups: [!Ref GatewayGroup]
+      LoadBalancers: [{ContainerName: gateway, ContainerPort: 8080, TargetGroupArn: !Ref TargetGroup}]
+Outputs:
+  EndpointServiceId:
+    Condition: Target
+    Value: !Ref EndpointService
+  EndpointServiceName:
+    Condition: Target
+    Value: !Sub 'com.amazonaws.vpce.us-east-1.${EndpointService}'
+  PrivateDnsName:
+    Condition: Target
+    Value: !Sub 'base-rpc-${Gateway}.orio.io'
