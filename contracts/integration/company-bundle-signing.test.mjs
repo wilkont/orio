@@ -83,6 +83,15 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   const keys={owner:Wallet.createRandom(),reservation:Wallet.createRandom(),relayer:Wallet.createRandom()};
   const relayerAccount='gas_base_relayer_eth_'+keys.relayer.address.toLowerCase();
   const vmFixture=await createCompanyVm(keys);
+  // The fixture's approvals, simulated blocks and broker share PostgreSQL time. The host and container clocks can differ.
+  let fixtureTime;
+  const clock=()=>fixtureTime;
+  const synchronize=async()=>{
+   const [{now}]=(await pool.query('SELECT clock_timestamp() AS now')).rows;
+   fixtureTime=now.getTime();
+   return fixtureTime;
+  };
+  await synchronize();
   const {input,permit,quote}=await prepareSyntheticCompanyBundle({qualificationId:runId,keys,localVm:vmFixture.localVm,loadReservation:async quote=>{
    const accounts=gasAccounts(quote);
    const cash='gas_cash_fixture',capital='gas_company_capital_fixture',eth='native:8453:ETH';
@@ -96,8 +105,8 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    await controls.reserve(quote,{ownerRef:quote.ownerRef,quoteDigest:quote.digest,actionDigest:quote.actionDigest,
     maximumPaymentUnits:quote.maximumPaymentUnits,authorizationDigest:evidence});
    return controls.signingReservation(quote.transactionId);
-  }});
-  const timestamp=Math.floor(Date.now()/1000),blockHash=id('company integration '+runId),hex=n=>'0x'+BigInt(n).toString(16);
+  }},clock);
+  const timestamp=Math.floor(await synchronize()/1000),blockHash=id('company integration '+runId),hex=n=>'0x'+BigInt(n).toString(16);
   const header={number:'0xa',hash:blockHash,timestamp:hex(timestamp),baseFeePerGas:hex(100000)};
   const makeReaders=({sourceId})=>{
    const state={sourceId,async request(method){
@@ -112,7 +121,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
     return '0x'+amount.toString(16).padStart(64,'0');
    }}};
   };
-  const {draft,liquidity}=await observeCompanyBaseBundleLiquidity(input,{sourceId:'one'},{sourceId:'two'},{makeReaders});
+  const {draft,liquidity}=await observeCompanyBaseBundleLiquidity(input,{sourceId:'one'},{sourceId:'two'},{makeReaders,clock});
   const preparedRef='eip155:8453:reservation:'+permit.permit.reservationId.slice(2);
   await controls.prepare(quote.transactionId,draft.operationId,preparedRef,quote.operations[0].callDigest);
   await controls.prepareProtectedSignature(quote.transactionId,draft.operationId,preparedRef,permit.digest);
@@ -127,13 +136,18 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   const shared={transactionId:draft.transactionId,quoteDigest:draft.quoteDigest};
   const approval=approved({...shared,draftSha256,liquidityEvidenceDigest:liquidity.evidenceDigest,
    signingDigest:draft.signingDigest,relayer:draft.relayer,keyArn:fixtureKeyArn,packageSha256:evidence,
-   issuedAt:Date.now(),expiresAt:liquidity.expiresAt},companyBundleSigningApprovalBytes);
+   issuedAt:await synchronize(),expiresAt:liquidity.expiresAt},companyBundleSigningApprovalBytes);
   const signingTrust={...trust,expectedKeyArn:fixtureKeyArn,expectedPackageSha256:evidence,expectedRelayer:draft.relayer};
   let signRequests=0;
-  const dependencies={claim:(approval,trust)=>controls.claimCompanyBundleSigningRehearsal(approval,trust),
+  const dependencies={clock,claim:async(approval,trust)=>{
+   const claim=await controls.claimCompanyBundleSigningRehearsal(approval,trust);
+   await synchronize();
+   return claim;
+  },
    createFixtureKmsClient:()=>kmsFixtureClient(keys.relayer,async()=>{
     signRequests+=1;
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM orio_gas.local_company_bundle_signing_claims')).rows[0].n,1);
+    await synchronize();
    })};
   const signingInput={draftBytes,expectedDraftSha256:draftSha256,approval,trust:signingTrust};
   const signed=await rehearseProtectedCompanyBundleSigning(signingInput,dependencies);
@@ -160,8 +174,8 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   const archiveScope={...scope,...shared,preparationDigest:draft.preparationDigest};
   const stored=await storeVersionedCompanyBaseBundleArchive({scope,trust,draftBytes,archiveBytes:signed.archiveBytes,approval:
    approved({...archiveScope,draft:reference(draftBytes),submission:reference(signed.archiveBytes),
-   issuedAt:Date.now(),expiresAt:Number(draft.validUntil)*1000},companyBundleArchiveWriteAuthorizationBytes)},
-   {client:fixtureClient('PutObjectCommand')});
+   issuedAt:await synchronize(),expiresAt:Number(draft.validUntil)*1000},companyBundleArchiveWriteAuthorizationBytes)},
+   {client:fixtureClient('PutObjectCommand'),clock});
   assert.equal(stored.status,'VERSIONED_COMPANY_BUNDLE_ARCHIVE_STORED');
   const historical=Number(draft.validUntil)*1000+120_000;
   const readback=await verifyVersionedCompanyBaseBundleSubmission({scope,trust,approval:
@@ -181,7 +195,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    'function reservationSigner() view returns(address)','function reservationSignerUsesERC1271() view returns(bool)',
    'function executionEnabled() view returns(bool)','function usedReservations(bytes32) view returns(bool)',
    'function getNonce(address,uint192) view returns(uint256)','function balanceOf(address) view returns(uint256)']);
-  const proofOptions=(reservationUsed=false)=>({makeLiquidityReaders:makeReaders,walletReaders:{
+  const proofOptions=(reservationUsed=false)=>({clock,makeLiquidityReaders:makeReaders,walletReaders:{
    makeSimulationReader:()=>({chain:async()=>'0x2105',block:async()=>header,walletCode:async()=>'0x6000',simulate:async()=>'0x'}),
    makeStateReader:({sourceId})=>({sourceId,async request(method,params){
     if(method==='eth_chainId')return '0x2105';
@@ -201,6 +215,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    expectedArchiveSha256:signed.archiveSha256,verifiedSubmissionBytes:proof,completionBytes:completion,
    expectedCompletionSha256:sha(completion),recorded,walletInput:{...input,expectedWalletRuntimeHash:keccak256('0x6000'),
     first:{sourceId:'one',endpoint:'https://one.example'},second:{sourceId:'two',endpoint:'https://two.example'}}};
+  await synchronize();
   const readiness=await verifyCompanyBaseBundleBroadcastReadiness(handoffInput,proofOptions());
   assert.equal(readiness.transactionHash,recorded.transactionHash);
   assert.equal(readiness.completionDigest,recorded.completionDigest);
@@ -225,7 +240,11 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   const transportInput={draftBytes,expectedDraftSha256:draftSha256,archiveBytes:signed.archiveBytes,readiness,
    approval:broadcastApproval,trust:broadcastTrust};
   let exchanges=0,claimed,exchangeFailure,execution;
-  const claim=async(...args)=>claimed=await controls.claimCompanyBundleBroadcastRehearsal(...args);
+  const claim=async(...args)=>{
+   claimed=await controls.claimCompanyBundleBroadcastRehearsal(...args);
+   await synchronize();
+   return claimed;
+  };
   const exchange=async request=>{
    exchanges+=1;
    assert.equal(request.method,'eth_sendRawTransaction');
@@ -243,7 +262,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
     block:createBlock({header:{number:10n,timestamp,gasLimit:30000000n,baseFeePerGas:100000n}},{common:vm.common})});
    const expired=await execute(await f.vm.shallowCopy(),BigInt(draft.validUntil)+1n);
    assert.notEqual(expired.execResult.exceptionError,undefined);
-   const includedAt=BigInt(Math.floor(Date.now()/1000));
+   const includedAt=BigInt(Math.floor(await synchronize()/1000));
    const completed=await execute(f.vm,includedAt);
    f.ok(completed);
    const events=f.logs(completed,f.entry).filter(event=>event.name==='UserOperationEvent');
@@ -258,11 +277,12 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    assert.equal((await f.read(f.entry,'balanceOf',[f.paymaster.address]))[0],openingEth-event.args.actualGasCost);
    assert.equal(await f.balance(input.operation.sender),0n);
    execution={includedAt,completed,entryPointDebit:event.args.actualGasCost};
+   await synchronize();
    return {jsonrpc:'2.0',id:1,result:submitted.hash};
   };
-  await assert.rejects(rehearseCompanyBaseBundleBroadcast({...transportInput,archiveBytes:Buffer.from('{}')},{claim,exchange}),/independently pinned archive/);
+  await assert.rejects(rehearseCompanyBaseBundleBroadcast({...transportInput,archiveBytes:Buffer.from('{}')},{claim,exchange,clock}),/independently pinned archive/);
   assert.equal(exchanges,0);
-  const runAttempt=()=>rehearseCompanyBaseBundleBroadcast(transportInput,{claim,exchange:request=>exchange(request).catch(error=>{
+  const runAttempt=()=>rehearseCompanyBaseBundleBroadcast(transportInput,{claim,clock,exchange:request=>exchange(request).catch(error=>{
    exchangeFailure=error;
    throw error;
   })});
@@ -277,16 +297,18 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   assert.equal(acknowledgment.broadcastAuthorized,false);
   for(const response of [async()=>{throw Error('Disconnected');},async()=>({jsonrpc:'2.0',id:1,result:ZeroHash})]){
    let called=0;
-   await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{claim:async()=>claimed,
+   await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{clock,claim:async()=>claimed,
     exchange:async request=>{called+=1;return response(request);}}),/outcome is uncertain/);
    assert.equal(called,1);
   }
   let skipped=true;
-  await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{claim:async()=>({...claimed,transactionHash:ZeroHash}),
+  await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{clock,claim:async()=>({...claimed,transactionHash:ZeroHash}),
    exchange:async()=>{skipped=false;}}),/claim is unverified or expired/);
   const delayedClock=[broadcastApproval.issuedAt,broadcastApproval.expiresAt];
   await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{claim:async()=>claimed,clock:()=>delayedClock.shift(),
    exchange:async()=>{skipped=false;}}),/claim is unverified or expired/);
+  await assert.rejects(rehearseCompanyBaseBundleBroadcast(transportInput,{clock,claim:async()=>({...claimed,
+   claimedAt:new Date(clock()+1).toISOString()}),exchange:async()=>{skipped=false;}}),/claim is unverified or expired/);
   assert.equal(skipped,true);
   await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),/already consumed/);
   await assert.rejects(pool.query('DELETE FROM orio_gas.local_company_bundle_broadcast_claims'),/append-only/);
