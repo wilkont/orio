@@ -64,6 +64,31 @@ export function approvalBytes(approval: Omit<Approval,'signature'>): Buffer {
     approval.signerId,approval.issuedAt,approval.expiresAt]),'utf8');
 }
 
+/** Prepare detached signing bytes for an existing authority. No signer is invoked. */
+export function prepareReleaseSigningRequests(deployment:unknown,gateEvidence:unknown,trustBytes:Buffer,trustDigest:string,
+ signerId:string,issuedAt:number,expiresAt:number){
+ if(!object(deployment)||!keys(deployment,deploymentFields)||!deploymentValid(deployment)||deployment.mode!=='public-live'||
+  !object(gateEvidence)||!keys(gateEvidence,gates)||!Buffer.isBuffer(trustBytes)||!trustBytes.length||
+  trustBytes.length>maximumGateEvidenceBytes||createHash('sha256').update(trustBytes).digest('hex')!==trustDigest||
+  !identifier.test(signerId)||!Number.isSafeInteger(issuedAt)||issuedAt<0||!Number.isSafeInteger(expiresAt)||issuedAt>=expiresAt)
+  throw Error('Exact deployment, release evidence, trust pin and review window required');
+ const trust:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(trustBytes));
+ if(!Array.isArray(trust)||!trust.length||trust.length>100||!trust.every(signerValid)||new Set(trust.map(signer=>signer.id)).size!==trust.length||
+   trust.some(signer=>createPublicKey(signer.publicKeyPem).asymmetricKeyType!=='ed25519'))throw Error('Invalid release trust registry');
+ const signer=trust.find(entry=>entry.id===signerId);
+ if(!signer||signer.revoked||!gates.every(gate=>signer.roles.includes(gate)))throw Error('Selected authority must be approved for all five release roles');
+ const requests=gates.map(gate=>{
+  const evidence=gateEvidence[gate];
+  if(!Buffer.isBuffer(evidence)||!evidence.length||evidence.length>maximumGateEvidenceBytes)throw Error(`Missing exact ${gate} evidence`);
+  const approval={...deployment as unknown as Deployment,gate,evidenceDigest:createHash('sha256').update(evidence).digest('hex'),
+   signerId,issuedAt,expiresAt};
+  const bytes=approvalBytes(approval);
+  return {approval,signingBytesBase64:bytes.toString('base64'),signingBytesSha256:createHash('sha256').update(bytes).digest('hex')};
+ });
+ return {status:'UNSIGNED_RELEASE_APPROVAL_REQUESTS' as const,trustDigest,principalId:signer.principalId,requests,
+  approvalsSigned:false,financialExecutionEnabled:false};
+}
+
 /** No environment flag, unsigned boolean, or number of repeated signatures can enable finance. */
 export function evaluateRelease(deployment: unknown, approvals: unknown, trust: unknown, now=Date.now(), gateEvidence?: unknown): ReleaseDecision {
   const denied=(errors:string[],missingGates:Gate[]=[...gates]): ReleaseDecision=>

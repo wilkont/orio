@@ -1,10 +1,10 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { prepareBaseActivation } from '../src/base-launch-preflight.ts';
+import { prepareBaseActivation,prepareBaseActivationApprovalRequests } from '../src/base-launch-preflight.ts';
 import { circleImplementationSlot } from '../src/chain-rpc.ts';
 import type { BaseCustodyReader } from '../src/chain-rpc.ts';
-import { approvalBytes,gates } from '../src/release.ts';
+import { approvalBytes,evaluateRelease,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { syntheticLegalBundle } from './fixtures/base-launch-legal.ts';
 import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
@@ -119,6 +119,27 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  return {deployment,approvals,gateEvidence,legalDocuments,providerDocuments,recoveryDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   first:reader('first'),second:reader('second'),clock:()=>now};
 }
+
+test('prepare exact offline signing requests from complete evidence and the existing accountable owner',()=>{
+ const f=fixture(),input={...f,signerId:issuer.id,expiresAt:now+80000};
+ const request=prepareBaseActivationApprovalRequests(input);
+ assert.equal(request.status,'UNSIGNED_RELEASE_APPROVAL_REQUESTS');
+ assert.equal(request.approvalsSigned,false);
+ assert.equal(request.liveChainStateVerified,false);
+ assert.deepEqual(request.requests.map(item=>item.approval.gate),[...gates]);
+ const approvals=request.requests.map(item=>{
+  const bytes=Buffer.from(item.signingBytesBase64,'base64');
+  assert.equal(item.signingBytesSha256,sha(bytes));
+  assert.deepEqual(bytes,approvalBytes(item.approval));
+  return {...item.approval,signature:sign(null,bytes,key.privateKey).toString('base64')};
+ });
+ assert.equal(evaluateRelease(f.deployment,approvals,[issuer],now,f.gateEvidence).allowed,true);
+ assert.throws(()=>prepareBaseActivationApprovalRequests({...input,signerId:'unknown'}),/all five release roles/);
+ assert.throws(()=>prepareBaseActivationApprovalRequests({...input,expiresAt:now}),/review window/);
+ assert.throws(()=>prepareBaseActivationApprovalRequests({...input,runtimeManifest:Buffer.from('different')}),/exact release contract set/);
+ assert.throws(()=>prepareBaseActivationApprovalRequests({...input,legalDocuments:{...f.legalDocuments,terms:Buffer.from('draft')}}),/exact adopted terms/);
+ assert.throws(()=>prepareBaseActivationApprovalRequests({...input,recoveryDocuments:{...f.recoveryDocuments,teardown:Buffer.from('{}')}}),/completed production ledger restore/);
+});
 
 test('launch drafts require the exact signed restore, SQL and teardown evidence before any chain reads',async()=>{
  const noRead={sourceId:'unreachable',async request(){assert.fail('read chain with invalid restore evidence');}};

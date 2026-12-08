@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { BaseCustodyReader } from './chain-rpc.ts';
-import type { Deployment } from './release.ts';
+import {prepareReleaseSigningRequests,type Deployment} from './release.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
 import { verifyBaseRuntimeAndReserve } from './base-reserve-custody.ts';
 import { readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance } from './base-launch-governance.ts';
@@ -43,11 +43,37 @@ function readyGasPolicy(operations:Buffer) {
   return { reservationSigner, revision, minimumDepositWei, entryPointCodeHash, paymasterCodeHash };
 }
 
+interface BaseActivationAttachments {
+ legalDocuments:BaseLaunchLegalDocuments;providerDocuments:BaseProviderDocuments;recoveryDocuments:BaseRecoveryDocuments;
+}
+
+function checkBaseActivationAttachments(deployment:Deployment,gateEvidence:unknown,attachments:BaseActivationAttachments,
+ now:number,expiresAt:number){
+ const {legal,operations}=chainObject(gateEvidence);
+ if(!Buffer.isBuffer(legal)||!Buffer.isBuffer(operations))throw Error('Expected the exact legal and operations manifests');
+ return {legalEvidence:verifyBaseLaunchLegal(deployment,legal,attachments.legalDocuments),gasPolicy:readyGasPolicy(operations),
+  governancePolicy:readBaseLaunchGovernancePolicy(operations),
+  providerEvidence:verifyBaseLaunchProviders(deployment,operations,attachments.providerDocuments,now,expiresAt),
+  recoveryEvidence:verifyBaseLaunchRecovery(deployment,operations,attachments.recoveryDocuments,now)};
+}
+
+export function prepareBaseActivationApprovalRequests(input:BaseActivationAttachments&{
+ deployment:Deployment;gateEvidence:unknown;trustRegistryBytes:Buffer;expectedTrustDigest:string;runtimeManifest:Buffer;
+ signerId:string;expiresAt:number;clock?:()=>number;
+}){
+ const now=(input.clock??Date.now)();
+ if(!Buffer.isBuffer(input.runtimeManifest)||!input.runtimeManifest.length||sha256(input.runtimeManifest)!==input.deployment?.contractSetDigest)
+  throw Error('The runtime manifest differs from the exact release contract set');
+ const request=prepareReleaseSigningRequests(input.deployment,input.gateEvidence,input.trustRegistryBytes,input.expectedTrustDigest,
+  input.signerId,now,input.expiresAt);
+ const {legalEvidence,providerEvidence,recoveryEvidence}=checkBaseActivationAttachments(input.deployment,input.gateEvidence,input,now,input.expiresAt);
+ return {...request,legalEvidence,providerEvidence,recoveryEvidence,liveChainStateVerified:false};
+}
+
 /** Read-only. Trusted callers pin the canonical production trust registry. The
  * result is an expiring draft, not a signature or a scheduling authorization. */
-export async function prepareBaseActivation(input:{
+export async function prepareBaseActivation(input:BaseActivationAttachments&{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
-  legalDocuments:BaseLaunchLegalDocuments; providerDocuments:BaseProviderDocuments; recoveryDocuments:BaseRecoveryDocuments;
   expectedTrustDigest:string; runtimeManifest:Buffer; first:BaseCustodyReader; second:BaseCustodyReader; clock?:()=>number;
   timelock?:BaseTimelockDraftRequest;
 }) {
@@ -61,12 +87,8 @@ export async function prepareBaseActivation(input:{
   const now=clock();
   const {approvalSetDigest,earliestExpiryMs:earliestExpiry}=verifyBaseActivationApprovalSet({deployment,approvals,
     gateEvidence,trustRegistryBytes,expectedTrustDigest,evaluatedAtMs:now});
-  const {legal,operations}=gateEvidence as {legal:Buffer;operations:Buffer};
-  const legalEvidence=verifyBaseLaunchLegal(deployment,legal,input.legalDocuments);
-  const gasPolicy=readyGasPolicy(operations);
-  const governancePolicy=readBaseLaunchGovernancePolicy(operations);
-  const providerEvidence=verifyBaseLaunchProviders(deployment,operations,input.providerDocuments,now,earliestExpiry);
-  const recoveryEvidence=verifyBaseLaunchRecovery(deployment,operations,input.recoveryDocuments,now);
+  const {legalEvidence,gasPolicy,governancePolicy,providerEvidence,recoveryEvidence}=
+    checkBaseActivationAttachments(deployment,gateEvidence,input,now,earliestExpiry);
   const expiry=BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
   const {runtime,reserve}=await verifyBaseRuntimeAndReserve({contractSetDigest:deployment.contractSetDigest,
