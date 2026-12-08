@@ -141,9 +141,18 @@ async function admittedFixture(){
  const launchTrustBytes=authority(releaseKeys,'launch-owner',gates),writerTrustBytes=authority(writerKeys,'writer-owner',['operations']);
  const release:Deployment={mode:'public-live',chainId:'8453',projectId:'orio-spc-3-prod',
   releaseDigest:'a'.repeat(64),contractSetDigest:sha(runtimeManifest)};
- const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('exact evidence '+g)]));
+ const termsVersion='fixture-v1';
+ const legalDocuments={terms:Buffer.from(JSON.stringify({schemaVersion:1,status:'ADOPTED',version:termsVersion,body:'Fixture terms'})),
+  schedule:Buffer.from(JSON.stringify({schemaVersion:1,status:'APPROVED_FOR_RELEASE',termsVersion,permissionlessDirectAccessReviewed:true,
+   markets:[{jurisdiction:'US-DE',services:['purchase','redemption']}]})),
+  classification:Buffer.from('Fixture determination'),reserveRights:Buffer.from('Fixture reserve rights')};
+ const legal=Buffer.from(JSON.stringify({schemaVersion:1,chainId:release.chainId,projectId:release.projectId,
+  releaseDigest:release.releaseDigest,contractSetDigest:release.contractSetDigest,company:'ORIO Inc.',termsVersion,
+  documents:Object.fromEntries(Object.entries(legalDocuments).map(([role,bytes])=>[role,sha(bytes)]))}));
+ const gateEvidence={legal,security:Buffer.from('Fixture security'),custody:Buffer.from('Fixture custody'),
+  financial:Buffer.from('Fixture financial'),operations:Buffer.from('Fixture operations')};
  const approvals=gates.map(gate=>{
-  const body={...release,gate,signerId:'launch-owner',issuedAt:910000,expiresAt:950000,evidenceDigest:sha(gateEvidence[gate]!)};
+  const body={...release,gate,signerId:'launch-owner',issuedAt:910000,expiresAt:950000,evidenceDigest:sha(gateEvidence[gate])};
   return {...body,signature:sign(null,approvalBytes(body),releaseKeys.privateKey).toString('base64')};
  });
  const expectedLaunchTrustDigest=sha(launchTrustBytes),expectedWriterTrustDigest=sha(writerTrustBytes);
@@ -164,7 +173,7 @@ async function admittedFixture(){
   codeSha256Base64:Buffer.alloc(32,1).toString('base64'),providers:['first','second'],
  };
  const signed=(payload:BaseLedgerAdmission=p)=>({payload,signature:sign(null,baseLedgerAdmissionBytes(payload),writerKeys.privateKey).toString('base64')});
- const input={permit:signed(),writerTrustBytes,expectedWriterTrustDigest,deployment:release,approvals,gateEvidence,launchTrustBytes,
+ const input={permit:signed(),writerTrustBytes,expectedWriterTrustDigest,deployment:release,approvals,gateEvidence,legalDocuments,launchTrustBytes,
   expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,first:observed.first,second:observed.second,clock:()=>960000};
  return {input,p,signed,authority,writerKeys};
 }
@@ -174,10 +183,21 @@ test('production ledger installation pins a finalized historical launch and a di
  assert.equal(result.authorizationId,p.authorizationId);
  assert.equal(result.scope.functionVersionArn,p.functionVersionArn);
  assert.deepEqual(result.cursor,{blockNumber:'11',logIndex:'2',blockHash:hash(11)});
+ assert.equal(result.legalEvidence.termsVersion,'fixture-v1');
+ assert.equal(result.legalEvidence.documentDigests.terms,sha(input.legalDocuments.terms));
  assert.equal(result.awsReadbackRequired,true);
  assert.equal(result.authorizationConsumed,false);
  assert.equal(result.ledgerPosted,false);
  assert.equal(result.financialExecutionEnabled,false);
+});
+test('installation refuses changed customer rights or absent legal evidence before chain observation',async()=>{
+ const {input}=await admittedFixture();
+ const first={sourceId:input.first.sourceId,request:async()=>assert.fail('No chain reads expected')};
+ for(const role of Object.keys(input.legalDocuments) as (keyof typeof input.legalDocuments)[]){
+  const legalDocuments={...input.legalDocuments,[role]:Buffer.concat([input.legalDocuments[role],Buffer.from('\n')])};
+  await assert.rejects(verifyBaseLedgerAdmission({...input,first,legalDocuments}),/exact adopted terms/);
+ }
+ await assert.rejects(verifyBaseLedgerAdmission({...input,first,gateEvidence:{...input.gateEvidence,legal:null}}),/signed launch legal manifest/);
 });
 test('paused readback requires the exact physical RDS identity, immutable Lambda and zero concurrency',async()=>{
  const {input,p}=await admittedFixture(),admission=await verifyBaseLedgerAdmission(input);

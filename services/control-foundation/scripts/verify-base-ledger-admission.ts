@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { prepareBaseLedgerInstallCommand, prepareBaseLedgerWriterEvidence, verifyBaseLedgerAdmission } from '../src/base-ledger-admission.ts';
+import { baseLegalFiles } from '../src/base-launch-legal.ts';
 import { HttpsBaseSettlementReader, parseRpcHeaders } from '../src/chain-rpc.ts';
 import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
 
@@ -37,14 +38,16 @@ if(process.argv.length!==7||!bundle||!expectedLaunchTrustDigest||!hash.test(expe
   const sourceId=new URL(endpoint).hostname,headers=parseRpcHeaders(process.env[`ORIO_RUNTIME_RPC_${slot}_HEADERS`]);
   return new HttpsBaseSettlementReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
  };
- const [permit,writerTrustBytes,deployment,approvals,launchTrustBytes,activationArchiveBytes,runtimeManifest,entries,awsReadbackBytes]=
+ const [permit,writerTrustBytes,deployment,approvals,launchTrustBytes,activationArchiveBytes,runtimeManifest,entries,awsReadbackBytes,
+  terms,schedule,classification,reserveRights]=
   await Promise.all([object('ledger-install-permit.json'),load('ledger-writer-trust.json'),object('deployment.json'),
    object('approvals.json'),load('trust-registry.json'),load('activation-archive.json'),load('runtime-contracts.json'),
-   Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),load('paused-aws-readback.json')]);
+   Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),load('paused-aws-readback.json'),
+   load(baseLegalFiles.terms),load(baseLegalFiles.schedule),load(baseLegalFiles.classification),load(baseLegalFiles.reserveRights)]);
  if(createHash('sha256').update(awsReadbackBytes).digest('hex')!==expectedReadbackDigest)throw Error('AWS observation archive changed');
  const admission=await verifyBaseLedgerAdmission({permit,writerTrustBytes,expectedWriterTrustDigest,deployment,approvals,
   gateEvidence:Object.fromEntries(entries),launchTrustBytes,expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,
-  first:reader('FIRST'),second:reader('SECOND')});
+  legalDocuments:{terms,schedule,classification,reserveRights},first:reader('FIRST'),second:reader('SECOND')});
  const installation=prepareBaseLedgerInstallCommand(admission,awsReadbackBytes,expectedReadbackDigest);
  const writerEvidence=prepareBaseLedgerWriterEvidence(admission,activationArchiveBytes,runtimeManifest);
  await writeFile(report,JSON.stringify({admission,installation,writerEvidence},null,2)+'\n',{flag:'wx',mode:0o600});

@@ -2,6 +2,7 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
 import { gasDigest } from './gas-policy.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
+import { verifyBaseLaunchLegal, type BaseLaunchLegalDocuments } from './base-launch-legal.ts';
 import { verifyActivatedBaseDeployment } from './base-settlement-observer.ts';
 import type { ActivatedBaseEvidenceInput, BaseSettlementReader } from './base-settlement-observer.ts';
 import type { Deployment } from './release.ts';
@@ -68,6 +69,7 @@ function parsePermit(input:unknown,now:number){
 export async function verifyBaseLedgerAdmission(input:{
  permit:unknown;writerTrustBytes:Buffer;expectedWriterTrustDigest:string;
  deployment:Deployment;approvals:unknown;gateEvidence:unknown;launchTrustBytes:Buffer;expectedLaunchTrustDigest:string;
+ legalDocuments:BaseLaunchLegalDocuments;
  activationArchiveBytes:Buffer;runtimeManifest:Buffer;first:BaseSettlementReader;second:BaseSettlementReader;clock?:()=>number;
 }){
  const clock=input.clock??Date.now,now=clock();
@@ -95,6 +97,9 @@ export async function verifyBaseLedgerAdmission(input:{
     archive.contractSetDigest!==permit.contractSetDigest)throw Error('Untrusted activation archive for ledger admission');
  const archivedActivation=chainObject(archive.activation);
  if(archivedActivation.approvalSetDigest!==permit.approvalSetDigest)throw Error('Installation permit activation mismatch');
+ const legal=chainObject(input.gateEvidence).legal;
+ if(!Buffer.isBuffer(legal))throw Error('Installation requires the signed launch legal manifest');
+ const legalEvidence=verifyBaseLaunchLegal(deployment,legal,input.legalDocuments);
  const observed=await verifyActivatedBaseDeployment({
   deployment:archive.deployment as ActivatedBaseEvidenceInput['deployment'],contractSetDigest:permit.contractSetDigest,
   activation:archivedActivation as unknown as ActivatedBaseEvidenceInput['activation'],runtimeManifest:input.runtimeManifest,
@@ -112,6 +117,7 @@ export async function verifyBaseLedgerAdmission(input:{
   authorizationDigest:sha(Buffer.concat([message,signature])),issuedAt:permit.issuedAt,expiresAt:permit.expiresAt,releaseDigest:permit.releaseDigest,
   contractSetDigest:permit.contractSetDigest,activationDigest:permit.finalizedActivationDigest,
   activationArchiveSha256:permit.activationArchiveSha256,
+  legalEvidence,
   configuration:observed.configuration,
   cursor:{blockNumber:observed.activation.blockNumber,logIndex:observed.activation.logIndex,blockHash:observed.activation.blockHash},
   scope:{databaseArn:permit.databaseArn,databaseResourceId:permit.databaseResourceId,databaseHost:permit.databaseHost,
