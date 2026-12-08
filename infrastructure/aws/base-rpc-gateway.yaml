@@ -160,7 +160,7 @@ Resources:
         - Name: gateway
           Image: !Sub '720232346199.dkr.ecr.us-east-1.amazonaws.com/orio/base-rpc-gateway@sha256:${ImageSha256}'
           Essential: true
-          User: '1000'
+          User: '1000:1000'
           ReadonlyRootFilesystem: true
           LinuxParameters: {Capabilities: {Drop: [ALL]}}
           PortMappings: [{ContainerPort: 8080, Protocol: tcp}]

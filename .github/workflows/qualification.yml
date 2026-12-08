@@ -84,8 +84,11 @@ jobs:
         working-directory: services/control-foundation
       - name: Verify the RPC gateway runtime image
         run: >-
-          docker run --rm --read-only --cap-drop ALL --entrypoint sh orio-base-rpc-gateway:qualification
-          -ec 'test "$(id -u)" -eq 1000 && ! command -v npm && ! command -v npx && ! command -v yarn && ! command -v corepack && node --version'
+          docker run --rm --read-only --cap-drop ALL orio-base-rpc-gateway:qualification
+          -e 'const {existsSync}=require("node:fs");
+          const commands=["sh","bash","npm","npx","yarn","corepack"];
+          const paths=["/bin","/usr/bin","/usr/local/bin",...process.env.PATH.split(":")];
+          if(process.getuid()!==1000 || process.getgid()!==1000 || paths.some(dir=>commands.some(cmd=>existsSync(dir+"/"+cmd)))) process.exit(1);'
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-ledger-install.zip --base-ledger-install
         working-directory: services/control-foundation
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-ledger-writer.zip --base-ledger-writer
