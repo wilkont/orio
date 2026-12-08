@@ -53,6 +53,10 @@ Resources:
             Type: Choice
             Choices:
               - And:
+                  - {Variable: $.Payload.ok, IsPresent: true}
+                  - {Variable: $.Payload.financialExecutionEnabledByWorker, IsPresent: true}
+                  - {Variable: $.Payload.completedSteps, IsPresent: true}
+                  - {Variable: $.Payload.stop, IsPresent: true}
                   - {Variable: $.Payload.ok, BooleanEquals: true}
                   - {Variable: $.Payload.financialExecutionEnabledByWorker, BooleanEquals: false}
                   - {Variable: $.Payload.completedSteps, NumericGreaterThanEquals: 1}

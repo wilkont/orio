@@ -67,6 +67,9 @@ class BaseLedgerCatchUpScheduleTest(unittest.TestCase):
         [success] = decision["Choices"]
         self.assertEqual(success["Next"], "Confirmed")
         self.assertEqual(success["And"], [
+            {"Variable": f"$.Payload.{field}", "IsPresent": True}
+            for field in ("ok", "financialExecutionEnabledByWorker", "completedSteps", "stop")
+        ] + [
             {"Variable": "$.Payload.ok", "BooleanEquals": True},
             {"Variable": "$.Payload.financialExecutionEnabledByWorker", "BooleanEquals": False},
             {"Variable": "$.Payload.completedSteps", "NumericGreaterThanEquals": 1},
