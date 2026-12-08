@@ -13,6 +13,8 @@ import type { CompanyBundleSigningApproval,CompanyBundleSigningTrust } from './c
 import { validateCompanyBundleBroadcastReadiness,verifyCompanyBundleBroadcastApproval } from './company-bundle-broadcast-approval.ts';
 import type { CompanyBundleBroadcastApproval,CompanyBundleBroadcastReadiness,CompanyBundleBroadcastTrust } from './company-bundle-broadcast-approval.ts';
 import type { CompanyBundleBroadcastRecoveryTarget } from './company-bundle-broadcast-recovery.ts';
+import { verifyWalletEnrollmentSigningApproval } from './wallet-enrollment-signing-approval.ts';
+import type { WalletEnrollmentSigningApproval,WalletEnrollmentSigningTrust } from './wallet-enrollment-signing-approval.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -33,9 +35,10 @@ export function gasAccounts(quote: Pick<GasQuote, 'ownerRef' | 'paymentAsset' | 
 }
 interface Reservation { quote: GasQuote; authorization_digest: string; reserve_sequence: string }
 type CompanyBundleRevertClosure = {status:'COMPANY_PAID_BUNDLE_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
+type WalletEnrollmentRevertClosure = {status:'COMPANY_PAID_WALLET_ENROLLMENT_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
 type CompanyOuterRevertPolicy = {mode:'COMPANY_PAYS_OUTER_REVERT';expectedPaymasterRuntimeSha256:string;
   nonceCheckpoint:{blockNumber:string;blockHash:string}};
-interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure; policy_digest: string | null; journal_sequence: string }
+interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure | WalletEnrollmentRevertClosure; policy_digest: string | null; journal_sequence: string }
 function unbookedExpense(quote: GasQuote, item: { evidence: GasCost; expense_sequence: string | null }): boolean {
   return !item.expense_sequence && validateGasCost(quote, item.evidence) > 0n;
 }
@@ -126,6 +129,7 @@ export class GasControls {
       const { quote } = await this.locked(client, transactionId);
       const operation = quote.operations.find(item => item.operationId === operationId);
       if (!operation || operation.callDigest !== callDigest) throw new Error('Gas execution differs from authorized call');
+      if(quote.chainId==='8453'&&operationId==='create-base-wallet')throw Error('Wallet enrollment requires its dedicated native submission binding');
       const prior = await client.query<{ execution_ref: string }>('SELECT execution_ref FROM orio_gas.submissions WHERE transaction_id=$1 AND operation_id=$2', [transactionId, operationId]);
       if (prior.rows[0]) {
         if (prior.rows[0].execution_ref !== executionRef) throw new Error('Uncertain gas execution cannot be resubmitted under another reference');
@@ -1019,6 +1023,301 @@ export class GasControls {
     });
   }
 
+  private walletEnrollmentDatabase(){
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Wallet enrollment rehearsal requires a disposable local PostgreSQL database');
+    return db;
+  }
+
+  /** Persist the checked unsigned envelope and claim its relayer nonce before any signing. */
+  async stageBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedDraftDigest:string){
+    const db=this.walletEnrollmentDatabase();
+    const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
+    const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
+    if(!digest(expectedDraftDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>16_384||
+      createHash('sha256').update(bytes).digest('hex')!==expectedDraftDigest)throw Error('Untrusted wallet enrollment signing draft');
+    const {status,preparationDigest,nonceLocked,persistedForSigning,signed,submitted,financialExecutionEnabled,...draft}=
+      chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const {quoteDigest,authorizationDigest,relayerNonce,signingDigest,unsignedType2,maximumNetworkWei}=draft;
+    const intent=chainObject(draft.intent),hold=chainObject(draft.reserveReceipt),checkpoint=chainObject(draft.checkpoint);
+    const {timestamp,blockNumber,blockHash}=checkpoint;
+    const {transactionId,account,owner,relayer,validUntil,actionDigest}=intent,transaction=chainObject(intent.transaction);
+    if(status!=='UNSIGNED_BASE_WALLET_ENROLLMENT_RELAY_DRAFT'||Object.keys(draft).length!==9||
+      [nonceLocked,persistedForSigning,signed,submitted,financialExecutionEnabled].some(value=>value!==false)||
+      !digest(preparationDigest)||gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-DRAFT/v1',draft])!==preparationDigest||
+      !address(account)||!address(owner)||!address(relayer)||new Set([account,owner,relayer]).size!==3||intent.chainId!=='8453'||
+      transactionId!=='base-wallet-enrollment:'+account||transaction.value!=='0'||!digest(transaction.callDigest)||
+      ![quoteDigest,authorizationDigest,actionDigest,hold.requestHash,hold.eventHash].every(digest)||
+      typeof hold.sequence!=='string'||!/^[1-9][0-9]{0,19}(?![\s\S])/.test(hold.sequence)||
+      typeof relayerNonce!=='string'||!/^(0|[1-9][0-9]{0,15})(?![\s\S])/.test(relayerNonce)||BigInt(relayerNonce)>BigInt(Number.MAX_SAFE_INTEGER)||
+      typeof validUntil!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(validUntil)||BigInt(validUntil)>=1n<<48n||
+      Object.keys(checkpoint).length!==3||typeof timestamp!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(timestamp)||
+      typeof blockNumber!=='string'||!/^[1-9][0-9]{0,19}(?![\s\S])/.test(blockNumber)||
+      typeof blockHash!=='string'||!blockHash.startsWith('0x')||!digest(blockHash.slice(2))||
+      typeof unsignedType2!=='string'||unsignedType2.length>8194||!/^0x02(?:[0-9a-f]{2})+(?![\s\S])/.test(unsignedType2)||
+      typeof signingDigest!=='string'||!signingDigest.startsWith('0x')||!digest(signingDigest.slice(2)))
+      throw Error('Invalid exact wallet enrollment signing draft');
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment staging identity');
+      const reservation=await this.locked(client,transactionId),{quote}=reservation,operation=quote.operations[0];
+      const journal=(await client.query(`SELECT request_hash,event_hash FROM orio_ledger.journals WHERE sequence=$1`,
+        [reservation.reserve_sequence])).rows[0];
+      if(quote.chainId!=='8453'||quote.action!=='OTHER'||quote.ownerRef!==owner||quote.actionDigest!==actionDigest||
+        quote.digest!==quoteDigest||reservation.authorization_digest!==authorizationDigest||quote.maximumNetworkWei!==maximumNetworkWei||
+        quote.paymentMethod!=='PREPAID'||quote.paymentKind!=='STABLECOIN'||
+        quote.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
+        quote.operations.length!==1||operation?.operationId!=='create-base-wallet'||operation.callDigest!==transaction.callDigest||
+        String(Math.floor(Date.parse(quote.expiresAt)/1000))!==validUntil||reservation.reserve_sequence!==hold.sequence||
+        journal?.request_hash!==hold.requestHash||journal.event_hash!==hold.eventHash)
+        throw Error('Wallet enrollment draft lacks the exact committed gas hold');
+      const previous=(await client.query('SELECT * FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1',[transactionId])).rows[0];
+      if(previous){
+        if(previous.draft_sha256!==expectedDraftDigest||previous.preparation_digest!==preparationDigest||previous.signing_digest!==signingDigest||
+          previous.relayer!==relayer||String(previous.relay_nonce)!==relayerNonce)throw Error('Conflicting immutable wallet enrollment draft');
+      }else{
+        if(await this.closure(client,transactionId))throw Error('Gas reservation is closed');
+        const now=await this.now(client),observed=BigInt(timestamp)*1000n,at=BigInt(Date.parse(now));
+        validateGasQuote(quote,now);
+        if(at<observed||at-observed>60_000n||at>=BigInt(validUntil)*1000n)throw Error('Wallet enrollment signing draft is stale or expired');
+        await client.query('INSERT INTO orio_gas.local_base_relayer_nonce_claims VALUES($1,$2,$3,$4)',
+          [relayer,relayerNonce,transactionId,'WALLET_ENROLLMENT']);
+        await client.query(`INSERT INTO orio_gas.local_wallet_enrollment_drafts
+          (transaction_id,relayer,relay_nonce,draft_sha256,draft_bytes,preparation_digest,signing_digest,observed_at,expires_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::bigint),to_timestamp($9::bigint))`,
+          [transactionId,relayer,relayerNonce,expectedDraftDigest,bytes,preparationDigest,signingDigest,timestamp,validUntil]);
+      }
+      return {status:'LOCAL_BASE_WALLET_ENROLLMENT_DRAFT_STAGED' as const,transactionId,relayer,relayNonce:relayerNonce,
+        draftSha256:expectedDraftDigest,preparationDigest,signingDigest,signingAuthorized:false,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Consume a detached local signing approval before the broker can attempt a signature. */
+  async claimWalletEnrollmentSigningRehearsal(input:WalletEnrollmentSigningApproval,trustInput:WalletEnrollmentSigningTrust){
+    const db=this.walletEnrollmentDatabase(),approval=structuredClone(input);
+    const trust={...trustInput,publicKeyPem:Buffer.from(trustInput.publicKeyPem)};
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment signing identity');
+      const id=approval.transactionId,{quote}=await this.locked(client,id);
+      const stage=(await client.query(`SELECT draft_sha256,signing_digest,relayer,observed_at,expires_at
+        FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1`,[id])).rows[0];
+      const now=await this.now(client),approvalDigest=verifyWalletEnrollmentSigningApproval(approval,trust,Date.parse(now));
+      if(!stage||stage.draft_sha256!==approval.draftSha256||stage.signing_digest!==approval.signingDigest||
+        stage.relayer!==approval.relayer||quote.chainId!=='8453'||quote.digest!==approval.quoteDigest||await this.closure(client,id))
+        throw Error('Wallet enrollment signing approval lacks the exact open draft');
+      validateGasQuote(quote,now);
+      const observed=stage.observed_at.getTime(),expiry=Math.min(observed+60_000,stage.expires_at.getTime());
+      if(approval.issuedAt<observed||approval.expiresAt>expiry)
+        throw Error('Wallet enrollment approval is outside the staged signing window');
+      const claimed=(await client.query(`INSERT INTO orio_gas.local_wallet_enrollment_signing_claims
+        (transaction_id,signing_digest,approval_digest,key_arn,package_sha256,claimed_at,expires_at)
+        SELECT $1,$2,$3,$4,$5,clock_timestamp(),$6::timestamptz WHERE clock_timestamp()<$6::timestamptz
+        ON CONFLICT DO NOTHING RETURNING claimed_at`,[id,approval.signingDigest,approvalDigest,
+        approval.keyArn,approval.packageSha256,new Date(approval.expiresAt)])).rows[0];
+      if(!claimed)throw Error('Wallet enrollment signing claim is already consumed or expired');
+      return {status:'LOCAL_WALLET_ENROLLMENT_SIGNING_CLAIM_CONSUMED' as const,transactionId:id,approvalDigest,
+        signingDigest:approval.signingDigest,claimedAt:(claimed.claimed_at as Date).toISOString(),expiresAt:approval.expiresAt,
+        signingAuthorized:false,broadcastAuthorized:false};
+    });
+  }
+
+  /** Retain the exact private signed archive and its independently verified binding in one transaction. */
+  async bindBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedReportDigest:string,completion:{
+    approvalDigest:string;completedAt:string;archiveBytes:Buffer;
+  }){
+    const db=this.walletEnrollmentDatabase();
+    const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
+    const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
+    if(!digest(expectedReportDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>8192||
+      createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)throw Error('Untrusted wallet enrollment submission report');
+    const {status,bindingDigest,recorded,broadcastAuthorized,submitted,financialExecutionEnabled,...proof}=
+      chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const {chainId,transactionId,ownerRef,account,relayer,relayNonce,transactionHash,callDigest,quoteDigest,authorizationDigest,
+      submissionArchiveSha256,validUntil,draftSha256,preparationDigest,signingDigest}=proof;
+    if(status!=='VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION'||chainId!=='8453'||Object.keys(proof).length!==15||
+      [recorded,broadcastAuthorized,submitted,financialExecutionEnabled].some(value=>value!==false)||
+      !digest(bindingDigest)||gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',proof])!==bindingDigest||
+      !address(account)||!address(ownerRef)||!address(relayer)||new Set([account,ownerRef,relayer]).size!==3||
+      transactionId!=='base-wallet-enrollment:'+account||typeof relayNonce!=='string'||
+      !/^(0|[1-9][0-9]{0,15})(?![\s\S])/.test(relayNonce)||BigInt(relayNonce)>BigInt(Number.MAX_SAFE_INTEGER)||
+      typeof transactionHash!=='string'||!transactionHash.startsWith('0x')||!digest(transactionHash.slice(2))||
+      ![callDigest,quoteDigest,authorizationDigest,submissionArchiveSha256,draftSha256,preparationDigest].every(digest)||
+      typeof signingDigest!=='string'||!signingDigest.startsWith('0x')||!digest(signingDigest.slice(2))||
+      typeof validUntil!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(validUntil)||BigInt(validUntil)>=1n<<48n)
+      throw Error('Invalid exact wallet enrollment submission binding');
+    const {approvalDigest,completedAt,archiveBytes}=completion;
+    const signedAt=Date.parse(completedAt);
+    if(!digest(approvalDigest)||!Number.isSafeInteger(signedAt)||new Date(signedAt).toISOString()!==completedAt||
+      !Buffer.isBuffer(archiveBytes)||!archiveBytes.length||archiveBytes.length>32_768||
+      createHash('sha256').update(archiveBytes).digest('hex')!==submissionArchiveSha256)
+      throw Error('Wallet enrollment completion lacks the exact signed archive');
+    const executionRef='eip155:8453:tx:'+transactionHash,operationId='create-base-wallet';
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment rehearsal identity');
+      const {quote,authorization_digest}=await this.locked(client,transactionId),operation=quote.operations[0];
+      if(quote.chainId!=='8453'||quote.action!=='OTHER'||quote.ownerRef!==ownerRef||quote.digest!==quoteDigest||
+         quote.paymentMethod!=='PREPAID'||quote.paymentKind!=='STABLECOIN'||
+         quote.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||authorization_digest!==authorizationDigest||
+         quote.operations.length!==1||operation?.operationId!==operationId||operation.callDigest!==callDigest||
+         String(Math.floor(Date.parse(quote.expiresAt)/1000))!==validUntil)
+        throw Error('Enrollment submission lacks the exact committed gas hold');
+      const draft=(await client.query(`SELECT relay_nonce::text,relayer,draft_sha256,preparation_digest,signing_digest,observed_at
+        FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(draft?.relay_nonce!==relayNonce||draft.relayer!==relayer||draft.draft_sha256!==draftSha256||
+        draft.preparation_digest!==preparationDigest||draft.signing_digest!==signingDigest)
+        throw Error('Enrollment submission lacks the exact staged signing draft');
+      const claim=(await client.query(`SELECT signing_digest,approval_digest,claimed_at,expires_at FROM orio_gas.local_wallet_enrollment_signing_claims
+        WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(claim?.signing_digest!==signingDigest||claim.approval_digest!==approvalDigest)
+        throw Error('Enrollment submission lacks the exact consumed signing claim');
+      if(signedAt<claim.claimed_at.getTime()||signedAt>=claim.expires_at.getTime())
+        throw Error('Wallet enrollment signature is outside the signing claim window');
+      const previous=(await client.query(`SELECT execution_ref,relayer,relay_nonce::text,completed_at,archive_sha256,report_sha256,binding_digest
+        FROM orio_gas.local_wallet_enrollment_submissions WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(previous){
+        if(previous.execution_ref!==executionRef||previous.relayer!==relayer||previous.relay_nonce!==relayNonce||
+           previous.completed_at.getTime()!==signedAt||previous.archive_sha256!==submissionArchiveSha256||
+           previous.report_sha256!==expectedReportDigest||previous.binding_digest!==bindingDigest)
+          throw Error('Conflicting immutable wallet enrollment submission');
+      }else{
+        if(await this.closure(client,transactionId))throw Error('Gas reservation is closed');
+        const now=await this.now(client);
+        if(signedAt>Date.parse(now))throw Error('Wallet enrollment signature completion is in the future');
+        validateGasQuote(quote,completedAt);
+        if(BigInt(signedAt)>=BigInt(validUntil)*1000n)throw Error('Wallet enrollment quote expired before signing');
+        const draftAge=signedAt-draft.observed_at.getTime();
+        if(draftAge<0||draftAge>60_000)throw Error('Wallet enrollment signing draft is stale');
+        await client.query('INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES($1,$2,$3)',
+          [transactionId,operationId,executionRef]);
+        await client.query(`INSERT INTO orio_gas.local_wallet_enrollment_submissions
+          (transaction_id,operation_id,execution_ref,relayer,relay_nonce,approval_digest,completed_at,archive_sha256,archive_bytes,report_sha256,binding_digest)
+          VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9,$10,$11)`,[transactionId,operationId,executionRef,relayer,
+          relayNonce,approvalDigest,completedAt,submissionArchiveSha256,archiveBytes,expectedReportDigest,bindingDigest]);
+      }
+      return {status:'LOCAL_BASE_WALLET_ENROLLMENT_SUBMISSION_BOUND' as const,transactionId,executionRef,bindingDigest,approvalDigest,
+        archiveSha256:submissionArchiveSha256,
+        broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Recover a retained private archive after an ambiguous broker response. No broadcast authority is returned. */
+  async readWalletEnrollmentArchiveRehearsal(transactionId:string){
+    const db=this.walletEnrollmentDatabase();
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment archive identity');
+      await this.locked(client,transactionId);
+      const row=(await client.query(`SELECT execution_ref,approval_digest,archive_sha256,archive_bytes,binding_digest
+        FROM orio_gas.local_wallet_enrollment_submissions WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(!row)throw Error('Wallet enrollment archive was not retained');
+      if(createHash('sha256').update(row.archive_bytes).digest('hex')!==row.archive_sha256)
+        throw Error('Retained wallet enrollment archive failed its checksum');
+      return {transactionId,executionRef:row.execution_ref as string,approvalDigest:row.approval_digest as string,
+        expectedArchiveDigest:row.archive_sha256 as string,archiveBytes:row.archive_bytes as Buffer,bindingDigest:row.binding_digest as string,
+        broadcastAuthorized:false,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Settle one independently verified guarded creation or company-paid revert from the exact bound native submission. */
+  async rehearseBaseWalletEnrollmentReceipt(bytes:Buffer,expectedReportDigest:string,expectedArchiveDigest:string,policyDigest:string){
+    const db=this.walletEnrollmentDatabase();
+    const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
+    const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
+    if(![expectedReportDigest,expectedArchiveDigest,policyDigest].every(digest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>16_384||
+      createHash('sha256').update(bytes).digest('hex')!==expectedReportDigest)throw Error('Untrusted wallet enrollment receipt report');
+    const report=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    const receipt=chainObject(report.receipt),rawCost=chainObject(report.cost);
+    const {account,transactionId,ownerRef,transactionHash,authorizationDigest,quoteDigest}=report;
+    const {outerExecutionWei,outerL1Wei,outerOperatorWei,outerGasUsed,outerEffectiveGasPriceWei,blockTimestamp}=receipt;
+    const operationId='create-base-wallet',executionRef='eip155:8453:tx:'+transactionHash;
+    const {evidenceDigest}=rawCost;
+    const failed=report.status==='FINALIZED_BASE_WALLET_ENROLLMENT_FAILURE_OBSERVED';
+    const outcome=failed?'REVERT':'SUCCESS';
+    const tag=failed?'ORIO-BASE-WALLET-ENROLLMENT-FAILURE/v1':'ORIO-BASE-WALLET-ENROLLMENT-RECEIPT/v1';
+    if((!failed&&report.status!=='FINALIZED_BASE_WALLET_ENROLLMENT_OBSERVED')||report.chainId!=='8453'||
+      [report.chargeAuthorized,report.ledgerPosted,report.financialExecutionEnabled].some(value=>value!==false)||
+      report.submissionArchiveSha256!==expectedArchiveDigest||!address(account)||!address(ownerRef)||account===ownerRef||
+      transactionId!=='base-wallet-enrollment:'+account||typeof transactionHash!=='string'||!transactionHash.startsWith('0x')||
+      !digest(transactionHash.slice(2))||![quoteDigest,authorizationDigest].every(digest)||
+      (!failed&&!digest(receipt.walletRuntimeSha256))||rawCost.operationId!==operationId||rawCost.executionRef!==executionRef||rawCost.outcome!==outcome||
+      rawCost.executionWei!==outerExecutionWei||rawCost.l1DataWei!==outerL1Wei||rawCost.otherNetworkWei!==outerOperatorWei||
+      typeof outerExecutionWei!=='string'||typeof outerL1Wei!=='string'||typeof outerOperatorWei!=='string'||
+      typeof outerGasUsed!=='string'||typeof outerEffectiveGasPriceWei!=='string'||typeof blockTimestamp!=='string'||!digest(evidenceDigest)||
+      evidenceDigest!==gasDigest([tag,expectedArchiveDigest,authorizationDigest,transactionHash,receipt]))
+      throw Error('Invalid finalized wallet enrollment evidence');
+    const cost:GasCost={operationId,executionRef,outcome,evidenceDigest,
+      executionWei:outerExecutionWei,l1DataWei:outerL1Wei,otherNetworkWei:outerOperatorWei};
+    const blockTime=gasUnits(blockTimestamp,true),gasUsed=gasUnits(outerGasUsed,true),price=gasUnits(outerEffectiveGasPriceWei,true);
+    if(gasUsed*price!==gasUnits(cost.executionWei,true))throw Error('Wallet enrollment execution cost is inconsistent');
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment settlement rehearsal identity');
+      const reservation=await this.locked(client,transactionId),quote=reservation.quote,operation=quote.operations[0];
+      validateGasQuote(quote,quote.estimatedAt);
+      if(quote.chainId!=='8453'||quote.action!=='OTHER'||quote.ownerRef!==ownerRef||quote.digest!==quoteDigest||
+        quote.paymentMethod!=='PREPAID'||quote.paymentKind!=='STABLECOIN'||
+        quote.paymentAsset!=='erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
+        reservation.authorization_digest!==authorizationDigest||quote.operations.length!==1||operation?.operationId!==operationId||
+        blockTime*1000n<BigInt(Date.parse(quote.estimatedAt)))
+        throw Error('Finalized wallet creation differs from the committed gas hold');
+      const submission=(await client.query(`SELECT execution_ref,archive_sha256 FROM orio_gas.local_wallet_enrollment_submissions
+        WHERE transaction_id=$1 AND operation_id=$2`,[transactionId,operationId])).rows[0];
+      if(submission?.execution_ref!==executionRef||submission.archive_sha256!==expectedArchiveDigest)
+        throw Error('Finalized wallet creation lacks the exact bound native submission');
+      const actual=validateGasCost(quote,cost),held=gasUnits(quote.maximumNetworkWei);
+      const expired=blockTime>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000));
+      const overCap=gasUnits(cost.l1DataWei)>gasUnits(operation.l1DataFeeCapWei)||gasUnits(cost.otherNetworkWei)>gasUnits(operation.otherNetworkFeeCapWei)||actual>held;
+      const result=reconcileGas(quote,[cost]);
+      const failureProjection={customerCharged:false,chargeUnits:'0',refundUnits:quote.maximumPaymentUnits};
+      if(gasUsed>gasUnits(operation.executionGasLimit)||price>gasUnits(operation.maxFeePerGasWei)||
+        (failed?(receipt.outsideQuoteDeadline!==expired||receipt.outsideQuotedFees!==overCap||gasDigest(failureProjection)!==gasDigest(report.projection)):
+          (expired||overCap||result.status!=='SETTLED'||gasDigest(result)!==gasDigest(report.projection))))
+        throw Error('Wallet enrollment expense is not collectible under the exact quote');
+      await client.query('INSERT INTO orio_gas.local_wallet_enrollment_receipts VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+        [transactionId,executionRef,expectedArchiveDigest,expectedReportDigest]);
+      const proof=(await client.query(`SELECT execution_ref,archive_sha256,report_sha256
+        FROM orio_gas.local_wallet_enrollment_receipts WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(proof?.execution_ref!==executionRef||proof.archive_sha256!==expectedArchiveDigest||proof.report_sha256!==expectedReportDigest)
+        throw Error('Conflicting retained wallet enrollment receipt');
+      if(failed){
+        const closure=await this.closeFailedWalletEnrollment(client,quote,cost,policyDigest,actual,held);
+        return {scope:'DISPOSABLE_LOCAL_BASE_WALLET_ENROLLMENT_REHEARSAL' as const,closure,financialExecutionEnabled:false};
+      }
+      if(await this.recordCostLocked(client,transactionId,quote,cost)!=='RECORDED')throw Error('Wallet enrollment expense could not be posted');
+      const closure=await this.settleLocked(client,transactionId,quote,policyDigest);
+      if(closure.status!=='SETTLED')throw Error('Wallet enrollment gas hold could not be closed');
+      return {scope:'DISPOSABLE_LOCAL_BASE_WALLET_ENROLLMENT_REHEARSAL' as const,closure,financialExecutionEnabled:false};
+    });
+  }
+
+  private async closeFailedWalletEnrollment(client:PoolClient,quote:GasQuote,cost:GasCost,policyDigest:string,actual:bigint,held:bigint){
+    const id=quote.transactionId;
+    const result:WalletEnrollmentRevertClosure={status:'COMPANY_PAID_WALLET_ENROLLMENT_REVERT',actualNetworkWei:String(actual),
+      chargeUnits:'0',refundUnits:quote.maximumPaymentUnits,customerCharged:false};
+    const previous=await this.closure(client,id);
+    if(previous){
+      if(previous.kind!=='SETTLED'||previous.policy_digest!==policyDigest||gasDigest(previous.result)!==gasDigest(result))
+        throw Error('Conflicting failed wallet enrollment closure');
+      return result;
+    }
+    const accounts=gasAccounts(quote);
+    await this.account(client,accounts.expense,'native:8453:ETH','debit');
+    const journal=await this.journal(client,'gas_wallet_enrollment_revert:'+gasDigest(id),'Company-paid enrollment expense and full gas prepayment refund',[
+      {accountId:accounts.held,side:'debit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.prepaid,side:'credit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.ethHeld,side:'credit',units:String(held)},
+      {accountId:accounts.expense,side:'debit',units:String(actual)},
+      {accountId:accounts.ethAvailable,side:actual>held?'credit':'debit',units:String(actual>held?actual-held:held-actual)},
+    ]);
+    await client.query('INSERT INTO orio_gas.costs VALUES($1,$2,$3::jsonb,$4)',[id,cost.operationId,JSON.stringify(cost),journal.sequence]);
+    await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,$4,$5)',[id,'SETTLED',JSON.stringify(result),policyDigest,journal.sequence]);
+    return result;
+  }
+
   async cancelUnsubmitted(transactionId: string): Promise<void> {
     await this.transaction(async client => {
       const { quote } = await this.locked(client, transactionId), previous = await this.closure(client, transactionId);
@@ -1028,6 +1327,10 @@ export class GasControls {
         "SELECT to_regclass('orio_gas.local_recovery_preparations')::text AS relation")).rows[0]?.relation;
       if(nativeRecovery&&(await client.query('SELECT 1 FROM orio_gas.local_recovery_preparations WHERE transaction_id=$1',[transactionId])).rowCount)
         throw new Error('Prepared native recovery requires reconciliation, not cancellation');
+      const enrollmentDrafts=(await client.query<{relation:string|null}>(
+        "SELECT to_regclass('orio_gas.local_wallet_enrollment_drafts')::text AS relation")).rows[0]?.relation;
+      if(enrollmentDrafts&&(await client.query('SELECT 1 FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1',[transactionId])).rowCount)
+        throw new Error('Prepared wallet enrollment requires reconciliation, not cancellation');
       // Older local installations do not yet have withdrawal controls. Checking under the
       // reservation lock also serializes cancellation with a linked withdrawal's creation.
       const refundSchema = (await client.query<{ relation: string | null }>(
@@ -1036,15 +1339,51 @@ export class GasControls {
         throw new Error('Gas reservation supports a pending withdrawal and cannot be cancelled separately');
       if ((await client.query('SELECT 1 FROM orio_gas.submissions WHERE transaction_id=$1', [transactionId])).rowCount)
         throw new Error('Prepared execution requires reconciliation, not cancellation');
-      const accounts = gasAccounts(quote);
-      const receipt = await this.journal(client, 'gas_close:' + gasDigest(transactionId), 'Release unsubmitted gas reservation', [
-        { accountId: accounts.held, side: 'debit', units: quote.maximumPaymentUnits },
-        { accountId: accounts.prepaid, side: 'credit', units: quote.maximumPaymentUnits },
-        { accountId: accounts.ethAvailable, side: 'debit', units: quote.maximumNetworkWei },
-        { accountId: accounts.ethHeld, side: 'credit', units: quote.maximumNetworkWei },
-      ]);
-      await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,NULL,$4)',
-        [transactionId, 'CANCELLED', JSON.stringify({ refundUnits: quote.maximumPaymentUnits }), receipt.sequence]);
+      await this.releaseUnsubmittedGas(client,quote);
     });
+  }
+
+  /** Release an expired draft only when the protected broker never consumed a signing claim. */
+  async expireUnsignedWalletEnrollmentRehearsal(transactionId:string){
+    const db=this.walletEnrollmentDatabase();
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment expiry identity');
+      const {quote}=await this.locked(client,transactionId);
+      const previous=await this.closure(client,transactionId);
+      const reason='EXPIRED_UNSIGNED_WALLET_ENROLLMENT';
+      const result={status:reason,transactionId,refundUnits:quote.maximumPaymentUnits,releaseNetworkWei:quote.maximumNetworkWei,
+        financialExecutionEnabled:false};
+      if(previous){
+        if(previous.kind==='CANCELLED'&&chainObject(previous.result).reason===reason)
+          return {...result,journalSequence:previous.journal_sequence};
+        throw Error('Gas reservation is closed');
+      }
+      const stage=(await client.query(`SELECT relayer,relay_nonce::text AS nonce,expires_at,
+        EXISTS (SELECT 1 FROM orio_gas.local_wallet_enrollment_signing_claims WHERE transaction_id=$1) AS claimed,
+        EXISTS (SELECT 1 FROM orio_gas.submissions WHERE transaction_id=$1) AS submitted
+        FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(!stage)throw Error('Wallet enrollment draft is missing');
+      if(stage.claimed||stage.submitted)throw Error('Wallet enrollment may have been signed and requires reconciliation');
+      if(Date.parse(await this.now(client))<stage.expires_at.getTime())throw Error('Wallet enrollment draft has not expired');
+      const journalSequence=await this.releaseUnsubmittedGas(client,quote,reason);
+      const removed=await client.query(`DELETE FROM orio_gas.local_base_relayer_nonce_claims
+        WHERE (relayer,nonce,transaction_id,purpose)=($1,$2,$3,'WALLET_ENROLLMENT')`,[stage.relayer,stage.nonce,transactionId]);
+      if(removed.rowCount!==1)throw Error('Exact unsigned wallet enrollment nonce lease could not be released');
+      return {...result,journalSequence};
+    });
+  }
+
+  private async releaseUnsubmittedGas(client:PoolClient,quote:GasQuote,reason?:'EXPIRED_UNSIGNED_WALLET_ENROLLMENT'){
+    const accounts=gasAccounts(quote);
+    const receipt=await this.journal(client,'gas_close:'+gasDigest(quote.transactionId),'Release unsubmitted gas reservation',[
+      {accountId:accounts.held,side:'debit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.prepaid,side:'credit',units:quote.maximumPaymentUnits},
+      {accountId:accounts.ethAvailable,side:'debit',units:quote.maximumNetworkWei},
+      {accountId:accounts.ethHeld,side:'credit',units:quote.maximumNetworkWei},
+    ]);
+    await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,NULL,$4)',
+      [quote.transactionId,'CANCELLED',JSON.stringify({refundUnits:quote.maximumPaymentUnits,reason}),receipt.sequence]);
+    return receipt.sequence;
   }
 }

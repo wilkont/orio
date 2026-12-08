@@ -1,6 +1,29 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { baseNativeUsdc, circleImplementationSlot, HttpsBaseDeploymentBalanceReader, HttpsBaseLaunchReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+import { baseNativeUsdc, circleImplementationSlot, HttpsBaseDeploymentBalanceReader, HttpsBaseLaunchReader,
+ HttpsBaseWalletEnrollmentSimulationReader, HttpsChainReader, HttpsReserveReader } from '../src/chain-rpc.ts';
+
+test('wallet enrollment simulation sends only the bound zero-value guarded call',async()=>{
+ const address=(digit:string)=>'0x'+digit.repeat(40);
+ const relayer=address('2'),factory=address('5'),blockHash='0x'+'a'.repeat(64),gasLimit='8000000';
+ const data='0xbead0e44'+[BigInt(address('1')),224n,2n,172800n,3n,1770000000n,BigInt(relayer),2n,
+  BigInt(address('3')),BigInt(address('4'))].map(value=>value.toString(16).padStart(64,'0')).join('');
+ const call={from:relayer,to:factory,data,gas:'0x'+BigInt(gasLimit).toString(16),value:'0x0' as const};
+ const config={sourceId:'enrollment-rpc',endpoint:'https://rpc.example.invalid'};
+ const result='0x'+address('6').slice(2).padStart(64,'0');
+ let calls=0;
+ const reader=new HttpsBaseWalletEnrollmentSimulationReader(config,{relayer,factory,callData:data,gasLimit},async (_url,init)=>{
+  calls++;
+  assert.deepEqual(JSON.parse(String(init?.body)),{jsonrpc:'2.0',id:1,method:'eth_call',params:[call,{blockHash,requireCanonical:true}]});
+  return Response.json({jsonrpc:'2.0',id:1,result});
+ });
+ assert.equal(await reader.simulate(call,blockHash),result);
+ assert.throws(()=>reader.simulate({...call,from:address('9')},blockHash),/differs from the bound scope/);
+ assert.throws(()=>reader.simulate({...call,gas:'0x5208'},blockHash),/differs from the bound scope/);
+ assert.throws(()=>new HttpsBaseWalletEnrollmentSimulationReader(config,{relayer:address('9'),factory,callData:data,gasLimit}),/match its relayer/);
+ await assert.rejects(reader.simulate(call,'latest'),/Unsupported/);
+ assert.equal(calls,1);
+});
 
 test('deployment funding reader permits only the exact sender at a canonical block',async()=>{
  const sender='0x'+'1'.repeat(40),pin={blockHash:'0x'+'a'.repeat(64),requireCanonical:true};
