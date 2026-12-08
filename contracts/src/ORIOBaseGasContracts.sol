@@ -94,10 +94,13 @@ contract ORIOBaseRecoverableGasAccount is ORIORecoverableGasAccountCore {
 }
 
 contract ORIOBaseRecoverableGasAccountFactory {
+    uint256 public constant WALLET_ENROLLMENT_RELAY_VERSION = 1;
     IEntryPoint public immutable entryPoint;
     address public immutable paymaster;
     bytes32 public immutable entryPointCodeHash;
     bytes32 public immutable paymasterCodeHash;
+    error StaleWalletEnrollment();
+    event WalletEnrolled(address indexed account, address indexed owner, address indexed relayer, bytes32 salt);
 
     constructor(bytes32 expectedEntryPointCodeHash, address approvedPaymaster, bytes32 expectedPaymasterCodeHash) {
         entryPoint = ORIOBaseGasNetwork.validateEntryPoint(expectedEntryPointCodeHash);
@@ -112,8 +115,24 @@ contract ORIOBaseRecoverableGasAccountFactory {
     {
         address predicted = getAddress(owner, guardians, threshold, delay, salt);
         if (predicted.code.length > 0) return ORIOBaseRecoverableGasAccount(payable(predicted));
-        return new ORIOBaseRecoverableGasAccount{salt:salt}(entryPointCodeHash, paymaster, paymasterCodeHash,
-            owner, guardians, threshold, delay);
+        return _createAccount(owner, guardians, threshold, delay, salt);
+    }
+
+    /// @notice Paid relays succeed only when this call creates the wallet before the authorized deadline.
+    function createAccountFor(address owner, address[] calldata guardians, uint256 threshold, uint48 delay,
+        bytes32 salt, uint48 validUntil, address relayer) external returns (ORIOBaseRecoverableGasAccount account)
+    {
+        if (msg.sender != relayer || block.timestamp >= validUntil || getAddress(owner, guardians, threshold, delay, salt).code.length != 0)
+            revert StaleWalletEnrollment();
+        account = _createAccount(owner, guardians, threshold, delay, salt);
+        emit WalletEnrolled(address(account), owner, relayer, salt);
+    }
+
+    function _createAccount(address owner, address[] calldata guardians, uint256 threshold, uint48 delay, bytes32 salt)
+        private returns (ORIOBaseRecoverableGasAccount)
+    {
+        return new ORIOBaseRecoverableGasAccount{salt:salt}(entryPointCodeHash, paymaster, paymasterCodeHash, owner,
+            guardians, threshold, delay);
     }
 
     function getAddress(address owner, address[] calldata guardians, uint256 threshold, uint48 delay, bytes32 salt)
