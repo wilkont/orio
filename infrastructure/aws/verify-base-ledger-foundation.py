@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 import subprocess
 
@@ -102,6 +103,7 @@ def verify_foundation(stack_arn, aws=aws_read):
     ids = {name: item["PhysicalResourceId"] for name, item in resources.items()}
     require(ids["Database"] == DATABASE, "Database identity differs from the production foundation")
     vpc = ids["Network"]
+    require(re.fullmatch(r"vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})", vpc), "Expected a physical foundation VPC ID")
 
     data_subnets = {ids["DataA"], ids["DataB"]}
     compute_subnets = {ids["ComputeA"], ids["ComputeB"]}
@@ -166,6 +168,8 @@ def verify_foundation(stack_arn, aws=aws_read):
         "stackArn": stack_arn, "account": ACCOUNT, "region": REGION, "databaseArn": db["DBInstanceArn"],
         "databaseHost": endpoint["Address"], "databaseResourceId": db["DbiResourceId"],
         "vpcId": vpc, "databaseGroupId": ids["DatabaseSecurity"],
+        "databaseSubnetGroup": ids["DatabaseSubnets"], "databaseParameterGroup": ids["DatabaseParameters"],
+        "databaseEngineVersion": db["EngineVersion"], "databaseEncryptionKeyArn": db.get("KmsKeyId"),
         "computeSubnets": [{"id": s["SubnetId"], "availabilityZoneId": s["AvailabilityZoneId"],
                             "availabilityZone": s.get("AvailabilityZone")} for s in sorted(subnets, key=lambda item: item["SubnetId"])
                            if s["SubnetId"] in compute_subnets],
@@ -175,15 +179,81 @@ def verify_foundation(stack_arn, aws=aws_read):
     }
 
 
+def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read):
+    require(re.fullmatch(r"[a-f0-9]{12}", run_id), "Expected a unique 12-character hexadecimal restore ID")
+    snapshot_id = "orio-base-ledger-checkpoint-" + run_id
+    require(snapshot_arn == f"arn:aws:rds:{REGION}:{ACCOUNT}:snapshot:{snapshot_id}",
+            "Expected the exact same-account restore checkpoint ARN")
+    source = verify_foundation(stack_arn, aws)
+    snapshots = aws("rds", "describe-db-snapshots", "--db-snapshot-identifier", snapshot_id)["DBSnapshots"]
+    require(len(snapshots) == 1, "Expected one available restore checkpoint")
+    snapshot = snapshots[0]
+    require(snapshot["DBSnapshotArn"] == snapshot_arn and snapshot["DBSnapshotIdentifier"] == snapshot_id
+            and snapshot["DBInstanceIdentifier"] == DATABASE and snapshot["DbiResourceId"] == source["databaseResourceId"]
+            and snapshot["Status"] == "available" and snapshot["SnapshotType"] == "manual"
+            and snapshot["Encrypted"] is True and snapshot["KmsKeyId"] == source["databaseEncryptionKeyArn"]
+            and re.fullmatch(rf"arn:aws:kms:{REGION}:{ACCOUNT}:key/{UUID}", snapshot["KmsKeyId"])
+            and snapshot["VpcId"] == source["vpcId"] and snapshot["Engine"] == "postgres"
+            and snapshot["EngineVersion"] == source["databaseEngineVersion"] and snapshot["AllocatedStorage"] == 20,
+            "Restore checkpoint differs from the verified source database")
+    attributes = aws("rds", "describe-db-snapshot-attributes", "--db-snapshot-identifier", snapshot_id)["DBSnapshotAttributesResult"]
+    restore_attributes = [attr for attr in attributes["DBSnapshotAttributes"] if attr["AttributeName"] == "restore"]
+    require(attributes["DBSnapshotIdentifier"] == snapshot_id and len(restore_attributes) == 1
+            and restore_attributes[0]["AttributeValues"] == [], "Restore checkpoint is shared or its permissions are unknown")
+
+    clone_id = "orio-base-ledger-restore-" + run_id
+    template = {
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": "Disposable isolated restore of a verified ORIO Base ledger checkpoint",
+        "Conditions": {"Target": {"Fn::And": [
+            {"Fn::Equals": [{"Ref": "AWS::AccountId"}, ACCOUNT]}, {"Fn::Equals": [{"Ref": "AWS::Region"}, REGION]},
+        ]}},
+        "Resources": {
+            "RestoreGroup": {"Type": "AWS::EC2::SecurityGroup", "Condition": "Target", "Properties": {
+                "GroupDescription": "Closed ingress and no routed egress for the disposable restore",
+                "VpcId": source["vpcId"], "SecurityGroupIngress": [],
+                "SecurityGroupEgress": [{"IpProtocol": "tcp", "FromPort": 1, "ToPort": 1, "CidrIp": "127.0.0.1/32"}],
+            }},
+            "RestoreDatabase": {"Type": "AWS::RDS::DBInstance", "Condition": "Target", "DeletionPolicy": "Delete",
+                                "UpdateReplacePolicy": "Delete", "Properties": {
+                "DBInstanceIdentifier": clone_id, "DBSnapshotIdentifier": snapshot_arn,
+                "DBInstanceClass": "db.t4g.medium", "DBSubnetGroupName": source["databaseSubnetGroup"],
+                "DBParameterGroupName": source["databaseParameterGroup"],
+                "VPCSecurityGroups": [{"Fn::GetAtt": ["RestoreGroup", "GroupId"]}],
+                "PubliclyAccessible": False, "MultiAZ": False, "BackupRetentionPeriod": 0,
+                "AutoMinorVersionUpgrade": False, "DeletionProtection": False, "DeleteAutomatedBackups": True,
+                "EnableIAMDatabaseAuthentication": False,
+            }},
+        },
+    }
+    body = (json.dumps(template, indent=2) + "\n").encode("utf-8")
+    receipt = {"status": "PRIVATE_BASE_LEDGER_RESTORE_TEMPLATE_PREPARED", "sourceStackArn": stack_arn,
+               "sourceResourceId": source["databaseResourceId"], "snapshotArn": snapshot_arn,
+               "snapshotDatabaseTime": snapshot.get("SnapshotDatabaseTime"), "cloneIdentifier": clone_id,
+               "templateSha256": sha256(body).hexdigest(), "deploymentExecuted": False,
+               "restoreTestPerformed": False, "financialExecutionEnabled": False}
+    return body, receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stack_arn")
-    parser.add_argument("--review-change-set", nargs=3, metavar=("ARN", "TEMPLATE_SHA256", "POSTGRES_MINOR"),
-                        help="Verify an available, unexecuted foundation change set")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--review-change-set", nargs=3, metavar=("ARN", "TEMPLATE_SHA256", "POSTGRES_MINOR"),
+                       help="Verify an available, unexecuted foundation change set")
+    modes.add_argument("--prepare-restore", nargs=3, metavar=("CHECKPOINT_ARN", "RUN_ID", "NEW_TEMPLATE"),
+                       help="Prepare an isolated restore template from an existing verified checkpoint")
     args = parser.parse_args()
     try:
-        result = (verify_foundation_change_set(args.stack_arn, *args.review_change_set)
-                  if args.review_change_set else verify_foundation(args.stack_arn))
+        if args.prepare_restore:
+            snapshot_arn, run_id, template_path = args.prepare_restore
+            body, result = prepare_foundation_restore(args.stack_arn, snapshot_arn, run_id)
+            with Path(template_path).open("xb") as template:
+                template.write(body)
+        elif args.review_change_set:
+            result = verify_foundation_change_set(args.stack_arn, *args.review_change_set)
+        else:
+            result = verify_foundation(args.stack_arn)
         print(json.dumps(result))
     except ValueError as exc:
         parser.exit(1, f"Foundation not verified. {exc}\n")

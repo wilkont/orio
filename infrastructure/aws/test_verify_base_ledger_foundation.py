@@ -1,5 +1,6 @@
 import importlib.util
 from hashlib import sha256
+import json
 from pathlib import Path
 import unittest
 
@@ -10,6 +11,11 @@ SPEC.loader.exec_module(FOUNDATION)
 ACCOUNT = FOUNDATION.ACCOUNT
 STACK = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{FOUNDATION.STACK}/a30d8b27-925e-41de-92be-8dbffd21c891"
 DATABASE = FOUNDATION.DATABASE
+VPC = "vpc-123456789abcdef01"
+RUN_ID = "9b15c1864bef"
+SNAPSHOT_ID = f"orio-base-ledger-checkpoint-{RUN_ID}"
+SNAPSHOT = f"arn:aws:rds:us-east-1:{ACCOUNT}:snapshot:{SNAPSHOT_ID}"
+ENCRYPTION_KEY = f"arn:aws:kms:us-east-1:{ACCOUNT}:key/8194e947-9edc-4b8a-ba26-cf3d7d505f04"
 CHANGE_SET = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:changeSet/orio-ledger-review/4c800e95-c96a-4d27-a179-826c226786da"
 TEMPLATE = Path(__file__).with_name("base-ledger-production-foundation.yaml").read_bytes()
 
@@ -44,20 +50,21 @@ def aws_fixture():
     kinds.update({name: "EC2::Subnet" for name in subnets})
     kinds.update({name + "Routes": "EC2::SubnetRouteTableAssociation" for name in subnets})
     kinds.update(DataRoutes="EC2::RouteTable", ComputeRoutes="EC2::RouteTable")
-    stack_resources = [dict(LogicalResourceId=name, PhysicalResourceId=DATABASE if name == "Database" else name,
+    ids = {"Database": DATABASE, "Network": VPC}
+    stack_resources = [dict(LogicalResourceId=name, PhysicalResourceId=ids.get(name, name),
                             ResourceType="AWS::" + kind, ResourceStatus="CREATE_COMPLETE") for name, kind in kinds.items()]
     local = [dict(DestinationCidrBlock="10.79.0.0/24", GatewayId="local", State="active")]
     associations = lambda names: [dict(SubnetId=name, Main=False, AssociationState={"State": "associated"}) for name in names]
-    routes = [dict(VpcId="Network", RouteTableId=name, Routes=local.copy(), Associations=connections)
+    routes = [dict(VpcId=VPC, RouteTableId=name, Routes=local.copy(), Associations=connections)
               for name, connections in [("Default", [dict(Main=True)]), ("DataRoutes", associations(subnets[:2])),
                                         ("ComputeRoutes", associations(subnets[2:]))]]
     db = dict(DBInstanceArn=f"arn:aws:rds:us-east-1:{ACCOUNT}:db:{DATABASE}", DbiResourceId="db-EXACT123",
-              DBName="orio_base_ledger", DBInstanceStatus="available", Engine="postgres", EngineVersion="17.5",
+             DBName="orio_base_ledger", DBInstanceStatus="available", Engine="postgres", EngineVersion="17.5", KmsKeyId=ENCRYPTION_KEY,
               DBInstanceClass="db.t4g.medium", StorageType="gp3", AllocatedStorage=20, PubliclyAccessible=False,
               StorageEncrypted=True, MultiAZ=True, BackupRetentionPeriod=14, IAMDatabaseAuthenticationEnabled=True,
               MasterUsername="orio_base_admin", MasterUserSecret={"SecretStatus": "active", "SecretArn": "unreported"},
               Endpoint={"Address": f"{DATABASE}.example.us-east-1.rds.amazonaws.com", "Port": 5432},
-              DBSubnetGroup={"VpcId": "Network", "DBSubnetGroupName": "DatabaseSubnets",
+              DBSubnetGroup={"VpcId": VPC, "DBSubnetGroupName": "DatabaseSubnets",
                              "Subnets": [{"SubnetIdentifier": name} for name in subnets[:2]]},
               VpcSecurityGroups=[{"VpcSecurityGroupId": "DatabaseSecurity", "Status": "active"}],
               DBParameterGroups=[{"DBParameterGroupName": "DatabaseParameters", "ParameterApplyStatus": "in-sync"}])
@@ -65,10 +72,10 @@ def aws_fixture():
         ("sts", "get-caller-identity"): {"Account": ACCOUNT},
         ("cloudformation", "describe-stacks"): {"Stacks": [{"StackId": STACK, "StackStatus": "CREATE_COMPLETE"}]},
         ("cloudformation", "list-stack-resources"): {"StackResourceSummaries": stack_resources},
-        ("ec2", "describe-subnets"): {"Subnets": [dict(VpcId="Network", SubnetId=name, MapPublicIpOnLaunch=False,
+        ("ec2", "describe-subnets"): {"Subnets": [dict(VpcId=VPC, SubnetId=name, MapPublicIpOnLaunch=False,
                                                       AvailabilityZoneId="use1-az" + str(i % 2)) for i, name in enumerate(subnets)]},
         ("ec2", "describe-route-tables"): {"RouteTables": routes},
-        ("ec2", "describe-security-groups"): {"SecurityGroups": [dict(GroupId="DatabaseSecurity", VpcId="Network",
+        ("ec2", "describe-security-groups"): {"SecurityGroups": [dict(GroupId="DatabaseSecurity", VpcId=VPC,
             IpPermissions=[], IpPermissionsEgress=[dict(IpProtocol="tcp", FromPort=5432, ToPort=5432,
                                                         IpRanges=[{"CidrIp": "10.79.0.0/26"}])])]},
         ("rds", "describe-db-instances"): {"DBInstances": [db]},
@@ -76,7 +83,58 @@ def aws_fixture():
     }
 
 
+def restore_fixture():
+    return {**aws_fixture(),
+            ("rds", "describe-db-snapshots"): {"DBSnapshots": [
+                {"DBSnapshotArn": SNAPSHOT, "DBSnapshotIdentifier": SNAPSHOT_ID, "DBInstanceIdentifier": DATABASE,
+                 "DbiResourceId": "db-EXACT123", "Status": "available", "SnapshotType": "manual", "Encrypted": True,
+                 "KmsKeyId": ENCRYPTION_KEY, "VpcId": VPC, "Engine": "postgres", "EngineVersion": "17.5",
+                 "AllocatedStorage": 20, "SnapshotDatabaseTime": "2026-12-07T19:30:00+00:00"}]},
+            ("rds", "describe-db-snapshot-attributes"): {"DBSnapshotAttributesResult": {
+                "DBSnapshotIdentifier": SNAPSHOT_ID, "DBSnapshotAttributes": [
+                    {"AttributeName": "restore", "AttributeValues": []}]}},
+            }
+
+
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_restore_template_is_source_bound_closed_and_disposable(self):
+        fixture = restore_fixture()
+
+        def aws(service, operation, *args):
+            if operation in ("describe-db-snapshots", "describe-db-snapshot-attributes"):
+                self.assertEqual(args, ("--db-snapshot-identifier", SNAPSHOT_ID))
+            return fixture.pop((service, operation))
+
+        body, receipt = FOUNDATION.prepare_foundation_restore(STACK, SNAPSHOT, RUN_ID, aws)
+        self.assertEqual(fixture, {})
+        self.assertEqual(receipt["templateSha256"], sha256(body).hexdigest())
+        self.assertFalse(receipt["deploymentExecuted"] or receipt["restoreTestPerformed"])
+        resources = json.loads(body)["Resources"]
+        self.assertEqual(set(resources), {"RestoreDatabase", "RestoreGroup"})
+        self.assertEqual(resources["RestoreGroup"]["Properties"]["SecurityGroupIngress"], [])
+        self.assertEqual(resources["RestoreDatabase"]["DeletionPolicy"], "Delete")
+        db = resources["RestoreDatabase"]["Properties"]
+        self.assertEqual(db["DBSnapshotIdentifier"], SNAPSHOT)
+        self.assertEqual(db["DBInstanceIdentifier"], f"orio-base-ledger-restore-{RUN_ID}")
+        self.assertEqual(db["VPCSecurityGroups"], [{"Fn::GetAtt": ["RestoreGroup", "GroupId"]}])
+        self.assertFalse(db["PubliclyAccessible"] or db["EnableIAMDatabaseAuthentication"])
+        self.assertTrue({"StorageEncrypted", "MasterUserPassword", "ManageMasterUserPassword", "MasterUsername", "KmsKeyId"}.isdisjoint(db))
+
+    def test_restore_rejects_snapshot_drift_and_sharing(self):
+        for name, value in [("DbiResourceId", "db-SUBSTITUTED"), ("KmsKeyId", "unverified"),
+                            ("Encrypted", False), ("Status", "creating"), ("EngineVersion", "17.6")]:
+            fixture = restore_fixture()
+            fixture[("rds", "describe-db-snapshots")]["DBSnapshots"][0][name] = value
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "differs from the verified source"):
+                FOUNDATION.prepare_foundation_restore(STACK, SNAPSHOT, RUN_ID, lambda service, operation, *args: fixture[(service, operation)])
+        fixture = restore_fixture()
+        fixture[("rds", "describe-db-snapshot-attributes")]["DBSnapshotAttributesResult"]["DBSnapshotAttributes"][0]["AttributeValues"] = ["all"]
+        with self.assertRaisesRegex(ValueError, "shared"):
+            FOUNDATION.prepare_foundation_restore(STACK, SNAPSHOT, RUN_ID, lambda service, operation, *args: fixture[(service, operation)])
+        with self.assertRaisesRegex(ValueError, "same-account"):
+            FOUNDATION.prepare_foundation_restore(STACK, SNAPSHOT.replace(ACCOUNT, "123456789012"), RUN_ID,
+                                                  lambda *_: self.fail("Unexpected AWS access"))
+
     def test_review_checks_original_template_and_exact_aws_scope(self):
         fixture = preview_fixture()
 
