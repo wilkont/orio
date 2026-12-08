@@ -111,6 +111,7 @@ export async function verifyBaseLedgerAdmission(input:{
  return {status:'SIGNED_BASE_LEDGER_INSTALLATION_VERIFIED' as const,authorizationId:permit.authorizationId,
   authorizationDigest:sha(Buffer.concat([message,signature])),issuedAt:permit.issuedAt,expiresAt:permit.expiresAt,releaseDigest:permit.releaseDigest,
   contractSetDigest:permit.contractSetDigest,activationDigest:permit.finalizedActivationDigest,
+  activationArchiveSha256:permit.activationArchiveSha256,
   configuration:observed.configuration,
   cursor:{blockNumber:observed.activation.blockNumber,logIndex:observed.activation.logIndex,blockHash:observed.activation.blockHash},
   scope:{databaseArn:permit.databaseArn,databaseResourceId:permit.databaseResourceId,databaseHost:permit.databaseHost,
@@ -118,6 +119,22 @@ export async function verifyBaseLedgerAdmission(input:{
    executionRoleArn:permit.executionRoleArn,
    codeSha256Base64:permit.codeSha256Base64,providers:permit.providers},
   awsReadbackRequired:true,authorizationConsumed:false,financialExecutionEnabled:false,ledgerPosted:false};
+}
+
+/** Full byte images consumed by the private writer after installation.
+ * The paused AWS install check runs before these bytes are handed to the staging owner. */
+export function prepareBaseLedgerWriterEvidence(
+ admission:Awaited<ReturnType<typeof verifyBaseLedgerAdmission>>,
+ activationArchive:Buffer,runtimeManifest:Buffer,
+){
+ if(!Buffer.isBuffer(activationArchive)||!activationArchive.length||activationArchive.length>maxDocument||
+    sha(activationArchive)!==admission.activationArchiveSha256||!Buffer.isBuffer(runtimeManifest)||
+    !runtimeManifest.length||runtimeManifest.length>65_536||sha(runtimeManifest)!==admission.contractSetDigest)
+  throw Error('Writer evidence bytes differ from the verified installation admission');
+ const [firstProvider,secondProvider]=admission.scope.providers;
+ return {authorizationId:admission.authorizationId,activationArchiveBase64:activationArchive.toString('base64'),
+  activationArchiveSha256:admission.activationArchiveSha256,runtimeManifestBase64:runtimeManifest.toString('base64'),
+  runtimeManifestSha256:admission.contractSetDigest,firstProvider,secondProvider,ledgerPosted:false as const};
 }
 
 /** Translate verified evidence into the fixed staging row without touching PostgreSQL.

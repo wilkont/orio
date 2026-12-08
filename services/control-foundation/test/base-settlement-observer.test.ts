@@ -8,7 +8,7 @@ import { AutonomousSettlement } from '../src/autonomous-settlement.ts';
 import { autonomousTopics } from '../src/finalized-autonomous.ts';
 import type { AutonomousDeployment } from '../src/finalized-autonomous.ts';
 import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
-import { baseLedgerAdmissionBytes, prepareBaseLedgerInstallCommand, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
+import { baseLedgerAdmissionBytes, prepareBaseLedgerInstallCommand, prepareBaseLedgerWriterEvidence, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
 import type { BaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { approvalBytes, gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
@@ -173,6 +173,13 @@ test('paused readback requires the exact physical RDS identity, immutable Lambda
  assert.equal(plan.command.expiresAtMs,p.expiresAt);
  assert.equal(plan.installationAuthorizedByTool,false);
  assert.throws(()=>prepareBaseLedgerInstallCommand(admission,readbackBytes,'d'.repeat(64),960001),/archive changed/);
+ const evidence=prepareBaseLedgerWriterEvidence(admission,input.activationArchiveBytes,input.runtimeManifest);
+ assert.equal(evidence.authorizationId,p.authorizationId);
+ assert.equal(evidence.firstProvider,p.providers[0]);
+ assert.equal(evidence.secondProvider,p.providers[1]);
+ assert.deepEqual(Buffer.from(evidence.activationArchiveBase64,'base64'),input.activationArchiveBytes);
+ assert.deepEqual(Buffer.from(evidence.runtimeManifestBase64,'base64'),input.runtimeManifest);
+ assert.throws(()=>prepareBaseLedgerWriterEvidence(admission,Buffer.concat([input.activationArchiveBytes,Buffer.from('\n')]),input.runtimeManifest),/evidence bytes differ/);
  for(const corrupt of [
   (r:typeof readback)=>{r.rds.DBInstances[0]!.DbiResourceId='db-RESTORECOPY';},
   (r:typeof readback)=>{r.rds.DBInstances[0]!.PubliclyAccessible=true;},

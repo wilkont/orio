@@ -31,7 +31,37 @@ DO $$ BEGIN
   END IF;
 END $$;`;
 
-const closing = `CREATE ROLE orio_base_ledger_worker NOLOGIN INHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 PASSWORD NULL;
+const closing = `CREATE TABLE orio_autonomous.base_writer_evidence (
+  authorization_id text PRIMARY KEY REFERENCES orio_autonomous.base_install_commands(authorization_id),
+  activation_archive bytea NOT NULL CHECK (octet_length(activation_archive) BETWEEN 1 AND 1048576),
+  activation_archive_sha256 text NOT NULL CHECK (activation_archive_sha256 = encode(sha256(activation_archive),'hex')),
+  runtime_manifest bytea NOT NULL CHECK (octet_length(runtime_manifest) BETWEEN 1 AND 65536),
+  runtime_manifest_sha256 text NOT NULL CHECK (runtime_manifest_sha256 = encode(sha256(runtime_manifest),'hex')),
+  first_provider text NOT NULL CHECK (first_provider ~ '^[a-z0-9]([a-z0-9.-]{0,125}[a-z0-9])?$'),
+  second_provider text NOT NULL CHECK (second_provider ~ '^[a-z0-9]([a-z0-9.-]{0,125}[a-z0-9])?$' AND second_provider <> first_provider)
+);
+CREATE TRIGGER immutable_base_writer_evidence BEFORE UPDATE OR DELETE ON orio_autonomous.base_writer_evidence
+  FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER immutable_base_writer_evidence_truncate BEFORE TRUNCATE ON orio_autonomous.base_writer_evidence
+  FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+REVOKE ALL ON orio_autonomous.base_writer_evidence FROM PUBLIC;
+
+CREATE FUNCTION orio_autonomous.base_writer_scope() RETURNS TABLE (
+  authorization_id text, activation_archive bytea, activation_archive_sha256 text, runtime_manifest bytea,
+  runtime_manifest_sha256 text, first_provider text, second_provider text
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT e.authorization_id,e.activation_archive,e.activation_archive_sha256,e.runtime_manifest,
+    e.runtime_manifest_sha256,e.first_provider,e.second_provider
+  FROM orio_autonomous.base_release_binding() b
+  JOIN orio_autonomous.base_install_commands c ON c.deployment_id=b.deployment_id
+  JOIN orio_autonomous.base_writer_evidence e ON e.authorization_id=c.authorization_id
+  WHERE e.runtime_manifest_sha256=b.contract_set_digest
+$$;
+REVOKE ALL ON FUNCTION orio_autonomous.base_writer_scope() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION orio_autonomous.base_writer_scope() TO orio_base_ledger_import;
+
+CREATE ROLE orio_base_ledger_worker NOLOGIN INHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 PASSWORD NULL;
 CREATE ROLE orio_base_ledger_install_worker NOLOGIN INHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 PASSWORD NULL;
 GRANT orio_base_ledger_import TO orio_base_ledger_worker;
 GRANT orio_base_ledger_installer TO orio_base_ledger_install_worker;
@@ -41,7 +71,8 @@ DO $$ BEGIN
             OR pg_has_role(rolname,'rds_iam','MEMBER') OR has_database_privilege(rolname,current_database(),'CONNECT,TEMP,CREATE')))
      OR EXISTS (SELECT FROM orio_autonomous.base_install_commands)
      OR EXISTS (SELECT FROM orio_autonomous.base_install_receipts)
-     OR EXISTS (SELECT FROM orio_autonomous.base_import_bindings) THEN
+     OR EXISTS (SELECT FROM orio_autonomous.base_import_bindings)
+     OR EXISTS (SELECT FROM orio_autonomous.base_writer_evidence) THEN
     RAISE EXCEPTION 'Base ledger roles must remain disconnected and unbound';
   END IF;
 END $$;

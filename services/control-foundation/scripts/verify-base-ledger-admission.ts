@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { prepareBaseLedgerInstallCommand, verifyBaseLedgerAdmission } from '../src/base-ledger-admission.ts';
+import { prepareBaseLedgerInstallCommand, prepareBaseLedgerWriterEvidence, verifyBaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { HttpsBaseSettlementReader, parseRpcHeaders } from '../src/chain-rpc.ts';
 import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
 
@@ -46,7 +46,8 @@ if(process.argv.length!==7||!bundle||!expectedLaunchTrustDigest||!hash.test(expe
   gateEvidence:Object.fromEntries(entries),launchTrustBytes,expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,
   first:reader('FIRST'),second:reader('SECOND')});
  const installation=prepareBaseLedgerInstallCommand(admission,awsReadbackBytes,expectedReadbackDigest);
- await writeFile(report,JSON.stringify({admission,installation},null,2)+'\n',{flag:'wx',mode:0o600});
+ const writerEvidence=prepareBaseLedgerWriterEvidence(admission,activationArchiveBytes,runtimeManifest);
+ await writeFile(report,JSON.stringify({admission,installation,writerEvidence},null,2)+'\n',{flag:'wx',mode:0o600});
  console.log('Signed installation scope and paused AWS readback verified. No installation or ledger write occurred.');
 }catch{
  console.error('No installation report created: verify the signed scope, private evidence, providers, and paused AWS readback.');

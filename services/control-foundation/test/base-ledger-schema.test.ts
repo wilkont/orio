@@ -91,21 +91,32 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(query(installerCall, installer, database).stderr, /No staged Base ledger installation/);
     const binding = 'SELECT deployment_id FROM orio_autonomous.base_release_binding();';
     assert.equal(query(binding, writer, database).stdout, '');
+    const scope = 'SELECT authorization_id, first_provider, second_provider FROM orio_autonomous.base_writer_scope();';
+    assert.equal(query(scope, writer, database).stdout, '');
+    assert.match(query(scope, installer, database).stderr, /permission denied/);
     const configuration = { id: 'production-shape-fixture', chainId: '8453', master: '0x' + '11'.repeat(20) };
     const state = initialMonetaryState(`erc20:8453:${configuration.master}`, 'autonomous:fixed-master', 6);
+    const archive = '{"fixture":true}', manifest = '{"chainId":"8453"}';
+    const sha256 = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
     const stage = query(`INSERT INTO orio_autonomous.deployments(id,configuration,state,block_number,log_index)
        VALUES ('${configuration.id}','${JSON.stringify(configuration)}','${JSON.stringify(state)}',100,1);
       INSERT INTO orio_autonomous.base_install_commands
-      SELECT '${installer}', repeat('a',64), repeat('b',64), repeat('c',64), d.id, repeat('d',64), repeat('e',64),
+      SELECT '${installer}', repeat('a',64), repeat('b',64), repeat('c',64), d.id, '${sha256(manifest)}', repeat('e',64),
         d.configuration,d.state,d.block_number,d.log_index, t.ms,t.ms,t.ms+60000
-      FROM orio_autonomous.deployments d CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms) t;`, owner, database);
+      FROM orio_autonomous.deployments d CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS ms) t;
+      INSERT INTO orio_autonomous.base_writer_evidence VALUES (repeat('a',64),convert_to('${archive}','UTF8'),
+        '${sha256(archive)}',convert_to('${manifest}','UTF8'),'${sha256(manifest)}','first.example','second.example');`, owner, database);
     assert.equal(stage.status, 0, stage.stderr);
+    assert.equal(query(scope, writer, database).stdout, '');
     const firstInstall = query(installerCall, installer, database);
     const repeatedInstall = query(installerCall, installer, database);
     assert.equal(firstInstall.status, 0, firstInstall.stderr);
     assert.equal(repeatedInstall.stdout, firstInstall.stdout);
     assert.equal(JSON.parse(firstInstall.stdout).status, 'HOSTED_BASE_LEDGER_INSTALL_RECORDED');
     assert.equal(query(binding, writer, database).stdout.trim(), configuration.id);
+    assert.equal(query(scope, writer, database).stdout.trim(), `${'a'.repeat(64)}|first.example|second.example`);
+    assert.match(query('SELECT * FROM orio_autonomous.base_writer_evidence;', writer, database).stderr, /permission denied/);
+    assert.match(query("UPDATE orio_autonomous.base_writer_evidence SET first_provider='changed.example';", owner, database).stderr, /append-only/);
     assert.match(query('SELECT * FROM orio_ledger.journals;', writer, database).stderr, /permission denied/);
     assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;', owner, database).stdout.trim(), '0');
   } finally {
