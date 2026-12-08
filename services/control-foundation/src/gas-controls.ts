@@ -3,7 +3,7 @@ import type { Posting, Receipt } from './ledger.ts';
 import { gasDigest, gasReference, gasUnits, reconcileGas, validateGasCost, validateGasQuote } from './gas-policy.ts';
 import type { GasCost, GasQuote } from './gas-policy.ts';
 import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
-import { previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
+import { observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
 import { createHash } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
 
@@ -26,6 +26,8 @@ export function gasAccounts(quote: Pick<GasQuote, 'ownerRef' | 'paymentAsset' | 
 }
 interface Reservation { quote: GasQuote; authorization_digest: string; reserve_sequence: string }
 type CompanyBundleRevertClosure = {status:'COMPANY_PAID_BUNDLE_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
+type CompanyOuterRevertPolicy = {mode:'COMPANY_PAYS_OUTER_REVERT';expectedPaymasterRuntimeSha256:string;
+  nonceCheckpoint:{blockNumber:string;blockHash:string}};
 interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure; policy_digest: string | null; journal_sequence: string }
 function unbookedExpense(quote: GasQuote, item: { evidence: GasCost; expense_sequence: string | null }): boolean {
   return !item.expense_sequence && validateGasCost(quote, item.evidence) > 0n;
@@ -390,9 +392,9 @@ export class GasControls {
   async rehearseCompanyBaseGasReceipt(
     first:Parameters<typeof previewFinalizedCompanyBaseGas>[0],second:Parameters<typeof previewFinalizedCompanyBaseGas>[1],
     input:Parameters<typeof previewFinalizedCompanyBaseGas>[2],policyDigest:string,signedPayloadDigest:string,
-    failurePolicy?:'COMPANY_PAYS_REVERT',
+    failurePolicy?:'COMPANY_PAYS_REVERT'|CompanyOuterRevertPolicy,
   ){
-    const context=structuredClone(input);
+    const context=structuredClone(input),failure=structuredClone(failurePolicy);
     if(![policyDigest,signedPayloadDigest].every(value=>/^[a-f0-9]{64}(?![\s\S])/.test(value)))
       throw Error('Exact company gas policy and signed payload identity required');
     const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
@@ -400,12 +402,31 @@ export class GasControls {
       url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
       throw Error('Company gas rehearsal requires a disposable local PostgreSQL database');
 
-    const proof=await previewFinalizedCompanyBaseGas(first,second,context);
+    if(failure!==undefined&&failure!=='COMPANY_PAYS_REVERT'&&
+      (failure?.mode!=='COMPANY_PAYS_OUTER_REVERT'||!failure.nonceCheckpoint))
+      throw Error('Outer revert closure requires a pinned finalized nonce checkpoint');
+    const outerRevert=typeof failure==='object'?await observeFinalizedCompanyOuterRevert(first,second,{
+      ...context,expectedPaymasterRuntimeSha256:failure.expectedPaymasterRuntimeSha256,nonceCheckpoint:failure.nonceCheckpoint,
+    }):undefined;
     const id=context.quote.transactionId;
-    const {cost,treasury}=proof;
-    if(failurePolicy!==undefined&&(failurePolicy!=='COMPANY_PAYS_REVERT'||cost.outcome!=='REVERT'))
+    // The ledger reference identifies the reserved operation, even if an outer revert prevented its execution.
+    type CompanyFeePreview=Awaited<ReturnType<typeof previewFinalizedCompanyBaseGas>>;
+    const {cost,treasury,projection}:{
+      cost:GasCost;treasury:CompanyFeePreview['treasury']&{outerFailureEvidence?:typeof outerRevert};
+      projection:CompanyFeePreview['projection']|null;
+    }=outerRevert?{
+      cost:{operationId:context.operationId,
+        executionRef:'eip155:8453:userop:'+outerRevert.operationHash.slice(2),outcome:'REVERT',
+        executionWei:outerRevert.outer.outerExecutionWei,l1DataWei:outerRevert.outer.outerL1Wei,
+        otherNetworkWei:outerRevert.outer.outerOperatorWei,evidenceDigest:outerRevert.evidenceDigest} satisfies GasCost,
+      treasury:{entryPointDecreaseWei:'0',relayerReimbursementWei:'0',
+        relayerNetworkExpenseWei:outerRevert.actualNetworkWei,relayerNetChangeWei:outerRevert.relayerNetChangeWei,
+        outerFailureEvidence:outerRevert},
+      projection:null,
+    }:await previewFinalizedCompanyBaseGas(first,second,context);
+    if(failure==='COMPANY_PAYS_REVERT'&&cost.outcome!=='REVERT')
       throw Error('Company-paid exception requires a finalized UserOperation revert');
-    const reimburseRevert=failurePolicy==='COMPANY_PAYS_REVERT';
+    const reimburseRevert=failure!==undefined;
     return this.transaction(async client=>{
       const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
       if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected company gas rehearsal database identity');
@@ -433,12 +454,14 @@ export class GasControls {
           throw Error('Conflicting company bundle closure');
         return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure:prior.result,treasury,financialExecutionEnabled:false};
       }
+      if(outerRevert?.holdReleaseEvidence==='REVIEW_REQUIRED')
+        return {status:'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED' as const,closure:null,treasury,financialExecutionEnabled:false};
       if(reimburseRevert){
         const closure=await this.closeCompanyBundleRevert(client,quote,cost,treasury,binding.relayer,policyDigest);
         return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure,treasury,financialExecutionEnabled:false};
       }
-      if(proof.projection.status!=='PROJECTED')
-        return {status:'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED' as const,closure:proof.projection,treasury,financialExecutionEnabled:false};
+      if(projection?.status!=='PROJECTED')
+        return {status:'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED' as const,closure:projection,treasury,financialExecutionEnabled:false};
       if(await this.recordCostLocked(client,id,quote,cost)!=='RECORDED')throw Error('Company network expense could not be recorded');
       const closure=await this.settleLocked(client,id,quote,policyDigest);
       if(closure.status!=='SETTLED')throw Error('Company gas hold could not be fully closed');

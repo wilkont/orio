@@ -8,9 +8,10 @@ import { ControlLedger } from '../src/ledger.ts';
 import { GasControls, gasAccounts } from '../src/gas-controls.ts';
 import { quoteGas } from '../src/gas-policy.ts';
 import type { GasCost, GasQuote } from '../src/gas-policy.ts';
-import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base-final-fee.ts';
+import { fixture as baseFeeInput,packCompanyRevertBundle,source as baseFeeSource } from './fixtures/base-final-fee.ts';
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 import { bindCompanyBaseBundleQuote } from '../src/base-company-bundle-fees.ts';
+import { chainObject } from '../src/chain-evidence.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
 import { baseGasQualificationApprovalBytes,stageLocalBaseGasQualificationCommand } from '../src/base-gas-close-preparation.ts';
@@ -168,31 +169,48 @@ test('dedicated finalized Base evidence books expense and credits the refund ato
  assert.deepEqual((await ledger.verify()).head,final.head);
 }));
 
-for(const companyPaysRevert of [false,true]){
-test(companyPaysRevert?'finalized company-paid revert releases the full prepayment and posts over-cap expense once':
- 'company bundle settles one verified network expense, refunds change and separates relayer ETH under concurrent replay',async()=>fixture(async(pool,ledger,controls)=>{
+for(const scenario of ['success','user-revert','outer-revert'] as const){
+const isOuter=scenario==='outer-revert',companyPaysRevert=scenario!=='success';
+test({
+ success:'company bundle settles one verified network expense, refunds change and separates relayer ETH under concurrent replay',
+ 'user-revert':'finalized company-paid revert releases the full prepayment and posts over-cap expense once',
+ 'outer-revert':'late reverted company transaction refunds once using the pinned post-expiry nonce and charges relayer ETH only',
+}[scenario],async()=>fixture(async(pool,ledger,controls)=>{
  await pool.query(await readFile(new URL('../pending-migrations/032_base_company_bundle_local_close.sql',import.meta.url),'utf8'));
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
  const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
   input.walletActionDigest,input.feeBasisDigest,input.relayerAddress)},input.quote.estimatedAt);
  const account=gasAccounts(q),operation=input.operation,relayer='gas_base_relayer_eth_'+input.relayerAddress;
  const word=(n:bigint)=>n.toString(16).padStart(64,'0');
- const calldata='0x765e827f'+word(64n)+word(BigInt(input.relayerAddress))+word(1n)+'ab'.repeat(64);
+ const calldata=packCompanyRevertBundle({...input,quote:q});
  const bundleCalldataSha256=createHash('sha256').update(Buffer.from(calldata.slice(2),'hex')).digest('hex');
  const context={...input,quote:q,bundleCalldataSha256};
  const prepared='eip155:8453:reservation:'+'9'.repeat(64),execution='eip155:8453:userop:'+operation.userOperationHash.slice(2);
  const signed='b'.repeat(64),policy='c'.repeat(64),timestamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10;
- const reader=(name:string,options:Parameters<typeof baseFeeSource>[1]={})=>{
+ const expiry=Math.floor(Date.parse(q.expiresAt)/1000),checkpointHash='0x'+'e'.repeat(64);
+ const outerPolicy={mode:'COMPANY_PAYS_OUTER_REVERT' as const,nonceCheckpoint:{blockNumber:'11',blockHash:checkpointHash},
+  expectedPaymasterRuntimeSha256:createHash('sha256').update(Buffer.from('6000','hex')).digest('hex')};
+ type FeeOptions=NonNullable<Parameters<typeof baseFeeSource>[1]>&{outer?:boolean;nonce?:bigint;advanceHead?:boolean};
+ const reader=(name:string,options:FeeOptions={})=>{
   const peer=baseFeeSource(name,{time:timestamp,debit:1201,...options});
   return {sourceId:peer.sourceId,async request(method:string,params:unknown[]){
+   if(options.outer){
+    if(method==='eth_getTransactionReceipt')return {...chainObject(await peer.request(method,params)),status:'0x0',logs:[]};
+    if(method==='eth_getBlockByNumber'&&params[0]==='0xb')return {number:'0xb',hash:checkpointHash,timestamp:'0x'+(expiry+10).toString(16)};
+    if(method==='eth_getBlockByNumber'&&params[0]==='finalized')return options.advanceHead?
+     {number:'0xc',hash:'0x'+'f'.repeat(64),timestamp:'0x'+(expiry+12).toString(16)}:
+     {number:'0xb',hash:checkpointHash,timestamp:'0x'+(expiry+10).toString(16)};
+    if(method==='eth_getCode')return '0x6000';
+    if(method==='eth_call'&&(params[0] as {to:string}).to===operation.entryPointAddress)return '0x'+word(options.nonce??7n);
+   }
    if(method!=='eth_getTransactionByHash')return peer.request(method,params);
    assert.deepEqual(params,[operation.transactionHash]);
    return {hash:operation.transactionHash,blockHash:'0x'+'b'.repeat(64),blockNumber:'0xa',type:'0x2',chainId:'0x2105',
     from:input.relayerAddress,to:operation.entryPointAddress,value:'0x0',input:calldata};
   }};
  };
- const settle=(options:Parameters<typeof baseFeeSource>[1]={},signature=signed,
-  failurePolicy?:'COMPANY_PAYS_REVERT')=>
+ const settle=(options:FeeOptions={},signature=signed,
+  failurePolicy?:'COMPANY_PAYS_REVERT'|typeof outerPolicy)=>
   controls.rehearseCompanyBaseGasReceipt(reader('first',options),reader('second',options),context,policy,signature,failurePolicy);
  await fund(ledger,q,'10000','10000');
  await controls.reserve(q,authorization(q));
@@ -206,31 +224,42 @@ test(companyPaysRevert?'finalized company-paid revert releases the full prepayme
  await assert.rejects(settle({},'e'.repeat(64)),/exact staged relayer/);
  assert.equal((await settle({reverted:true})).status,'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED');
  await assert.rejects(settle({},signed,'COMPANY_PAYS_REVERT'),/requires a finalized UserOperation revert/);
- const failurePolicy=companyPaysRevert?'COMPANY_PAYS_REVERT':undefined;
- await assert.rejects(settle({debit:1000,reverted:companyPaysRevert},signed,failurePolicy),/negative|insufficient/i);
+ const failurePolicy=isOuter?outerPolicy:companyPaysRevert?'COMPANY_PAYS_REVERT':undefined;
+ const failedFunding=isOuter?{outer:true,time:expiry+2}:{debit:1000,reverted:companyPaysRevert};
+ await assert.rejects(settle(failedFunding,signed,failurePolicy),/negative|insufficient/i);
  assert.deepEqual((await ledger.verify()).head,held);
  for(const table of ['costs','closures','local_company_bundle_receipts'])
   assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+table)).rows[0].n,'0');
- const observed=companyPaysRevert?{reverted:true,debit:3200,l1:2000}:{};
- const [first,second]=await Promise.all([settle(observed,signed,failurePolicy),settle(observed,signed,failurePolicy)]);
+ if(isOuter){
+  assert.equal((await settle({...failedFunding,nonce:8n},signed,outerPolicy)).status,'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED');
+  await assert.rejects(settle(failedFunding,signed,{...outerPolicy,nonceCheckpoint:{blockNumber:'12',blockHash:checkpointHash}}),
+   /not finalized by both/);
+  await ledger.createAccount({id:relayer,asset:'native:8453:ETH',normalSide:'debit',allowNegative:false});
+  await ledger.post({idempotencyKey:'relayer_fixture_funding',externalRef:'relayer_fixture_funding',description:'Disposable relayer ETH',
+   postings:[{accountId:relayer,side:'debit',units:'2000'},
+    {accountId:'gas_company_capital_test',side:'credit',units:'2000'}]});
+ }
+ const observed:FeeOptions=isOuter?{outer:true,time:expiry+2}:companyPaysRevert?{reverted:true,debit:3200,l1:2000}:{};
+ const [first,second]=await Promise.all([settle(observed,signed,failurePolicy),
+  settle({...observed,advanceHead:true},signed,failurePolicy)]);
  assert.deepEqual(first,second);
  assert.equal(first.status,'DISPOSABLE_COMPANY_BASE_GAS_SETTLED');
- assert.ok('chargeUnits' in first.closure);
+ assert.ok(first.closure&&'chargeUnits' in first.closure);
  assert.equal(first.closure.chargeUnits,companyPaysRevert?'0':'1120');
  assert.equal(first.closure.refundUnits,companyPaysRevert?'2340':'1220');
- assert.equal(first.treasury.relayerReimbursementWei,companyPaysRevert?'3200':'1201');
+ assert.equal(first.treasury.relayerReimbursementWei,isOuter?'0':companyPaysRevert?'3200':'1201');
  assert.equal(first.financialExecutionEnabled,false);
  assert.equal(await balance(ledger,account.prepaid),companyPaysRevert?'10000':'8880');
- assert.equal(await balance(ledger,account.expense),companyPaysRevert?'3020':'1120');
- assert.equal(await balance(ledger,account.ethAvailable),companyPaysRevert?'6800':'8799');
+ assert.equal(await balance(ledger,account.expense),companyPaysRevert&&!isOuter?'3020':'1120');
+ assert.equal(await balance(ledger,account.ethAvailable),isOuter?'10000':companyPaysRevert?'6800':'8799');
  assert.equal(await balance(ledger,account.ethHeld),'0');
- assert.equal(await balance(ledger,relayer),companyPaysRevert?'180':'81');
+ assert.equal(await balance(ledger,relayer),isOuter?'880':companyPaysRevert?'180':'81');
  assert.equal((await ledger.balances()).some(row=>/^(reserve|customer|company_fee|holder)/.test(row.id)),false);
  const closed=await ledger.verify();
  assert.equal(closed.ok,true);
- assert.equal(closed.head.sequence,companyPaysRevert?'3':'5');
- await assert.rejects(settle({...observed,debit:1202},signed,failurePolicy),/Conflicting company bundle closure/);
- if(companyPaysRevert)await assert.rejects(settle(observed),/Conflicting company bundle closure/);
+ assert.equal(closed.head.sequence,isOuter?'4':companyPaysRevert?'3':'5');
+ await assert.rejects(settle({...observed,debit:1202,l1:101},signed,failurePolicy),/Conflicting company bundle closure/);
+ if(companyPaysRevert)await assert.rejects(settle(observed),isOuter?/receipt mismatch/:/Conflicting company bundle closure/);
  assert.deepEqual((await ledger.verify()).head,closed.head);
  await assert.rejects(pool.query('TRUNCATE orio_gas.local_company_bundle_receipts'),/append-only/i);
 }));

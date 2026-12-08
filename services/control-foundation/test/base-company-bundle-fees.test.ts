@@ -4,7 +4,7 @@ import test from 'node:test';
 import { bindCompanyBaseBundleQuote,observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from '../src/base-company-bundle-fees.ts';
 import { chainObject } from '../src/chain-evidence.ts';
 import { quoteGas } from '../src/gas-policy.ts';
-import { address,fixture,source,time } from './fixtures/base-final-fee.ts';
+import { address,fixture,packCompanyRevertBundle,source,time } from './fixtures/base-final-fee.ts';
 
 const hashData=(data:string)=>createHash('sha256').update(Buffer.from(data.slice(2),'hex')).digest('hex');
 const word=(value:bigint)=>value.toString(16).padStart(64,'0');
@@ -68,16 +68,7 @@ test('an included revert or network fee above its quote does not make a customer
 
 test('late failed enclosing bundle reports company expense and requires a common post-expiry nonce before hold release',async()=>{
  const expiry=BigInt(Math.floor(Date.parse(approval.quote.expiresAt)/1000));
- const packed=(nonce:bigint,validUntil=expiry)=>{
-  const permit=word(1n)+approval.quote.digest+word(2n)+word(2340n)+word(2340n)+word(expiry-60n)+word(validUntil)+word(1n);
-  const paymaster=approval.operation.paymasterAddress.slice(2)+'00'.repeat(32)+permit+word(320n)+word(352n)+word(0n)+word(0n);
-  const byteLength=paymaster.length/2;
-  const paymasterTail=word(BigInt(byteLength))+paymaster.padEnd(Math.ceil(byteLength/32)*64,'0');
-  return '0x765e827f'+word(64n)+word(BigInt(approval.relayerAddress))+word(1n)+word(32n)+
-   word(BigInt(approval.operation.accountAddress))+word(nonce)+word(288n)+word(320n)+word(0n)+word(1n)+word(0n)+
-   word(352n)+word(BigInt(352+paymasterTail.length/2))+word(0n)+word(0n)+paymasterTail+word(0n);
- };
- const calldata=packed(7n),code='0x6000',quoteScope={...approval,bundleCalldataSha256:hashData(calldata),
+ const calldata=packCompanyRevertBundle(approval),code='0x6000',quoteScope={...approval,bundleCalldataSha256:hashData(calldata),
   expectedPaymasterRuntimeSha256:hashData(code)};
  const options={outerStatus:'0x0',logs:[],nonce:7n,finalizedTime:expiry+10n,spentAt:expiry+2n,paymasterCode:code};
  function reverted(label:string,change:Partial<typeof options>={},input=calldata){
@@ -119,7 +110,7 @@ test('late failed enclosing bundle reports company expense and requires a common
  await assert.rejects(observeFinalizedCompanyOuterRevert(reverted('one',{outerStatus:'0x1'}),reverted('two'),quoteScope),/receipt mismatch/);
  await assert.rejects(observeFinalizedCompanyOuterRevert(reverted('one',{paymasterCode:'0x6001'}),reverted('two'),quoteScope),
   /runtime differs/);
- const malformed=packed(7n,expiry+60n);
+ const malformed=packCompanyRevertBundle(approval,expiry+60n);
  await assert.rejects(observeFinalizedCompanyOuterRevert(reverted('one',{},malformed),reverted('two',{},malformed),
   {...quoteScope,bundleCalldataSha256:hashData(malformed)}),/exact quoted paymaster permit/);
 });

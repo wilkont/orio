@@ -21,6 +21,19 @@ export function fixture(attribution:'SEPARATE'|'ENTRYPOINT_INCLUSIVE'='SEPARATE'
    attribution,feeBasisDigest:fee,walletActionDigest:binding};
 }
 export const time=Date.parse(defaultEstimatedAt)/1000;
+export function packCompanyRevertBundle(input:ReturnType<typeof fixture>,validUntil?:bigint){
+ const word=(value:bigint)=>value.toString(16).padStart(64,'0');
+ const expiry=BigInt(Math.floor(Date.parse(input.quote.expiresAt)/1000));
+ const plan=input.quote;
+ const permit=word(1n)+plan.digest+word(2n)+word(BigInt(plan.maximumPaymentUnits))+word(BigInt(plan.maximumNetworkWei))+
+  word(expiry-60n)+word(validUntil??expiry)+word(1n);
+ const paymaster=input.operation.paymasterAddress.slice(2)+'00'.repeat(32)+permit+word(320n)+word(352n)+word(0n)+word(0n);
+ const byteLength=paymaster.length/2;
+ const paymasterTail=word(BigInt(byteLength))+paymaster.padEnd(Math.ceil(byteLength/32)*64,'0');
+ return '0x765e827f'+word(64n)+word(BigInt(input.relayerAddress))+word(1n)+word(32n)+
+  word(BigInt(input.operation.accountAddress))+word(BigInt(input.operation.nonce))+word(288n)+word(320n)+word(0n)+
+  word(1n)+word(0n)+word(352n)+word(BigInt(352+paymasterTail.length/2))+word(0n)+word(0n)+paymasterTail+word(0n);
+}
 export function source(sourceId:string,opts:{shared?:boolean;l1?:number;operator?:number;from?:string;time?:number;debit?:number;reverted?:boolean}={}){
  const identity={transactionHash:tx,blockHash:block,blockNumber:'0xa',removed:false,address:entry};
  const log={...identity,logIndex:'0x2',topics:[event,userOp,'0x'+'0'.repeat(24)+account.slice(2),'0x'+'0'.repeat(24)+paymaster.slice(2)],

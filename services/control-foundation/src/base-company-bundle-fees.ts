@@ -84,7 +84,7 @@ export async function previewFinalizedCompanyBaseGas(first:CompanyBundleReader,s
 /** A reverted enclosing transaction pays Base and rolls back all EntryPoint reimbursements.
  * Check the signed quote and nonce independently before proposing release of a customer's hold. */
 export async function observeFinalizedCompanyOuterRevert(first:CompanyBundleReader,second:CompanyBundleReader,
- input:CompanyBundleInput&{expectedPaymasterRuntimeSha256:string}){
+ input:CompanyBundleInput&{expectedPaymasterRuntimeSha256:string;nonceCheckpoint?:{blockNumber:string;blockHash:string}}){
  const scope=structuredClone(input),relayer=validateCompanyBundle(scope);
  const {quote,operation,bundleCalldataSha256,expectedPaymasterRuntimeSha256}=scope;
  requireChainSources(first,second);
@@ -93,6 +93,9 @@ export async function observeFinalizedCompanyOuterRevert(first:CompanyBundleRead
   !shaPattern.test(expectedPaymasterRuntimeSha256))throw Error('Invalid archived UserOperation nonce or paymaster runtime digest');
  const expectedNonce=BigInt(operation.nonce);
  const expiry=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000));
+ const pin=scope.nonceCheckpoint;
+ if(pin&&!/^[1-9][0-9]{0,19}(?![\s\S])/.test(pin.blockNumber))throw Error('Invalid pinned nonce checkpoint');
+ const pinnedHash=pin?chainHash(pin.blockHash):undefined;
  const paymaster=chainAddress(operation.paymasterAddress);
  const checkPaymaster=async(source:CompanyBundleReader,blockHash:string)=>{
   const code=chainIdentifier(await source.request('eth_getCode',[paymaster,{blockHash,requireCanonical:true}]),
@@ -137,10 +140,13 @@ export async function observeFinalizedCompanyOuterRevert(first:CompanyBundleRead
  const heads=await Promise.all(readers.map(async source=>chainObject(await source.request('eth_getBlockByNumber',['finalized',false]))));
  const heights=heads.map(head=>chainQuantity(head.number));
  const low=heights[0]!<heights[1]!?heights[0]!:heights[1]!;
+ const checkpointNumber=pin?BigInt(pin.blockNumber):low;
+ if(checkpointNumber>low)throw Error('Pinned nonce checkpoint is not finalized by both providers');
  const observeNonce=async(source:CompanyBundleReader,index:number)=>{
-  const block=chainObject(await source.request('eth_getBlockByNumber',['0x'+low.toString(16),false]));
+  const block=chainObject(await source.request('eth_getBlockByNumber',['0x'+checkpointNumber.toString(16),false]));
   const blockHash=chainHash(block.hash),number=chainQuantity(block.number),timestamp=chainQuantity(block.timestamp);
-  if(number!==low||low<BigInt(a.blockNumber)||timestamp<BigInt(a.outer.blockTimestamp)||
+  if(number!==checkpointNumber||number<BigInt(a.blockNumber)||timestamp<BigInt(a.outer.blockTimestamp)||
+   (pinnedHash!==undefined&&blockHash!==pinnedHash)||
    (number===heights[index]&&blockHash!==chainHash(heads[index]!.hash))||
    (number===BigInt(a.blockNumber)&&blockHash!==a.blockHash))throw Error('Finalized company nonce anchor differs');
   const checkpoint={blockHash,blockNumber:String(number),timestamp:String(timestamp)};
