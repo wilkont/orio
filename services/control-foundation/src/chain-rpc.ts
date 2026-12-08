@@ -280,6 +280,35 @@ export class HttpsBaseRotationCreationReader {
   }
 }
 
+/** Simulate only a single guarded, zero-value wallet creation with its approved relayer. */
+type WalletEnrollmentSimulationCall=Readonly<{from:string;to:string;data:string;gas:string;value:'0x0'}>;
+export class HttpsBaseWalletEnrollmentSimulationReader {
+ readonly sourceId:string;
+ readonly #rpc:ReadOnlyHttpsRpc;
+ readonly #call:WalletEnrollmentSimulationCall;
+ constructor(configuration:ChainRpcConfiguration,action:{relayer:string;factory:string;callData:string;gasLimit:string},
+  fetchImplementation:typeof fetch=fetch){
+  const {relayer,factory,callData,gasLimit}=action;
+  const address=/^0x[0-9a-f]{40}(?![\s\S])/;
+  if(!address.test(relayer)||!address.test(factory)||BigInt(relayer)===0n||BigInt(factory)===0n||relayer===factory||
+    !/^0xbead0e44(?:[0-9a-f]{64}){10,13}(?![\s\S])/.test(callData)||
+    !/^[1-9][0-9]{0,7}(?![\s\S])/.test(gasLimit)||BigInt(gasLimit)<21_000n||BigInt(gasLimit)>30_000_000n)
+   throw Error('Invalid guarded wallet enrollment simulation scope');
+  const words=callData.slice(10).match(/.{64}/g)!;
+  if(BigInt('0x'+words[1])!==224n||words[6]!==relayer.slice(2).padStart(64,'0')||
+    BigInt('0x'+words[7])!==BigInt(words.length-8))throw Error('Guarded enrollment calldata does not match its relayer and guardian list');
+  this.#rpc=new ReadOnlyHttpsRpc(configuration,fetchImplementation);
+  this.sourceId=this.#rpc.sourceId;
+  this.#call=Object.freeze({from:relayer,to:factory,data:callData,gas:'0x'+BigInt(gasLimit).toString(16),value:'0x0'});
+ }
+ simulate(call:WalletEnrollmentSimulationCall,blockHash:string){
+  if(Object.keys(call).length!==5||call.from!==this.#call.from||call.to!==this.#call.to||call.data!==this.#call.data||
+    call.gas!==this.#call.gas||call.value!==this.#call.value)throw Error('Wallet enrollment simulation call differs from the bound scope');
+  return this.#rpc.request('eth_call',[this.#call,{blockHash,requireCanonical:true}],false,undefined,false,
+    undefined,false,undefined,this.#call);
+ }
+}
+
 /** Read one declared funding address at a canonical checkpoint; no pending balance or writes. */
 export class HttpsBaseDeploymentBalanceReader {
  readonly sourceId:string;

@@ -11,6 +11,7 @@ import { createFixture } from './helpers/vm.mjs';
 import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs';
 import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
 import {prepareBaseWalletEnrollmentRelay,quoteBaseWalletEnrollmentGas,verifyBaseWalletEnrollmentGasConsent} from '../sdk/base-wallet-enrollment-gas.mjs';
+import {prepareBaseWalletEnrollmentSigningDraft} from '../sdk/base-wallet-enrollment-preparation.mjs';
 import {verifyFinalizedBaseWalletEnrollment,verifyFinalizedBaseWalletEnrollmentFailure,verifySignedBaseWalletEnrollmentSubmission} from '../sdk/base-wallet-enrollment-receipt.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
@@ -220,8 +221,39 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  rejected(await f.call(factory,'createAccountFor',guardedArgs,f.outsiderKey));
  rejected(await f.call(factory,'createAccountFor',[...args,f.time(),f.sender]));
  const enrollmentNonce=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
+ const enrollmentSource=(state,drift)=>({state,
+  balance:{sourceId:state.sourceId,async request(method,params){
+   assert.equal(method,'eth_getBalance');assert.deepEqual(params,[f.sender,pin]);
+   return drift==='balance'?'0x0':'0x1000000000';
+  }},nonce:{sourceId:state.sourceId,async request(method,params){
+   assert.equal(method,'eth_getTransactionCount');assert.ok(params[1]==='pending'||params[1].blockHash===pin.blockHash);
+   return '0x'+(enrollmentNonce+(drift==='nonce'?1n:0n)).toString(16);
+  }},fees:{sourceId:state.sourceId,async request(method,params){
+   if(method==='eth_getBlockByNumber')return {...await state.request(method,params),baseFeePerGas:'0x7'};
+   if(method==='eth_call')return '0x'+(drift==='fees'?'20':'2').padStart(64,'0');
+   return state.request(method,params);
+  }},simulation:{sourceId:state.sourceId,async simulate(call,hash){
+   assert.deepEqual(call,{from:f.sender,to:factory.address,data:guardedDraft.transaction.data,gas:'0x'+(8000000n).toString(16),value:'0x0'});
+   assert.equal(hash,blockHash);
+   return '0x'+(drift==='simulation'?'0'.repeat(40):predicted.slice(2)).padStart(64,'0');
+  }}});
+ const enrollmentHold={quote:gas.quote,authorizationDigest:enrollmentAuthorization.authorization.authorizationDigest,
+  reserveReceipt:{sequence:'1',requestHash:'c'.repeat(64),eventHash:'d'.repeat(64)}};
+ const draftInput={...signedEnrollment,clock:()=>enrollmentNow(0),relayerNonce:String(enrollmentNonce),maxPriorityFeePerGasWei:'2',
+  first:enrollmentSource(enrollmentInput.first),second:enrollmentSource(enrollmentInput.second),
+  loadHeldReservation:async id=>{assert.equal(id,gas.quote.transactionId);return enrollmentHold;}};
+ for(const [drift,error] of [['balance',/funding or nonce/],['nonce',/funding or nonce/],['simulation',/exact simulation/]])
+  await assert.rejects(prepareBaseWalletEnrollmentSigningDraft({...draftInput,second:enrollmentSource(enrollmentInput.second,drift)}),error);
+ await assert.rejects(prepareBaseWalletEnrollmentSigningDraft({...draftInput,first:enrollmentSource(enrollmentInput.first,'fees'),
+  second:enrollmentSource(enrollmentInput.second,'fees')}),/exceed the accepted quote/);
+ await assert.rejects(prepareBaseWalletEnrollmentSigningDraft({...draftInput,loadHeldReservation:async()=>undefined}),/committed wallet enrollment gas hold/);
+ const nativeDraft=await prepareBaseWalletEnrollmentSigningDraft(draftInput);
+ assert.equal(nativeDraft.nonceLocked,false);
+ assert.equal(nativeDraft.signed,false);
  const signedCreation=await new Wallet(bytesToHex(f.key)).signTransaction({type:2,chainId:8453,to:factory.address,nonce:enrollmentNonce,
   gasLimit:8000000n,maxFeePerGas:10n,maxPriorityFeePerGas:2n,data:guardedDraft.transaction.data,value:0n,accessList:[]});
+ assert.equal(Transaction.from(signedCreation).unsignedSerialized,nativeDraft.unsignedType2);
+ assert.equal(Transaction.from(signedCreation).unsignedHash,nativeDraft.signingDigest);
  const creationArchive=Buffer.from(JSON.stringify({schemaVersion:1,intent:enrollmentAuthorization.intent,quote:gas.quote,
   signature:signedEnrollment.signature,signedTransaction:signedCreation,authorizationDigest:enrollmentAuthorization.authorization.authorizationDigest,
   consentVerifiedAt:enrollmentAuthorization.consentVerifiedAt}));
