@@ -12,6 +12,8 @@ import { fixture as baseFeeInput,packCompanyRevertBundle,source as baseFeeSource
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 import { bindCompanyBaseBundleQuote } from '../src/base-company-bundle-fees.ts';
 import { companyBundleSigningApprovalBytes } from '../src/company-bundle-signing-approval.ts';
+import { walletEnrollmentSigningApprovalBytes } from '../src/wallet-enrollment-signing-approval.ts';
+import type { WalletEnrollmentSigningApproval } from '../src/wallet-enrollment-signing-approval.ts';
 import { companyBundleCompletionDigest } from '../src/company-bundle-archive.ts';
 import { chainObject } from '../src/chain-evidence.ts';
 import { gasDigest } from '../src/gas-policy.ts';
@@ -188,12 +190,24 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
    validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),transaction:{value:'0',callDigest:q.operations[0]!.callDigest}},
    quoteDigest:q.digest,authorizationDigest:evidence,reserveReceipt:held.reserveReceipt,
    checkpoint:{blockNumber:'42000000',blockHash:'0x'+'8'.repeat(64),timestamp:String(time)},
-   relayerNonce:nonce,unsignedType2:'0x0201',signingDigest:'0x'+'9'.repeat(64),maximumNetworkWei:q.maximumNetworkWei};
+   relayerNonce:nonce,unsignedType2:'0x0201',signingDigest:'0x'+createHash('sha256').update(nonce).digest('hex'),
+   maximumNetworkWei:q.maximumNetworkWei};
   const preparationDigest=gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-DRAFT/v1',body]);
   const bytes=Buffer.from(JSON.stringify({status:'UNSIGNED_BASE_WALLET_ENROLLMENT_RELAY_DRAFT',...body,preparationDigest,
    nonceLocked:false,persistedForSigning:false,signed:false,submitted:false,financialExecutionEnabled:false}));
   const draftSha256=createHash('sha256').update(bytes).digest('hex');
   return {args:[bytes,draftSha256] as const,draftSha256,preparationDigest,signingDigest:body.signingDigest};
+ };
+ const authority=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(authority.publicKey.export({format:'pem',type:'spki'}));
+ const keyArn='arn:aws:kms:us-east-1:720232346199:key/00000000-0000-4000-8000-000000000001';
+ const packageSha256='c'.repeat(64);
+ const trust={publicKeyPem,expectedPublicKeySha256:createHash('sha256').update(publicKeyPem).digest('hex'),
+  expectedPackageSha256:packageSha256,expectedKeyArn:keyArn,expectedRelayer:relayer};
+ const approve=(q:GasQuote,d:Awaited<ReturnType<typeof draft>>,overrides:Partial<Omit<WalletEnrollmentSigningApproval,'signature'>>={})=>{
+  const issuedAt=Date.now()-2;
+  const body={transactionId:q.transactionId,quoteDigest:q.digest,draftSha256:d.draftSha256,signingDigest:d.signingDigest,
+   relayer,keyArn,packageSha256,issuedAt,expiresAt:issuedAt+12_000,...overrides};
+  return {...body,signature:sign(null,walletEnrollmentSigningApprovalBytes(body),authority.privateKey).toString('base64')};
  };
  const report=(q:GasQuote,target:string,staged:Pick<Awaited<ReturnType<typeof draft>>,'draftSha256'|'preparationDigest'|'signingDigest'>,
   overrides:Record<string,string>={})=>{
@@ -236,6 +250,14 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  await assert.rejects(controls.stageBaseWalletEnrollmentRehearsal(...conflictingDraft.args),/Conflicting immutable/);
  await assert.rejects(controls.cancelUnsubmitted(q.transactionId),/Prepared wallet enrollment requires reconciliation/);
  await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned,{signingDigest:'0x'+'b'.repeat(64)})),/exact staged signing draft/);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),/consumed signing claim/);
+ await assert.rejects(controls.claimWalletEnrollmentSigningRehearsal(approve(q,unsigned,{draftSha256:'d'.repeat(64)}),trust),/exact open draft/);
+ const approved=approve(q,unsigned);
+ const wrongDomain=sign(null,Buffer.from('another domain'),authority.privateKey).toString('base64');
+ await assert.rejects(controls.claimWalletEnrollmentSigningRehearsal({...approved,signature:wrongDomain},trust),/approval signature/);
+ const attempts=await Promise.allSettled(Array.from({length:2},()=>controls.claimWalletEnrollmentSigningRehearsal(approved,trust)));
+ assert.equal(attempts.filter(result=>result.status==='fulfilled').length,1);
+ assert.match(String(attempts.find(result=>result.status==='rejected')?.reason),/already consumed or expired/);
  const held=await ledger.verify();
  const [first,second]=await Promise.all([
   controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),
@@ -273,6 +295,7 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  const failedHash='0x'+'5'.repeat(64),failedArchive='c'.repeat(64);
  const failedDraft=await draft(q2,other,'43');
  await controls.stageBaseWalletEnrollmentRehearsal(...failedDraft.args);
+ await controls.claimWalletEnrollmentSigningRehearsal(approve(q2,failedDraft),trust);
  const failedSubmission=await controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,failedDraft,{transactionHash:failedHash,
   relayNonce:'43',submissionArchiveSha256:failedArchive}));
  const failedReport=(derive=(report:Record<string,unknown>)=>report)=>{

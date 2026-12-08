@@ -13,6 +13,8 @@ import type { CompanyBundleSigningApproval,CompanyBundleSigningTrust } from './c
 import { validateCompanyBundleBroadcastReadiness,verifyCompanyBundleBroadcastApproval } from './company-bundle-broadcast-approval.ts';
 import type { CompanyBundleBroadcastApproval,CompanyBundleBroadcastReadiness,CompanyBundleBroadcastTrust } from './company-bundle-broadcast-approval.ts';
 import type { CompanyBundleBroadcastRecoveryTarget } from './company-bundle-broadcast-recovery.ts';
+import { verifyWalletEnrollmentSigningApproval } from './wallet-enrollment-signing-approval.ts';
+import type { WalletEnrollmentSigningApproval,WalletEnrollmentSigningTrust } from './wallet-enrollment-signing-approval.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -1021,12 +1023,17 @@ export class GasControls {
     });
   }
 
-  /** Persist the checked unsigned envelope and claim its relayer nonce before any signing. */
-  async stageBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedDraftDigest:string){
+  private walletEnrollmentDatabase(){
     const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
     if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
       url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
-      throw Error('Wallet enrollment staging requires a disposable local PostgreSQL database');
+      throw Error('Wallet enrollment rehearsal requires a disposable local PostgreSQL database');
+    return db;
+  }
+
+  /** Persist the checked unsigned envelope and claim its relayer nonce before any signing. */
+  async stageBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedDraftDigest:string){
+    const db=this.walletEnrollmentDatabase();
     const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
     const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
     if(!digest(expectedDraftDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>16_384||
@@ -1087,12 +1094,39 @@ export class GasControls {
     });
   }
 
+  /** Consume a detached local signing approval before the broker can attempt a signature. */
+  async claimWalletEnrollmentSigningRehearsal(input:WalletEnrollmentSigningApproval,trustInput:WalletEnrollmentSigningTrust){
+    const db=this.walletEnrollmentDatabase(),approval=structuredClone(input);
+    const trust={...trustInput,publicKeyPem:Buffer.from(trustInput.publicKeyPem)};
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment signing identity');
+      const id=approval.transactionId,{quote}=await this.locked(client,id);
+      const stage=(await client.query(`SELECT draft_sha256,signing_digest,relayer,observed_at,expires_at
+        FROM orio_gas.local_wallet_enrollment_drafts WHERE transaction_id=$1`,[id])).rows[0];
+      const now=await this.now(client),approvalDigest=verifyWalletEnrollmentSigningApproval(approval,trust,Date.parse(now));
+      if(!stage||stage.draft_sha256!==approval.draftSha256||stage.signing_digest!==approval.signingDigest||
+        stage.relayer!==approval.relayer||quote.chainId!=='8453'||quote.digest!==approval.quoteDigest||await this.closure(client,id))
+        throw Error('Wallet enrollment signing approval lacks the exact open draft');
+      validateGasQuote(quote,now);
+      const observed=stage.observed_at.getTime(),expiry=Math.min(observed+60_000,stage.expires_at.getTime());
+      if(approval.issuedAt<observed||approval.expiresAt>expiry)
+        throw Error('Wallet enrollment approval is outside the staged signing window');
+      const claimed=(await client.query(`INSERT INTO orio_gas.local_wallet_enrollment_signing_claims
+        (transaction_id,signing_digest,approval_digest,key_arn,package_sha256,claimed_at,expires_at)
+        SELECT $1,$2,$3,$4,$5,clock_timestamp(),$6::timestamptz WHERE clock_timestamp()<$6::timestamptz
+        ON CONFLICT DO NOTHING RETURNING claimed_at`,[id,approval.signingDigest,approvalDigest,
+        approval.keyArn,approval.packageSha256,new Date(approval.expiresAt)])).rows[0];
+      if(!claimed)throw Error('Wallet enrollment signing claim is already consumed or expired');
+      return {status:'LOCAL_WALLET_ENROLLMENT_SIGNING_CLAIM_CONSUMED' as const,transactionId:id,approvalDigest,
+        signingDigest:approval.signingDigest,claimedAt:(claimed.claimed_at as Date).toISOString(),expiresAt:approval.expiresAt,
+        signingAuthorized:false,broadcastAuthorized:false};
+    });
+  }
+
   /** Bind an independently verified signed enrollment report to a single already staged, prepaid attempt. */
   async bindBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedReportDigest:string){
-    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
-    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
-      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
-      throw Error('Wallet enrollment binding requires a disposable local PostgreSQL database');
+    const db=this.walletEnrollmentDatabase();
     const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
     const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
     if(!digest(expectedReportDigest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>8192||
@@ -1128,6 +1162,9 @@ export class GasControls {
       if(draft?.relay_nonce!==relayNonce||draft.relayer!==relayer||draft.draft_sha256!==draftSha256||
         draft.preparation_digest!==preparationDigest||draft.signing_digest!==signingDigest)
         throw Error('Enrollment submission lacks the exact staged signing draft');
+      const claim=(await client.query(`SELECT signing_digest FROM orio_gas.local_wallet_enrollment_signing_claims
+        WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(claim?.signing_digest!==signingDigest)throw Error('Enrollment submission lacks a consumed signing claim');
       const previous=(await client.query(`SELECT execution_ref,relayer,relay_nonce::text,archive_sha256,report_sha256,binding_digest
         FROM orio_gas.local_wallet_enrollment_submissions WHERE transaction_id=$1`,[transactionId])).rows[0];
       if(previous){
@@ -1153,10 +1190,7 @@ export class GasControls {
 
   /** Settle one independently verified guarded creation or company-paid revert from the exact bound native submission. */
   async rehearseBaseWalletEnrollmentReceipt(bytes:Buffer,expectedReportDigest:string,expectedArchiveDigest:string,policyDigest:string){
-    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
-    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
-      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
-      throw Error('Wallet enrollment settlement requires a disposable local PostgreSQL database');
+    const db=this.walletEnrollmentDatabase();
     const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
     const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
     if(![expectedReportDigest,expectedArchiveDigest,policyDigest].every(digest)||!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>16_384||

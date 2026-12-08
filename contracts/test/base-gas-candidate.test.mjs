@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash,generateKeyPairSync,sign as signApproval} from 'node:crypto';
 import { AbiCoder, Interface, Transaction, Wallet, ZeroAddress, ZeroHash, concat, id, keccak256, toBeHex } from 'ethers';
 import { bytesToHex, createAddressFromString,hexToBytes } from '@ethereumjs/util';
 import {createTxFromRLP} from '@ethereumjs/tx';
@@ -12,6 +12,9 @@ import {observeBaseWalletRecovery} from '../sdk/base-wallet-recovery-status.mjs'
 import {prepareBaseWalletEnrollment} from '../sdk/base-wallet-enrollment.mjs';
 import {prepareBaseWalletEnrollmentRelay,quoteBaseWalletEnrollmentGas,verifyBaseWalletEnrollmentGasConsent} from '../sdk/base-wallet-enrollment-gas.mjs';
 import {prepareBaseWalletEnrollmentSigningDraft} from '../sdk/base-wallet-enrollment-preparation.mjs';
+import {rehearseProtectedWalletEnrollmentSigning} from '../sdk/base-wallet-enrollment-protected-signing.mjs';
+import {walletEnrollmentSigningApprovalBytes} from '../../services/control-foundation/src/wallet-enrollment-signing-approval.ts';
+import {fixtureKeyArn,kmsFixtureClient} from './helpers/kms-signing-fixture.mjs';
 import {verifyFinalizedBaseWalletEnrollment,verifyFinalizedBaseWalletEnrollmentFailure,verifySignedBaseWalletEnrollmentSubmission} from '../sdk/base-wallet-enrollment-receipt.mjs';
 import {quoteBaseRecoveryRelay,verifyBaseRecoveryRelayConsent} from '../sdk/base-wallet-recovery-relay.mjs';
 import {verifyFinalizedBaseRecoveryFailure,verifyFinalizedBaseRecoveryRelay} from '../sdk/base-wallet-recovery-receipt.mjs';
@@ -270,6 +273,51 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.ok(!JSON.stringify(binding).includes(signedCreation));
  assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...bindingInput,staged:{...enrollmentStage,relayNonce:String(enrollmentNonce+1n)}}),/staged draft/);
  assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...bindingInput,now:enrollmentNow(60)}),/authorized time window/);
+
+ const authority=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(authority.publicKey.export({format:'pem',type:'spki'}));
+ const clock=()=>Date.parse(enrollmentNow(0));
+ const packageSha256=sha(Buffer.from('local enrollment fixture package'));
+ const trust={publicKeyPem,expectedPublicKeySha256:sha(publicKeyPem),expectedPackageSha256:packageSha256,
+  expectedKeyArn:fixtureKeyArn,expectedRelayer:f.sender};
+ const fields={transactionId:nativeDraft.intent.transactionId,quoteDigest:gas.quote.digest,draftSha256:enrollmentDraftSha256,
+  signingDigest:nativeDraft.signingDigest,relayer:f.sender,keyArn:fixtureKeyArn,packageSha256,issuedAt:clock(),expiresAt:clock()+5000};
+ const approvalBytes=walletEnrollmentSigningApprovalBytes(fields),approvalSignature=signApproval(null,approvalBytes,authority.privateKey);
+ const approval={...fields,signature:approvalSignature.toString('base64')};
+ const consumed={status:'LOCAL_WALLET_ENROLLMENT_SIGNING_CLAIM_CONSUMED',transactionId:fields.transactionId,
+  approvalDigest:sha(Buffer.concat([approvalBytes,approvalSignature])),signingDigest:fields.signingDigest,
+  claimedAt:enrollmentNow(0),expiresAt:fields.expiresAt,signingAuthorized:false,broadcastAuthorized:false};
+ const brokerInput={draftBytes:enrollmentDraftBytes,expectedDraftDigest:enrollmentDraftSha256,approval,trust,
+  preparation:draftInput,staged:enrollmentStage};
+ let signingRequests=0,claimed=false;
+ const claim=async value=>{
+  assert.deepEqual(value,approval);
+  if(claimed)throw Error('Enrollment approval already consumed');
+  claimed=true;
+  return consumed;
+ };
+ const fixture=(failure=false)=>config=>{
+  assert.equal(config.maxAttempts,1);
+  return kmsFixtureClient(new Wallet(bytesToHex(f.key)),()=>{
+   signingRequests++;
+   if(failure)throw Error('fixture uncertain response');
+  });
+ };
+ const broker={clock,claim,createFixtureKmsClient:fixture()};
+ await assert.rejects(rehearseProtectedWalletEnrollmentSigning({...brokerInput,preparation:{...draftInput,
+  second:enrollmentSource(enrollmentInput.second,'nonce')}},broker),/funding or nonce/);
+ assert.equal(claimed,false);
+ assert.equal(signingRequests,0);
+ const rehearsal=await rehearseProtectedWalletEnrollmentSigning(brokerInput,broker);
+ assert.equal(rehearsal.broadcastAuthorized,false);
+ assert.deepEqual(rehearsal.binding,binding);
+ assert.equal(rehearsal.archiveSha256,archivedCreation.expectedArchiveDigest);
+ await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,broker),/already consumed/);
+ assert.equal(signingRequests,1);
+ claimed=false;
+ await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,{...broker,createFixtureKmsClient:fixture(true)}),/reconcile the signature/);
+ await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,broker),/already consumed/);
+ assert.equal(signingRequests,2);
+
  const creationBlock=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const expiredFork=await f.vm.shallowCopy();
  const lateCreationBlock=createBlock({header:{number:1n,timestamp:f.time()+60n,gasLimit:30_000_000n,baseFeePerGas:7n}},{common:expiredFork.common});
