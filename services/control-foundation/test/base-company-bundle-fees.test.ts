@@ -57,6 +57,15 @@ test('beneficiary, bundle, exact bytes, canonical transaction and a dedicated qu
   /quote validity/);
 });
 
+test('the company bundle preview rejects a block timestamp earlier than a fractional quote start',async()=>{
+ const estimatedAt=new Date(time*1000+1).toISOString();
+ const quote=quoteGas({...approval.quote,estimatedAt},estimatedAt);
+ const input={...approval,quote};
+ await assert.rejects(previewFinalizedCompanyBaseGas(reader('first',{}, {time}),reader('second',{}, {time}),input),
+  /quote validity/);
+ assert.equal((await previewFinalizedCompanyBaseGas(reader('first',{}, {time:time+1}),
+  reader('second',{}, {time:time+1}),input)).projection.status,'PROJECTED');
+});
 test('an included revert or network fee above its quote does not make a customer charge eligible',async()=>{
  const failed=await previewFinalizedCompanyBaseGas(reader('first',{}, {reverted:true}),reader('second',{}, {reverted:true}),approval);
  assert.equal(failed.projection.chargeUnits,null);
@@ -103,6 +112,14 @@ test('late failed enclosing bundle reports company expense and requires a common
  const early={spentAt:expiry-1n,finalizedTime:expiry};
  assert.equal((await observeFinalizedCompanyOuterRevert(reverted('one',early),reverted('two',early),quoteScope))
   .holdReleaseEvidence,'REVIEW_REQUIRED');
+ const estimatedAt=new Date(time*1000+1).toISOString();
+ const fractionalQuote=quoteGas({...approval.quote,estimatedAt},estimatedAt);
+ const fractionalInput={...quoteScope,quote:fractionalQuote};
+ const fractionalCalldata=packCompanyRevertBundle(fractionalInput);
+ fractionalInput.bundleCalldataSha256=hashData(fractionalCalldata);
+ const beforeStart={spentAt:BigInt(time)};
+ await assert.rejects(observeFinalizedCompanyOuterRevert(reverted('one',beforeStart,fractionalCalldata),
+  reverted('two',beforeStart,fractionalCalldata),fractionalInput),/predates the quote/);
  const advanced={nonce:8n};
  assert.equal((await observeFinalizedCompanyOuterRevert(reverted('one',advanced),reverted('two',advanced),quoteScope))
   .holdReleaseEvidence,'REVIEW_REQUIRED');

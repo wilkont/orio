@@ -82,7 +82,7 @@ export async function previewFinalizedBaseGas(first:Reader,second:Reader,input:{
   throw Error('Receipt and attribution are outside the committed Base quote');
  const {debit,outer:a,totalWei}=await observeFinalizedBaseBundleFees(first,second,operation,relayer);
  const observedTime=BigInt(a.blockTimestamp);
- if(observedTime<BigInt(Math.floor(Date.parse(quote.estimatedAt)/1000))||
+ if(observedTime*1000n<BigInt(Date.parse(quote.estimatedAt))||
   observedTime>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000)))
   throw Error('Outer receipt is outside the authorized validity window');
  const attributedCap=attribution==='SEPARATE'?gasUnits(a.outerExecutionWei):gasUnits(totalWei);
