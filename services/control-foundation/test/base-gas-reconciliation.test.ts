@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
+import { observeFinalizedBaseBundleFees,previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
 
 import {address,fixture,source,time} from './fixtures/base-final-fee.ts';
+
+test('a finalized EntryPoint debit above total network cost is observable but cannot be billed',async()=>{
+ const input=fixture();
+ const readers=[source('one',{debit:1201}),source('two',{debit:1201})] as const;
+ const observation=await observeFinalizedBaseBundleFees(...readers,input.operation,input.relayerAddress);
+ assert.equal(observation.totalWei,'1120');
+ assert.equal(observation.debit.entryPointDebitWei,'1201');
+ assert.equal(observation.entryPointDebitMinusOuterWei,'81');
+ await assert.rejects(previewFinalizedBaseGas(...readers,input),/exceeds the observed network cost/);
+ await assert.rejects(previewFinalizedBaseGas(...readers,fixture('ENTRYPOINT_INCLUSIVE')),/exceeds the observed network cost/);
+});
 
 test('separate and EntryPoint-inclusive dedicated receipts preview fees and refunds without duplication',async()=>{
  const separate=await previewFinalizedBaseGas(source('one'),source('two'),fixture());

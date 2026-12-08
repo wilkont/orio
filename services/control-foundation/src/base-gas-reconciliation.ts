@@ -12,22 +12,13 @@ const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const oracle='0x420000000000000000000000000000000000000f';
 const hex=(v:bigint)=>'0x'+v.toString(16);
 
-/** Read-only accounting proposal; sources and quote binding must be the
- * durable release/reservation records. No customer charge or ledger write. */
-export async function previewFinalizedBaseGas(first:Reader,second:Reader,input:{
- quote:GasQuote;operation:ExpectedUserOperation;operationId:string;relayerAddress:string;
- attribution:'SEPARATE'|'ENTRYPOINT_INCLUSIVE';feeBasisDigest:string;walletActionDigest:string;
-}){
- const {quote,operation,operationId,attribution,feeBasisDigest,walletActionDigest}=structuredClone(input),relayer=chainAddress(input.relayerAddress);
- validateGasQuote(quote,quote.estimatedAt);
- const planned=quote.operations[0];
- if(quote.chainId!=='8453'||operation.chainId!=='8453'||chainAddress(operation.entryPointAddress)!==entryPoint||
-  chainAddress(quote.ownerRef)!==chainAddress(operation.accountAddress)||quote.paymentMethod!=='PREPAID'||
-  quote.operations.length!==1||planned?.operationId!==operationId||quote.actionDigest!==bindBaseWalletFeeBasis(walletActionDigest,feeBasisDigest)||
-  relayer==='0x'+'0'.repeat(40)||relayer===entryPoint||relayer===chainAddress(operation.paymasterAddress)||
-  (attribution==='ENTRYPOINT_INCLUSIVE'?(planned.l1DataFeeCapWei!=='0'||planned.otherNetworkFeeCapWei!=='0'):
-   attribution!=='SEPARATE'||planned.l1DataFeeCapWei==='0'))
-  throw Error('Receipt and attribution are outside the committed Base quote');
+/** Measure one direct, finalized Base bundle. This has no quote or authority to bill. */
+export async function observeFinalizedBaseBundleFees(first:Reader,second:Reader,
+ operation:ExpectedUserOperation,relayerAddress:string){
+ const relayer=chainAddress(relayerAddress);
+ if(operation.chainId!=='8453'||chainAddress(operation.entryPointAddress)!==entryPoint||
+  relayer==='0x'+'0'.repeat(40)||relayer===entryPoint||relayer===chainAddress(operation.paymasterAddress))
+  throw Error('Invalid scope for finalized Base bundle fees');
  const debit=await verifyFinalizedUserOperation(first,second,operation);
  const breakdown=async(source:Reader)=>{
   const snapshot=await finalizedReceipt(source,'8453',debit.transactionHash),receipt=snapshot.receipt;
@@ -51,8 +42,7 @@ export async function previewFinalizedBaseGas(first:Reader,second:Reader,input:{
   const block=chainObject(await source.request('eth_getBlockByNumber',[number,false]));
   const observedTime=chainQuantity(block.timestamp);
   if(chainQuantity(block.number)!==BigInt(snapshot.blockNumber)||chainHash(block.hash)!==snapshot.blockHash||
-   observedTime<BigInt(Math.floor(Date.parse(quote.estimatedAt)/1000))||observedTime>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000)))
-   throw Error('Outer receipt is outside the authorized validity window');
+   observedTime===0n)throw Error('Invalid finalized Base fee block');
   const raw=await source.request('eth_call',[{to:oracle,data:'0x275aedd2'+used.toString(16).padStart(64,'0')},
    {blockHash:snapshot.blockHash,requireCanonical:true}]);
   if(typeof raw!=='string'||!/^0x[0-9a-f]{64}(?![\s\S])/.test(raw))throw Error('Missing finalized operator fee observation');
@@ -63,8 +53,33 @@ export async function previewFinalizedBaseGas(first:Reader,second:Reader,input:{
  };
  const [a,b]=await Promise.all([breakdown(first),breakdown(second)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Base providers disagree on finalized outer fees');
- const outer=gasUnits(a.outerExecutionWei)+gasUnits(a.outerL1Wei)+gasUnits(a.outerOperatorWei);
- const attributedCap=attribution==='SEPARATE'?gasUnits(a.outerExecutionWei):outer;
+ const totalWei=gasUnits(a.outerExecutionWei)+gasUnits(a.outerL1Wei)+gasUnits(a.outerOperatorWei);
+ const debitWei=gasUnits(debit.entryPointDebitWei);
+ return {debit,outer:a,totalWei:String(totalWei),entryPointDebitMinusOuterWei:String(debitWei-totalWei)};
+}
+
+/** Read-only accounting proposal; sources and quote binding must be the
+ * durable release/reservation records. No customer charge or ledger write. */
+export async function previewFinalizedBaseGas(first:Reader,second:Reader,input:{
+ quote:GasQuote;operation:ExpectedUserOperation;operationId:string;relayerAddress:string;
+ attribution:'SEPARATE'|'ENTRYPOINT_INCLUSIVE';feeBasisDigest:string;walletActionDigest:string;
+}){
+ const {quote,operation,operationId,attribution,feeBasisDigest,walletActionDigest}=structuredClone(input),relayer=chainAddress(input.relayerAddress);
+ validateGasQuote(quote,quote.estimatedAt);
+ const planned=quote.operations[0];
+ if(quote.chainId!=='8453'||operation.chainId!=='8453'||chainAddress(operation.entryPointAddress)!==entryPoint||
+  chainAddress(quote.ownerRef)!==chainAddress(operation.accountAddress)||quote.paymentMethod!=='PREPAID'||
+  quote.operations.length!==1||planned?.operationId!==operationId||quote.actionDigest!==bindBaseWalletFeeBasis(walletActionDigest,feeBasisDigest)||
+  relayer==='0x'+'0'.repeat(40)||relayer===entryPoint||relayer===chainAddress(operation.paymasterAddress)||
+  (attribution==='ENTRYPOINT_INCLUSIVE'?(planned.l1DataFeeCapWei!=='0'||planned.otherNetworkFeeCapWei!=='0'):
+   attribution!=='SEPARATE'||planned.l1DataFeeCapWei==='0'))
+  throw Error('Receipt and attribution are outside the committed Base quote');
+ const {debit,outer:a,totalWei}=await observeFinalizedBaseBundleFees(first,second,operation,relayer);
+ const observedTime=BigInt(a.blockTimestamp);
+ if(observedTime<BigInt(Math.floor(Date.parse(quote.estimatedAt)/1000))||
+  observedTime>=BigInt(Math.floor(Date.parse(quote.expiresAt)/1000)))
+  throw Error('Outer receipt is outside the authorized validity window');
+ const attributedCap=attribution==='SEPARATE'?gasUnits(a.outerExecutionWei):gasUnits(totalWei);
  if(gasUnits(debit.entryPointDebitWei)>attributedCap)throw Error('EntryPoint debit overlaps or exceeds the observed network cost');
  const cost:GasCost={operationId,executionRef:debit.executionRef,outcome:debit.success?'SUCCESS':'REVERT',
   executionWei:debit.entryPointDebitWei,l1DataWei:attribution==='SEPARATE'?a.outerL1Wei:'0',
