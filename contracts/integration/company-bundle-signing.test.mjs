@@ -8,6 +8,7 @@ import {Interface,Wallet,id,keccak256,ZeroAddress,ZeroHash} from 'ethers';
 import {ControlLedger} from '../../services/control-foundation/src/ledger.ts';
 import {GasControls,gasAccounts} from '../../services/control-foundation/src/gas-controls.ts';
 import {companyBundleSigningApprovalBytes} from '../../services/control-foundation/src/company-bundle-signing-approval.ts';
+import {companyBundleBroadcastApprovalBytes} from '../../services/control-foundation/src/company-bundle-broadcast-approval.ts';
 import {prepareSyntheticCompanyBundle} from '../scripts/base-company-archive-qualification-fixture.mjs';
 import {observeCompanyBaseBundleLiquidity} from '../sdk/base-company-bundle-liquidity.mjs';
 import {rehearseProtectedCompanyBundleSigning} from '../sdk/base-company-bundle-protected-signing.mjs';
@@ -34,7 +35,7 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   for(const migration of ['001_ledger','008_gas_controls','009_gas_execution_bindings','018_protected_gas_signing',
    '028_base_recovery_relay_local_receipts','029_base_recovery_relay_local_prepare','032_base_company_bundle_local_close',
    '033_base_company_bundle_local_submission','034_base_company_bundle_local_liquidity','035_base_company_bundle_local_signing_claim',
-   '036_base_company_bundle_local_signing_completion']){
+   '036_base_company_bundle_local_signing_completion','037_base_company_bundle_local_broadcast_claim']){
    const directory=Number(migration.slice(0,3))<20?'migrations':'pending-migrations';
    const path=new URL('../../services/control-foundation/'+directory+'/'+migration+'.sql',import.meta.url);
    await pool.query((await readFile(path,'utf8')).replaceAll('orio_ledger_runtime',runtime));
@@ -168,6 +169,26 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    recorded:{...recorded,transactionHash:'0x'+'2'.repeat(64)}},{}),/committed archive/);
   await assert.rejects(verifyCompanyBaseBundleBroadcastReadiness(handoffInput,proofOptions(true)),/reservation has changed/);
   await assert.rejects(verifyCompanyBaseBundleBroadcastReadiness(handoffInput,{clock:()=>historical}),/outside its submission window/);
+  const broadcastTerms={transactionId:recorded.transactionId,transactionHash:recorded.transactionHash,
+   archiveSha256:recorded.archiveSha256,completionDigest:recorded.completionDigest,readinessDigest:readiness.evidenceDigest,
+   packageSha256:evidence,issuedAt:readiness.observedAt,expiresAt:readiness.expiresAt};
+  const broadcastApproval=approved(broadcastTerms,companyBundleBroadcastApprovalBytes);
+  const broadcastTrust={...trust,expectedPackageSha256:evidence};
+  await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,
+   {...broadcastApproval,expiresAt:broadcastApproval.expiresAt-1},broadcastTrust),/Invalid company broadcast approval signature/);
+  await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,
+   approved({...broadcastTerms,expiresAt:broadcastTerms.issuedAt},companyBundleBroadcastApprovalBytes),broadcastTrust),/expired/);
+  await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal({...readiness,submitted:true},broadcastApproval,broadcastTrust),/Invalid company broadcast readiness/);
+  const claims=await Promise.allSettled([controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),
+   controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust)]);
+  assert.equal(claims.filter(result=>result.status==='fulfilled').length,1);
+  assert.match(String(claims.find(result=>result.status==='rejected').reason),/reconcile the exact transaction hash/);
+  const claimed=claims.find(result=>result.status==='fulfilled').value;
+  assert.equal(claimed.transactionHash,recorded.transactionHash);
+  assert.equal(claimed.submitted,false);
+  assert.equal(claimed.broadcastAuthorized,false);
+  await assert.rejects(controls.claimCompanyBundleBroadcastRehearsal(readiness,broadcastApproval,broadcastTrust),/already consumed/);
+  await assert.rejects(pool.query('DELETE FROM orio_gas.local_company_bundle_broadcast_claims'),/append-only/);
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool){await pool.end();await root.query('DROP DATABASE '+name);await root.query('DROP ROLE IF EXISTS '+runtime);}

@@ -10,6 +10,8 @@ import { readCompanyBundleDraft,readCompanyBundleLiquidity,readCompanyBundleSign
   readCompanyBundleSubmission } from './company-bundle-archive.ts';
 import { verifyCompanyBundleSigningApproval } from './company-bundle-signing-approval.ts';
 import type { CompanyBundleSigningApproval,CompanyBundleSigningTrust } from './company-bundle-signing-approval.ts';
+import { validateCompanyBundleBroadcastReadiness,verifyCompanyBundleBroadcastApproval } from './company-bundle-broadcast-approval.ts';
+import type { CompanyBundleBroadcastApproval,CompanyBundleBroadcastReadiness,CompanyBundleBroadcastTrust } from './company-bundle-broadcast-approval.ts';
 
 export interface GasAuthorization {
   ownerRef: string;
@@ -550,6 +552,47 @@ export class GasControls {
       return {status:'LOCAL_COMPANY_BUNDLE_SUBMISSION_RECORDED' as const,transactionId:id,transactionHash:proof.transactionHash,
         archiveSha256:proof.submissionArchiveSha256,reportSha256:proof.reportSha256,completionDigest:completion.completionDigest,
         broadcastAuthorized:false};
+    });
+  }
+
+  /** A committed marker is required before transport. A lost result never opens a second attempt. */
+  async claimCompanyBundleBroadcastRehearsal(input:CompanyBundleBroadcastReadiness,approvalInput:CompanyBundleBroadcastApproval,
+    trustInput:CompanyBundleBroadcastTrust){
+    const db=this.companySubmissionDatabase(),readiness=structuredClone(input),approval=structuredClone(approvalInput);
+    const trust={...trustInput,publicKeyPem:Buffer.from(trustInput.publicKeyPem)};
+    validateCompanyBundleBroadcastReadiness(readiness);
+    const id=readiness.transactionId;
+    if(approval.transactionId!==id||approval.transactionHash!==readiness.transactionHash||
+      approval.archiveSha256!==readiness.archiveSha256||approval.completionDigest!==readiness.completionDigest||
+      approval.readinessDigest!==readiness.evidenceDigest||approval.issuedAt<readiness.observedAt||approval.expiresAt>readiness.expiresAt)
+      throw Error('Company broadcast approval differs from the observed transaction or readiness window');
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected company broadcast rehearsal database identity');
+      const {quote}=await this.locked(client,id);
+      const committed=(await client.query(`
+        SELECT s.native_hash,p.archive_sha256,p.native_payload_sha256,c.completion_digest,prep.binding
+        FROM orio_gas.local_company_bundle_submissions s
+        JOIN orio_gas.local_company_bundle_submission_proofs p USING(transaction_id)
+        JOIN orio_gas.local_company_bundle_signing_completions c USING(transaction_id)
+        JOIN orio_gas.local_company_bundle_preparations prep USING(transaction_id) WHERE s.transaction_id=$1`,[id])).rows[0];
+      if(!committed||committed.native_hash!==readiness.transactionHash||committed.archive_sha256!==readiness.archiveSha256||
+        committed.native_payload_sha256!==readiness.signedNativePayloadSha256||committed.completion_digest!==readiness.completionDigest||
+        committed.binding.userOperationHash!==readiness.userOperationHash||quote.chainId!=='8453'||quote.digest!==readiness.quoteDigest||
+        readiness.expiresAt>Date.parse(quote.expiresAt)||BigInt(readiness.expiresAt)>gasUnits(committed.binding.validUntil)*1000n||
+        await this.closure(client,id))throw Error('Company broadcast claim lacks the exact open hold and committed archive');
+      const now=await this.now(client);
+      validateGasQuote(quote,now);
+      const approvalDigest=verifyCompanyBundleBroadcastApproval(approval,trust,Date.parse(now));
+      const claimed=(await client.query(`
+        INSERT INTO orio_gas.local_company_bundle_broadcast_claims
+        SELECT $1,$2,$3,$4,attempt.claimed_at,$5::timestamptz FROM (SELECT clock_timestamp() AS claimed_at) attempt
+        WHERE attempt.claimed_at<$5::timestamptz ON CONFLICT DO NOTHING RETURNING claimed_at`,
+        [id,readiness.evidenceDigest,approvalDigest,approval.packageSha256,new Date(approval.expiresAt)])).rows[0];
+      if(!claimed)throw Error('Company broadcast claim is already consumed or expired; reconcile the exact transaction hash');
+      return {status:'LOCAL_COMPANY_BUNDLE_BROADCAST_CLAIM_CONSUMED' as const,transactionId:id,transactionHash:readiness.transactionHash,
+        approvalDigest,readinessDigest:readiness.evidenceDigest,claimedAt:(claimed.claimed_at as Date).toISOString(),
+        expiresAt:approval.expiresAt,broadcastAuthorized:false,submitted:false};
     });
   }
 
