@@ -28,9 +28,7 @@ function checkpoint(result){
  return {number:chainQuantity(b.number),hash:chainHash(b.hash),timestamp:chainQuantity(b.timestamp)};
 }
 
-/** Candidate health only. These fixed public calls are not a provider admission,
- * the deployed ORIO oracle, signed Streams, or authenticated Hermes evidence. */
-export async function observeBasePublicCandidateFeeds(first,second,now=Math.floor(Date.now()/1000)){
+export async function readPublicBaseCheckpoint(first,second,now){
  requireChainSources(first,second);
  assert(Number.isSafeInteger(now)&&now>0,'Invalid observation time');
  const epoch=BigInt(now);
@@ -49,6 +47,15 @@ export async function observeBasePublicCandidateFeeds(first,second,now=Math.floo
   'Finalized anchors disagree or were not verified');
  const block=anchors[0], checkpointAge=epoch-block.timestamp;
  assert(block.timestamp>0n&&checkpointAge>=0n&&checkpointAge<=maxCheckpointAge,'Finalized checkpoint is too old or invalid');
+ return {block,checkpointAge};
+}
+
+/** Candidate health only. These fixed public calls are not a provider admission,
+ * the deployed ORIO oracle, signed Streams, or authenticated Hermes evidence. */
+export async function observeBasePublicCandidateFeeds(first,second,now=Math.floor(Date.now()/1000)){
+ const sources=[first,second];
+ const {block,checkpointAge}=await readPublicBaseCheckpoint(first,second,now);
+ const height=block.number, tag=quantity(height);
  const pin={blockHash:block.hash,requireCanonical:true};
  const results=await Promise.all(sources.map(async source=>{
   const call=async(to,method,args=[])=>{
