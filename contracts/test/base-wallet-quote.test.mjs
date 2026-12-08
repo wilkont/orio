@@ -16,7 +16,8 @@ import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-esti
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
-import { companyBundleArchiveAuthorizationBytes,verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
+import { companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
+ verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
@@ -302,7 +303,7 @@ test('company relayer verifies the archived native signature against the exact q
  assert.throws(()=>prepareUnsignedCompanyBaseBundle({...signedWalletFixture(belowSize).args,relayerNonce:'29'},clock),
   /bytes exceed/);
 
- await t.test('the archive reader authenticates exact encrypted object versions before returning signer evidence',async()=>{
+ await t.test('archive PUT and GET bind encrypted versions and stop after an uncertain write',async()=>{
   const {privateKey,publicKey}=generateKeyPairSync('ed25519');
   const publicKeyPem=publicKey.export({format:'pem',type:'spki'});
   const trust={publicKeyPem:Buffer.from(publicKeyPem),expectedPublicKeySha256:sha256(Buffer.from(publicKeyPem)).slice(2)};
@@ -312,7 +313,7 @@ test('company relayer verifies the archived native signature against the exact q
   const refs={draft:{versionId:'draft-v1',sha256:expectedDraftSha256,bytes:draftBytes.length},
    submission:{versionId:'submission-v1',sha256:expectedArchiveSha256,bytes:archiveBytes.length}};
   const manifest={...scope,transactionId:quoted.quote.transactionId,quoteDigest:quoted.quote.digest,
-   preparationDigest:draft.preparationDigest,...refs,issuedAt:clock()-1000,expiresAt:clock()+1000};
+   preparationDigest:draft.preparationDigest,...refs,submissionVerifiedAt:clock()-1000,issuedAt:clock()-1000,expiresAt:clock()+1000};
   const approval=(changes={})=>{
    const body={...manifest,...changes};
    return {...body,signature:signApproval(null,companyBundleArchiveAuthorizationBytes(body),privateKey).toString('base64')};
@@ -338,6 +339,15 @@ test('company relayer verifies the archived native signature against the exact q
   assert.equal(checked.broadcastAuthorized,false);
   assert.ok(!JSON.stringify(checked).includes(raw));
   assert.equal(requested.length,2);
+  const afterQuote=Date.parse(quoted.quote.expiresAt)+120_000;
+  const historical=await verifyVersionedCompanyBaseBundleSubmission({...input,
+   approval:approval({issuedAt:afterQuote-1000,expiresAt:afterQuote+1000})},{clock:()=>afterQuote,client:client()});
+  assert.equal(historical.verifiedSubmission.transactionHash,proof.transactionHash);
+  assert.equal(historical.submissionVerifiedAt,manifest.submissionVerifiedAt);
+  assert.equal(historical.broadcastAuthorized,false);
+  await assert.rejects(verifyVersionedCompanyBaseBundleSubmission({...input,
+   approval:approval({issuedAt:afterQuote-1000,expiresAt:afterQuote+1000,submissionVerifiedAt:afterQuote-1000})},
+  {clock:()=>afterQuote,client:client()}),/submission window/);
   const wire=[];
   const simulatedSdk=new S3Client({region:'us-east-1',maxAttempts:1,credentials:{accessKeyId:'FAKE_ARCHIVE_KEY',
    secretAccessKey:'synthetic-local-only'},requestHandler:{async handle(request){
@@ -373,6 +383,89 @@ test('company relayer verifies the archived native signature against the exact q
    client:client({Body:Readable.from([Buffer.alloc(draftBytes.length)])})}),/differs from signed SHA/);
   const ticks=[clock(),manifest.expiresAt];
   await assert.rejects(verifyVersionedCompanyBaseBundleSubmission(input,{clock:()=>ticks.shift(),client:client()}),/expired/);
+
+  const authorizedWrite=(changes={})=>{
+   const {submissionVerifiedAt:_readOnly,...scope}=manifest;
+   const body={...scope,draft:{sha256:expectedDraftSha256,bytes:draftBytes.length},
+    submission:{sha256:expectedArchiveSha256,bytes:archiveBytes.length},...changes};
+   return {...body,signature:signApproval(null,companyBundleArchiveWriteAuthorizationBytes(body),privateKey).toString('base64')};
+  };
+  const writeInput={scope,trust,approval:authorizedWrite(),draftBytes,archiveBytes};
+  const puts=[];
+  const simulatedWriter=new S3Client({region:'us-east-1',maxAttempts:1,credentials:{accessKeyId:'FAKE_ARCHIVE_KEY',
+   secretAccessKey:'synthetic-local-only'},requestHandler:{async handle(request){
+   const writingDraft=request.path.endsWith('/draft.json');
+   const spec=writingDraft?refs.draft:refs.submission;
+   assert.equal(request.method,'PUT');
+   assert.equal(request.hostname,scope.bucket+'.s3.us-east-1.amazonaws.com');
+   assert.equal(request.headers['if-none-match'],'*');
+   assert.equal(request.headers['x-amz-expected-bucket-owner'],'720232346199');
+   assert.equal(request.headers['x-amz-server-side-encryption'],'aws:kms');
+   assert.equal(request.headers['x-amz-server-side-encryption-aws-kms-key-id'],scope.encryptionKeyArn);
+   assert.equal(request.headers['x-amz-server-side-encryption-bucket-key-enabled'],'false');
+   const sha=Buffer.from(spec.sha256,'hex').toString('base64');
+   assert.equal(request.headers['x-amz-checksum-sha256'],sha);
+   assert.equal(sha256(request.body).slice(2),spec.sha256);
+   puts.push(request.path);
+   return {response:{statusCode:200,headers:{'x-amz-version-id':spec.versionId,'x-amz-server-side-encryption':'aws:kms',
+    'x-amz-server-side-encryption-aws-kms-key-id':scope.encryptionKeyArn,'x-amz-checksum-type':'FULL_OBJECT',
+    'x-amz-checksum-sha256':sha},body:Readable.from([])}};
+  }}});
+  try{
+   const written=await storeVersionedCompanyBaseBundleArchive(writeInput,{clock,client:simulatedWriter});
+   assert.equal(written.status,'VERSIONED_COMPANY_BUNDLE_ARCHIVE_STORED');
+   assert.deepEqual(written.versions,refs);
+   assert.equal(written.submissionVerifiedAt,clock());
+   assert.deepEqual(puts,['/'+directory+'draft.json','/'+directory+'signed.json']);
+   assert.ok(!JSON.stringify(written).includes(raw));
+  }finally{simulatedWriter.destroy();}
+
+  const callRoles=[];
+  const partialClient={async send(command){
+   assert.equal(command.constructor.name,'PutObjectCommand');
+   const drafting=command.input.Key.endsWith('/draft.json');
+   callRoles.push(drafting?'draft':'submission');
+   if(!drafting)throw Error('simulated lost response');
+   return {$metadata:{httpStatusCode:200},VersionId:refs.draft.versionId,ServerSideEncryption:'aws:kms',
+    SSEKMSKeyId:scope.encryptionKeyArn,ChecksumType:'FULL_OBJECT',ChecksumSHA256:Buffer.from(refs.draft.sha256,'hex').toString('base64')};
+  }};
+  const partial=await storeVersionedCompanyBaseBundleArchive(writeInput,{clock,client:partialClient});
+  assert.equal(partial.status,'COMPANY_ARCHIVE_WRITE_RECONCILIATION_REQUIRED');
+  assert.deepEqual(partial.completed,{draft:refs.draft});
+  assert.equal(partial.uncertainObject,'submission');
+  assert.deepEqual(callRoles,['draft','submission']);
+  await assert.rejects(storeVersionedCompanyBaseBundleArchive({...writeInput,approval:input.approval},
+   {clock,client:partialClient}),/Untrusted or expired/);
+  await assert.rejects(storeVersionedCompanyBaseBundleArchive({...writeInput,draftBytes:Buffer.alloc(draftBytes.length)},
+   {clock,client:partialClient}),/differs from the signed bytes/);
+  const invalid=pack(await sign(other));
+  await assert.rejects(storeVersionedCompanyBaseBundleArchive({...writeInput,archiveBytes:invalid.archiveBytes,
+   approval:authorizedWrite({submission:{sha256:invalid.expectedArchiveSha256,bytes:invalid.archiveBytes.length}})},
+  {clock,client:partialClient}),/signature or signed transaction/);
+  assert.equal(callRoles.length,2);
+  callRoles.length=0;
+  const writeTicks=[clock(),clock(),manifest.expiresAt];
+  const timedOut=await storeVersionedCompanyBaseBundleArchive(writeInput,{clock:()=>writeTicks.shift(),client:partialClient});
+  assert.equal(timedOut.uncertainObject,null);
+  assert.deepEqual(timedOut.completed,{draft:refs.draft});
+  assert.deepEqual(callRoles,['draft']);
+  let rejectedPuts=0;
+  const conflict=await storeVersionedCompanyBaseBundleArchive(writeInput,{clock,client:{async send(){
+   rejectedPuts+=1;
+   throw Object.assign(Error('precondition failed'),{$metadata:{httpStatusCode:412}});
+  }}});
+  assert.equal(rejectedPuts,1);
+  assert.equal(conflict.uncertainObject,'draft');
+  assert.deepEqual(conflict.completed,{});
+  const resumedInput={...writeInput,approval:authorizedWrite({retainedDraftVersion:refs.draft.versionId})};
+  const resumed=await storeVersionedCompanyBaseBundleArchive(resumedInput,{clock,client:{async send(command){
+   assert.equal(command.input.Key,directory+'signed.json');
+   return {$metadata:{httpStatusCode:200},VersionId:refs.submission.versionId,ServerSideEncryption:'aws:kms',
+    SSEKMSKeyId:scope.encryptionKeyArn,ChecksumType:'FULL_OBJECT',ChecksumSHA256:Buffer.from(refs.submission.sha256,'hex').toString('base64')};
+  }}});
+  assert.deepEqual(resumed.versions,refs);
+  await assert.rejects(storeVersionedCompanyBaseBundleArchive({...resumedInput,
+   approval:{...resumedInput.approval,retainedDraftVersion:'substituted-version'}},{clock,client:partialClient}),/write signature/);
  });
 });
 
