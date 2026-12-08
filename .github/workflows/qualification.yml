@@ -72,7 +72,7 @@ jobs:
         working-directory: contracts
       - run: npm run test:provider-session
         working-directory: services/control-foundation
-      - run: node --test test/autonomous-replay-qualification.test.ts test/runtime-contract-evidence.test.ts test/base-launch-preflight.test.ts test/signed-price-delivery.test.ts test/base-settlement-observer.test.ts test/base-network-fees.test.ts test/base-gas-reconciliation.test.ts test/base-gas-close-runtime.test.ts test/base-gas-close-preparation.test.ts
+      - run: node --test test/autonomous-replay-qualification.test.ts test/runtime-contract-evidence.test.ts test/base-launch-preflight.test.ts test/base-release-owner-key.test.ts test/signed-price-delivery.test.ts test/base-settlement-observer.test.ts test/base-network-fees.test.ts test/base-gas-reconciliation.test.ts test/base-gas-close-runtime.test.ts test/base-gas-close-preparation.test.ts
         working-directory: services/control-foundation
       - run: npm run test:local
         working-directory: services/control-foundation
