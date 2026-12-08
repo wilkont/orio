@@ -17,6 +17,9 @@ import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mj
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
 import { observeCompanyBaseBundleLiquidity } from '../sdk/base-company-bundle-liquidity.mjs';
+import { rehearseProtectedCompanyBundleSigning } from '../sdk/base-company-bundle-protected-signing.mjs';
+import { companyBundleSigningApprovalBytes } from '../../services/control-foundation/src/company-bundle-signing-approval.ts';
+import { fixtureKeyArn,kmsFixtureClient } from './helpers/kms-signing-fixture.mjs';
 import { companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
  verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
@@ -303,6 +306,70 @@ test('company relayer verifies the archived native signature against the exact q
  belowSize.estimate.feeObservation.unsignedBundleBytes=String((operation.callData.length-2)/2+1);
  assert.throws(()=>prepareUnsignedCompanyBaseBundle({...signedWalletFixture(belowSize).args,relayerNonce:'29'},clock),
   /bytes exceed/);
+
+ await t.test('the protected broker requests only the claimed native digest and stops after an uncertain signing response',async()=>{
+  const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+  const publicKeyPem=Buffer.from(publicKey.export({format:'pem',type:'spki'})),packageSha256='f'.repeat(64);
+  const trust={publicKeyPem,expectedPublicKeySha256:sha256(publicKeyPem).slice(2),expectedPackageSha256:packageSha256,
+   expectedKeyArn:fixtureKeyArn,expectedRelayer:f.companyRelayer};
+  const {draftBytes,expectedDraftSha256}=pack(raw);
+  const fields={transactionId:draft.transactionId,quoteDigest:draft.quoteDigest,draftSha256:expectedDraftSha256,
+   liquidityEvidenceDigest:'e'.repeat(64),signingDigest:draft.signingDigest,relayer:f.companyRelayer,keyArn:fixtureKeyArn,
+   packageSha256,issuedAt:clock()-1000,expiresAt:clock()+1000};
+  const authorized=(changes={})=>{
+   const data={...fields,...changes},bytes=companyBundleSigningApprovalBytes(data);
+   const signature=signApproval(null,bytes,privateKey);
+   return {approval:{...data,signature:signature.toString('base64')},
+    approvalDigest:sha256(Buffer.concat([bytes,signature])).slice(2)};
+  };
+  const {approval,approvalDigest}=authorized();
+  const claimResult={status:'LOCAL_COMPANY_BUNDLE_SIGNING_CLAIM_CONSUMED',transactionId:draft.transactionId,
+   approvalDigest,liquidityEvidenceDigest:fields.liquidityEvidenceDigest,signingDigest:draft.signingDigest,
+   expiresAt:fields.expiresAt,claimedAt:new Date(clock()).toISOString(),broadcastAuthorized:false,signingAuthorized:false};
+  const input={draftBytes,expectedDraftSha256,approval,trust};
+  let used=false,requests=0;
+  const claim=async a=>{
+   assert.deepEqual(a,approval);
+   if(used)throw Error('Company signing claim is already consumed');
+   used=true;return claimResult;
+  };
+  const fixture=(signer=relayer,options={})=>config=>{
+   assert.equal(config.region,'us-east-1');
+   assert.equal(config.maxAttempts,1);
+   const sdk=kmsFixtureClient(signer,()=>{
+    requests+=1;
+    if(options.fail)throw Error('synthetic uncertain signing response');
+   });
+   return {destroy(){sdk.destroy();},send(command){
+    if(command.constructor.name==='SignCommand')assert.equal('0x'+Buffer.from(command.input.Message).toString('hex'),draft.signingDigest);
+    return sdk.send(command);
+   }};
+  };
+  await assert.rejects(rehearseProtectedCompanyBundleSigning({...input,approval:authorized({signingDigest:'0x'+'3'.repeat(64)}).approval},
+   {clock,claim,createFixtureKmsClient:()=>assert.fail('KMS opened for a mismatched digest')}),/different draft/);
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture(other)}),
+   /KMS public key does not match/);
+  assert.equal(used,false);
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock,
+   claim:async()=>({...claimResult,liquidityEvidenceDigest:'9'.repeat(64)}),createFixtureKmsClient:fixture()}),/unverified/);
+  const ticks=[clock(),clock(),fields.expiresAt];
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock:()=>ticks.shift(),
+   claim:async()=>claimResult,createFixtureKmsClient:fixture()}),/unverified or expired/);
+  assert.equal(requests,0);
+  const signed=await rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture()});
+  assert.equal(signed.broadcastAuthorized,false);
+  assert.equal(signed.transactionHash,proof.transactionHash);
+  const confirmed=verifySignedCompanyBaseBundleSubmission({draftBytes,expectedDraftSha256,archiveBytes:signed.archiveBytes,
+   expectedArchiveSha256:signed.archiveSha256},clock);
+  assert.equal(confirmed.transactionHash,signed.transactionHash);
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture()}),/already consumed/);
+  assert.equal(requests,1);
+  used=false;
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture(relayer,{fail:true})}),
+   /claim consumed; reconcile/);
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(input,{clock,claim,createFixtureKmsClient:fixture()}),/already consumed/);
+  assert.equal(requests,2);
+ });
 
  await t.test('two providers verify company ETH, canonical and pending nonce, and current fee caps',async()=>{
   const first={sourceId:'one'},second={sourceId:'two'},draftInput={...args,relayerNonce:'29'};

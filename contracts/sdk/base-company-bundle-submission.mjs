@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {Interface,Transaction} from 'ethers';
 import {chainObject} from '../../services/control-foundation/src/chain-evidence.ts';
 import {gasDigest,gasUnits} from '../../services/control-foundation/src/gas-policy.ts';
-import {verifySignedBaseWalletOperation} from './base-wallet-signed-operation.mjs';
+import {basePackedUserOperationHash,verifySignedBaseWalletOperation} from './base-wallet-signed-operation.mjs';
+import {readCompanyBundleDraft} from '../../services/control-foundation/src/company-bundle-archive.ts';
 
 const entry=new Interface(['function handleOps((address sender,uint256 nonce,bytes initCode,bytes callData,'+
  'bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData,bytes signature)[] ops,address beneficiary)']);
@@ -12,6 +13,27 @@ const rawTransaction=/^0x02(?:[0-9a-f]{2})+(?![\s\S])/;
 const address=/^0x[0-9a-f]{40}(?![\s\S])/;
 const hash=/^0x[a-f0-9]{64}(?![\s\S])/;
 const maxBytes=72_000;
+
+export function parseUnsignedCompanyBaseBundle(draftBytes,expectedDraftSha256){
+ const proof=readCompanyBundleDraft(draftBytes,expectedDraftSha256),{binding}=proof;
+ const decoded=archive(draftBytes,expectedDraftSha256,maxBytes*2+8192);
+ let tx;
+ try{tx=Transaction.from(decoded.unsignedType2);}
+ catch{throw Error('Invalid exact unsigned company transaction');}
+ if(tx.signature!==null||tx.unsignedSerialized!==decoded.unsignedType2||tx.type!==2||tx.chainId!==8453n||
+   tx.to?.toLowerCase()!==binding.entryPoint||tx.value!==0n||String(tx.nonce)!==binding.relayerNonce||
+   tx.unsignedHash!==binding.signingDigest||tx.accessList?.length!==0||
+   sha(Buffer.from(tx.data.slice(2),'hex'))!==binding.bundleCalldataSha256)
+  throw Error('Invalid exact unsigned company transaction');
+ try{
+  const [operations,beneficiary]=entry.decodeFunctionData('handleOps',tx.data);
+  if(operations.length!==1||beneficiary.toLowerCase()!==binding.relayer||
+    entry.encodeFunctionData('handleOps',[operations,beneficiary])!==tx.data||
+    basePackedUserOperationHash(operations[0].toObject(),binding.entryPoint)!==binding.userOperationHash)
+   throw Error('Company operation differs');
+ }catch{throw Error('Invalid company bundle operation or beneficiary');}
+ return {...proof,tx};
+}
 
 function archive(bytes,expected,limit){
  if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>limit||!digest.test(expected)||sha(bytes)!==expected)
