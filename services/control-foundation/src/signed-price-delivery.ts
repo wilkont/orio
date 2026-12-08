@@ -1,5 +1,6 @@
 import { createHash, createHmac } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
+import { maximumRuntimeManifestBytes } from './runtime-contract-evidence.ts';
 import { chainlinkStreamsV3Feed, pythUsdcFeed } from './base-launch-providers.ts';
 
 const maximumResponseBytes = 256 * 1024;
@@ -114,4 +115,74 @@ export async function checkSignedPriceDelivery(
     // Fetch errors and vendor responses can contain credentials, signatures or reports.
     throw Error('Authenticated price delivery check failed');
   }
+}
+
+const sha256Pattern = /^[a-f0-9]{64}(?![\s\S])/;
+const guardPattern = /^0x[0-9a-f]{40}(?![\s\S])/;
+
+/** Package private transport samples for owner review. Finalized guard bindings,
+ * report verification, and vendor entitlements are checked separately. */
+export function prepareSignedPriceDeliveryAttachment(
+  manifestBytes: Buffer, contractSetDigest: string, chainlinkFeedId: string, samples: unknown,
+) {
+  if (!sha256Pattern.test(contractSetDigest) || manifestBytes.length === 0 || manifestBytes.length > maximumRuntimeManifestBytes ||
+      createHash('sha256').update(manifestBytes).digest('hex') !== contractSetDigest ||
+      !chainlinkStreamsV3Feed.test(chainlinkFeedId) || !Array.isArray(samples) || samples.length < 2 || samples.length > 128)
+    throw Error('Expected the pinned Base contract set and multiple authenticated delivery samples');
+
+  const manifest = chainObject(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes)));
+  const { contracts } = manifest;
+  if (manifest.schemaVersion !== 1 || manifest.chainId !== '8453' || !Array.isArray(contracts))
+    throw Error('Expected a Base production runtime manifest');
+  const guards = ['price-feed-first', 'price-feed-second'].map(role => {
+    const matches = contracts.filter((item: unknown) => chainObject(item).role === role);
+    const address = matches.length === 1 ? chainObject(matches[0]).address : undefined;
+    if (typeof address !== 'string' || !guardPattern.test(address) || BigInt(address) === 0n)
+      throw Error('Expected one manifest guard for each price source');
+    return address;
+  });
+  if (guards[0] === guards[1]) throw Error('Expected distinct manifest price guards');
+
+  const sources = [
+    {product: 'PYTH_CORE_HERMES', feedId: pythUsdcFeed, guard: guards[0]!, sampleCount: 0, maximumObservedAgeSeconds: 0},
+    {product: 'CHAINLINK_DATA_STREAMS', feedId: chainlinkFeedId, guard: guards[1]!, sampleCount: 0, maximumObservedAgeSeconds: 0},
+  ];
+  const lastPublishedAt = [0, 0];
+  const seenDigests = [new Set<string>(), new Set<string>()];
+  let firstObservedAtMs = 0;
+  let lastObservedAtMs = 0;
+  for (const input of samples) {
+    const sample = chainObject(input);
+    const requested = timestamp(sample.requestedAtMs), observed = timestamp(sample.observedAtMs);
+    if (sample.status !== 'AUTHENTICATED_REPORTS_RETRIEVED' || !Array.isArray(sample.sources) ||
+        sample.sources.length !== sources.length || requested > observed || requested < lastObservedAtMs ||
+        observed <= lastObservedAtMs || (lastObservedAtMs > 0 && observed - lastObservedAtMs > maximumAgeSeconds * 1000))
+      throw Error('Delivery samples must cover consecutive observation windows');
+
+    for (const [i, expected] of sources.entries()) {
+      const source = chainObject(sample.sources[i]);
+      const published = timestamp(source.publishedAt), age = Math.floor(observed / 1000) - published;
+      const digests = source.reportDigests;
+      const previous = seenDigests[i]!;
+      // Normal polling may repeat the current report. Score freshness on every
+      // poll and count each genuinely updated provider observation once.
+      if (source.product !== expected.product || source.feedId !== expected.feedId || age < 0 || age > maximumAgeSeconds ||
+          published < lastPublishedAt[i]! || !Array.isArray(digests) || digests.length === 0 ||
+          (i === 1 && digests.length !== 1) || new Set(digests).size !== digests.length ||
+          !digests.every(digest => typeof digest === 'string' && sha256Pattern.test(digest)))
+        throw Error('Invalid or stale authenticated source sample');
+      if (published > lastPublishedAt[i]!) {
+        if (digests.some(digest => previous.has(digest))) throw Error('Provider report was reused with a newer observation time');
+        expected.sampleCount++;
+        for (const digest of digests) previous.add(digest);
+      }
+      lastPublishedAt[i] = published;
+      expected.maximumObservedAgeSeconds = Math.max(expected.maximumObservedAgeSeconds, age);
+    }
+    if (firstObservedAtMs === 0) firstObservedAtMs = observed;
+    lastObservedAtMs = observed;
+  }
+  if (sources.some(source => source.sampleCount < 2)) throw Error('Expected two distinct updates from each authenticated source');
+  return {status: 'AUTHENTICATED_SIGNED_DELIVERY_QUALIFIED' as const, chainId: '8453', contractSetDigest,
+    firstObservedAtMs, lastObservedAtMs, sources};
 }

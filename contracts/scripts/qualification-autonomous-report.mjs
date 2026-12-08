@@ -33,6 +33,8 @@ const inputs = [
   control + 'scripts/verify-sepolia-replay-archive.ts',
   control + 'scripts/verify-runtime-contracts.ts',
   control + 'scripts/prepare-base-activation.ts',
+  control + 'scripts/check-signed-price-delivery.ts',
+  control + 'scripts/prepare-base-signed-price-delivery.ts',
   control + 'scripts/observe-base-settlement.ts',
   control + 'scripts/observe-base-network-fees.ts',
   control + 'scripts/preview-base-gas-reconciliation.ts',
