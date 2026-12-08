@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { prepareBaseActivation,prepareBaseActivationApprovalRequests } from '../src/base-launch-preflight.ts';
+import { collectBaseActivationApprovals,prepareBaseActivation,prepareBaseActivationApprovalRequests } from '../src/base-launch-preflight.ts';
 import type { BaseTimelockDraftRequest } from '../src/base-launch-preflight.ts';
 import { HttpsBaseLaunchReader, parseRpcHeaders } from '../src/chain-rpc.ts';
 import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
@@ -15,10 +15,11 @@ import {baseRecoveryFiles,type BaseRecoveryDocuments} from '../src/base-launch-r
 const [bundle,trustDigest,output,stage,argument,expiry]=process.argv.slice(2);
 const signingRequest=stage==='--prepare-approvals'&&process.argv.length===8&&argument&&expiry&&/^[1-9][0-9]{0,15}$/.test(expiry)?
   {signerId:argument,expiresAt:Number(expiry)}:undefined;
+const collect=stage==='--collect-approvals'&&process.argv.length===6;
 const timelock:BaseTimelockDraftRequest|undefined=stage==='--schedule'&&process.argv.length===6?{stage:'schedule'}:
   stage==='--execute'&&process.argv.length===7&&argument?{stage:'execute',expectedOperationId:argument}:undefined;
-if ((process.argv.length!==5&&!timelock&&!signingRequest)||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(trustDigest)||!output?.endsWith('.json')) {
-  console.error('Usage: node scripts/prepare-base-activation.ts private-release-bundle expected-trust-sha256 new-draft.json [--schedule | --execute reviewed-operation-id | --prepare-approvals signer-id expires-at-epoch-ms]');
+if ((process.argv.length!==5&&!timelock&&!signingRequest&&!collect)||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(trustDigest)||!output?.endsWith('.json')) {
+  console.error('Usage: node scripts/prepare-base-activation.ts private-release-bundle expected-trust-sha256 new-output.json [--schedule | --execute reviewed-operation-id | --prepare-approvals signer-id expires-at-epoch-ms | --collect-approvals]');
   process.exitCode=2;
 } else {
   try {
@@ -47,7 +48,7 @@ if ((process.argv.length!==5&&!timelock&&!signingRequest)||!bundle||!trustDigest
       return new HttpsBaseLaunchReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
     };
     const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries,documents,providerDocuments,recoveryDocuments]=await Promise.all([
-      parse('deployment.json'),signingRequest?undefined:parse('approvals.json'),load('trust-registry.json'),
+      parse('deployment.json'),signingRequest||collect?undefined:parse('approvals.json'),load('trust-registry.json'),
       load('runtime-contracts.json',maximumRuntimeManifestBytes),
       Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),
       Promise.all(Object.entries(baseLegalFiles).map(async ([role,name])=>[role,await load(name)] as const)),
@@ -58,11 +59,18 @@ if ((process.argv.length!==5&&!timelock&&!signingRequest)||!bundle||!trustDigest
       runtimeManifest,gateEvidence:Object.fromEntries(entries),legalDocuments:Object.fromEntries(documents) as BaseLaunchLegalDocuments,
       providerDocuments:Object.fromEntries(providerDocuments) as BaseProviderDocuments,
       recoveryDocuments:Object.fromEntries(recoveryDocuments) as BaseRecoveryDocuments};
-    const result=signingRequest?prepareBaseActivationApprovalRequests({...input,...signingRequest}):
-      await prepareBaseActivation({...input,approvals,first:reader('FIRST'),second:reader('SECOND'),...(timelock?{timelock}:{})});
-    await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
-    console.log(result.status==='UNSIGNED_RELEASE_APPROVAL_REQUESTS'?'Wrote detached signing requests for the accountable owner.':
-      'Wrote unsigned Base activation draft.');
+    if(collect){
+      const [unsignedRequests,detachedSignatures]=await Promise.all([parse('release-approval-requests.json'),parse('approval-signatures.json')]);
+      const collected=collectBaseActivationApprovals({...input,unsignedRequests,detachedSignatures});
+      await writeFile(output,JSON.stringify(collected,null,2)+'\n',{flag:'wx',mode:0o600});
+      console.log('Wrote five verified detached approvals for activation preflight.');
+    }else{
+      const result=signingRequest?prepareBaseActivationApprovalRequests({...input,...signingRequest}):
+        await prepareBaseActivation({...input,approvals,first:reader('FIRST'),second:reader('SECOND'),...(timelock?{timelock}:{})});
+      await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
+      console.log(result.status==='UNSIGNED_RELEASE_APPROVAL_REQUESTS'?'Wrote detached signing requests for the accountable owner.':
+        'Wrote unsigned Base activation draft.');
+    }
   } catch {
     console.error('No release output created. Verify exact legal, price provider and recovery attachments, pinned trust, requested scope and deadline.');
     process.exitCode=1;

@@ -1,12 +1,20 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { prepareBaseActivation,prepareBaseActivationApprovalRequests } from '../src/base-launch-preflight.ts';
+import { collectBaseActivationApprovals,prepareBaseActivation,prepareBaseActivationApprovalRequests } from '../src/base-launch-preflight.ts';
 import { circleImplementationSlot } from '../src/chain-rpc.ts';
 import type { BaseCustodyReader } from '../src/chain-rpc.ts';
 import { approvalBytes,evaluateRelease,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { syntheticLegalBundle } from './fixtures/base-launch-legal.ts';
+import {baseLegalFiles} from '../src/base-launch-legal.ts';
+import {baseProviderFiles} from '../src/base-launch-providers.ts';
+import {baseRecoveryFiles} from '../src/base-launch-recovery.ts';
 import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
 import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
 
@@ -35,7 +43,9 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  legal?:Parameters<typeof syntheticLegalBundle>[1];
  provider?:Parameters<typeof syntheticProviderBundle>[3]; wrongProviderGuard?:boolean;
  recovery?:Parameters<typeof syntheticRecoveryBundle>[2];
+ fixtureTime?:number;
  governanceDrift?:'count'|'member'|'admin'|'open'|'delay'|'membership'}={}){
+ const now=opts.fixtureTime??1_800_000_000_000;
  const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts}));
@@ -139,6 +149,56 @@ test('prepare exact offline signing requests from complete evidence and the exis
  assert.throws(()=>prepareBaseActivationApprovalRequests({...input,runtimeManifest:Buffer.from('different')}),/exact release contract set/);
  assert.throws(()=>prepareBaseActivationApprovalRequests({...input,legalDocuments:{...f.legalDocuments,terms:Buffer.from('draft')}}),/exact adopted terms/);
  assert.throws(()=>prepareBaseActivationApprovalRequests({...input,recoveryDocuments:{...f.recoveryDocuments,teardown:Buffer.from('{}')}}),/completed production ledger restore/);
+});
+
+test('collect detached approvals only from the exact current bundle and live signing window',async()=>{
+ const f=fixture();
+ const unsignedRequests=prepareBaseActivationApprovalRequests({...f,signerId:issuer.id,expiresAt:now+80000});
+ const detachedSignatures=Object.fromEntries(unsignedRequests.requests.map(item=>[item.approval.gate,
+  sign(null,Buffer.from(item.signingBytesBase64,'base64'),key.privateKey).toString('base64')]));
+ const input={...f,unsignedRequests,detachedSignatures};
+ const approvals=collectBaseActivationApprovals(input);
+ assert.equal(approvals.length,5);
+ assert.equal((await prepareBaseActivation({...f,approvals})).status,'UNSIGNED_ACTIVATION_DRAFT');
+ assert.throws(()=>collectBaseActivationApprovals({...input,detachedSignatures:{...detachedSignatures,operations:detachedSignatures.legal}}),/did not verify/);
+ const {financial:omitted,...incomplete}=detachedSignatures;
+ assert.ok(omitted);
+ assert.throws(()=>collectBaseActivationApprovals({...input,detachedSignatures:incomplete}),/all five detached signatures/);
+ assert.throws(()=>collectBaseActivationApprovals({...input,clock:()=>now+80000}),/outside its signing window/);
+ const altered=structuredClone(unsignedRequests);
+ altered.requests[0]!.signingBytesSha256='e'.repeat(64);
+ assert.throws(()=>collectBaseActivationApprovals({...input,unsignedRequests:altered}),/differ from the current evidence/);
+ assert.throws(()=>collectBaseActivationApprovals({...input,gateEvidence:{...f.gateEvidence,custody:Buffer.from('different')}}),/differ from the current evidence/);
+});
+
+test('approval CLI prepares and collects private release files offline without overwriting approved output',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'orio-approval-bundle-'));
+ try{
+  const f=fixture({fixtureTime:Date.now()});
+  const files:Record<string,Buffer>={'deployment.json':Buffer.from(JSON.stringify(f.deployment)),
+   'trust-registry.json':f.trustRegistryBytes,'runtime-contracts.json':f.runtimeManifest};
+  for(const gate of gates)files[gate+'.manifest']=f.gateEvidence[gate]!;
+  for(const [role,name] of Object.entries(baseLegalFiles))files[name]=f.legalDocuments[role as keyof typeof baseLegalFiles];
+  for(const [role,name] of Object.entries(baseProviderFiles))files[name]=f.providerDocuments[role as keyof typeof baseProviderFiles];
+  for(const [role,name] of Object.entries(baseRecoveryFiles))files[name]=f.recoveryDocuments[role as keyof typeof baseRecoveryFiles];
+  await Promise.all(Object.entries(files).map(([file,bytes])=>writeFile(join(dir,file),bytes)));
+  const script=fileURLToPath(new URL('../scripts/prepare-base-activation.ts',import.meta.url));
+  const run=(output:string,args:string[])=>spawnSync(process.execPath,[script,dir,f.expectedTrustDigest,output,...args],
+   {encoding:'utf8',timeout:5000,env:{}});
+  const requestsPath=join(dir,'release-approval-requests.json'),approvalPath=join(dir,'approvals.json');
+  const prepared=run(requestsPath,['--prepare-approvals',issuer.id,String(Date.now()+30_000)]);
+  assert.equal(prepared.status,0,prepared.stderr);
+  const unsigned=JSON.parse(await readFile(requestsPath,'utf8')) as ReturnType<typeof prepareBaseActivationApprovalRequests>;
+  const signatures=Object.fromEntries(unsigned.requests.map(item=>[item.approval.gate,
+   sign(null,Buffer.from(item.signingBytesBase64,'base64'),key.privateKey).toString('base64')]));
+  await writeFile(join(dir,'approval-signatures.json'),JSON.stringify(signatures));
+  const collected=run(approvalPath,['--collect-approvals']);
+  assert.equal(collected.status,0,collected.stderr);
+  const stored=await readFile(approvalPath,'utf8');
+  assert.equal(evaluateRelease(f.deployment,JSON.parse(stored),[issuer],Date.now(),f.gateEvidence).allowed,true);
+  assert.equal(run(approvalPath,['--collect-approvals']).status,1);
+  assert.equal(await readFile(approvalPath,'utf8'),stored);
+ }finally{await rm(dir,{recursive:true,force:true});}
 });
 
 test('launch drafts require the exact signed restore, SQL and teardown evidence before any chain reads',async()=>{

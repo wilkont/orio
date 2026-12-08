@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { BaseCustodyReader } from './chain-rpc.ts';
-import {prepareReleaseSigningRequests,type Deployment} from './release.ts';
+import {evaluateRelease,gates,prepareReleaseSigningRequests,type Deployment} from './release.ts';
+import {gasDigest} from './gas-policy.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
 import { verifyBaseRuntimeAndReserve } from './base-reserve-custody.ts';
 import { readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance } from './base-launch-governance.ts';
@@ -68,6 +69,26 @@ export function prepareBaseActivationApprovalRequests(input:BaseActivationAttach
   input.signerId,now,input.expiresAt);
  const {legalEvidence,providerEvidence,recoveryEvidence}=checkBaseActivationAttachments(input.deployment,input.gateEvidence,input,now,input.expiresAt);
  return {...request,legalEvidence,providerEvidence,recoveryEvidence,liveChainStateVerified:false};
+}
+
+/** Reconstruct the reviewed unsigned requests from the current bundle and validate detached signatures. */
+export function collectBaseActivationApprovals(input:Omit<Parameters<typeof prepareBaseActivationApprovalRequests>[0],'signerId'|'expiresAt'>&{
+ unsignedRequests:unknown;detachedSignatures:unknown;
+}){
+ const unsigned=chainObject(input.unsignedRequests),signatures=chainObject(input.detachedSignatures);
+ if(unsigned.status!=='UNSIGNED_RELEASE_APPROVAL_REQUESTS'||!Array.isArray(unsigned.requests)||unsigned.requests.length!==gates.length||
+  Object.keys(signatures).length!==gates.length||!gates.every(gate=>typeof signatures[gate]==='string'))
+  throw Error('Expected the exact unsigned request and all five detached signatures');
+ const {signerId,issuedAt,expiresAt}=chainObject(chainObject(unsigned.requests[0]).approval),now=(input.clock??Date.now)();
+ if(typeof signerId!=='string'||typeof issuedAt!=='number'||typeof expiresAt!=='number'||
+  !Number.isSafeInteger(now)||issuedAt>now||now>=expiresAt)throw Error('Release request is outside its signing window');
+ const reconstructed=prepareBaseActivationApprovalRequests({...input,signerId,expiresAt,clock:()=>issuedAt});
+ if(gasDigest(unsigned)!==gasDigest(reconstructed))throw Error('Unsigned release requests differ from the current evidence bundle');
+ const approvals=reconstructed.requests.map(({approval})=>({...approval,signature:signatures[approval.gate] as string}));
+ const trust:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(input.trustRegistryBytes));
+ if(!evaluateRelease(input.deployment,approvals,trust,now,input.gateEvidence).financialEnabled)
+  throw Error('Detached release signatures did not verify');
+ return approvals;
 }
 
 /** Read-only. Trusted callers pin the canonical production trust registry. The
