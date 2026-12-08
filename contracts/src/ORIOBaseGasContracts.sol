@@ -2,6 +2,8 @@
 pragma solidity 0.8.38;
 
 import {IEntryPoint} from "@account-abstraction/contracts/interfaces/IEntryPoint.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ORIOTreasuryPaymasterCore} from "./ORIOTreasuryPaymaster.sol";
 import {ORIORecoverableGasAccountCore} from "./ORIORecoverableGasAccount.sol";
 import {ORIOGovernanceTimelock} from "./ORIOGovernanceTimelock.sol";
@@ -22,21 +24,43 @@ library ORIOBaseGasNetwork {
             || ORIOBaseTreasuryPaymaster(payable(paymaster)).entryPointCodeHash() != entryCodeHash)
             revert InvalidBaseGasBinding();
     }
+
+    function enrolledSignatureValid(address signer, bool usesERC1271, bytes32 digest, bytes memory signature)
+        internal view returns (bool)
+    {
+        if (usesERC1271) return SignatureChecker.isValidERC1271SignatureNow(signer, digest, signature);
+        (address recovered, ECDSA.RecoverError error,) = ECDSA.tryRecover(digest, signature);
+        return error == ECDSA.RecoverError.NoError && recovered == signer;
+    }
 }
 
 /// @notice Base-only candidate. Starts disabled, with no reserved signer or deposit.
 contract ORIOBaseTreasuryPaymaster is ORIOTreasuryPaymasterCore {
     bytes32 public immutable entryPointCodeHash;
+    bool public reservationSignerUsesERC1271;
 
     constructor(bytes32 expectedEntryPointCodeHash, ORIOGovernanceTimelock governance)
         ORIOTreasuryPaymasterCore(ORIOBaseGasNetwork.validateEntryPoint(expectedEntryPointCodeHash), governance)
     {
         entryPointCodeHash = expectedEntryPointCodeHash;
     }
+
+    function _afterReservationSignerConfigured(address signer) internal override {
+        reservationSignerUsesERC1271 = signer.code.length != 0;
+    }
+
+    function _validReservationSignature(bytes32 digest, bytes memory signature) internal view override returns (bool) {
+        return ORIOBaseGasNetwork.enrolledSignatureValid(reservationSigner, reservationSignerUsesERC1271, digest, signature);
+    }
+
+    function _validAccountConsent(address account, bytes32 digest, bytes memory signature) internal view override returns (bool) {
+        return SignatureChecker.isValidERC1271SignatureNow(account, digest, signature);
+    }
 }
 
 contract ORIOBaseRecoverableGasAccount is ORIORecoverableGasAccountCore {
     uint256 public constant RECOVERY_RELAY_GUARD_VERSION = 1;
+    bool public ownerUsesERC1271;
     error StaleRecoveryRelay();
 
     constructor(bytes32 entryCodeHash, address approvedPaymaster, bytes32 paymasterCodeHash,
@@ -45,6 +69,15 @@ contract ORIOBaseRecoverableGasAccount is ORIORecoverableGasAccountCore {
             initialOwner, recoveryGuardians, requiredApprovals, delay)
     {
         ORIOBaseGasNetwork.validatePaymaster(approvedPaymaster, entryCodeHash, paymasterCodeHash);
+        ownerUsesERC1271 = initialOwner.code.length != 0;
+    }
+
+    function _afterOwnerRecovery(address newOwner) internal override {
+        ownerUsesERC1271 = newOwner.code.length != 0;
+    }
+
+    function _validOwnerSignature(bytes32 digest, bytes memory signature) internal view override returns (bool) {
+        return ORIOBaseGasNetwork.enrolledSignatureValid(owner, ownerUsesERC1271, digest, signature);
     }
 
     /// @notice Gas-quoted relay path; the inherited permissionless path remains available.

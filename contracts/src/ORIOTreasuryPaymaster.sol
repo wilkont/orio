@@ -46,9 +46,20 @@ abstract contract ORIOTreasuryPaymasterCore is BasePaymaster, EIP712 {
     function configure(address signer, bool enabled, uint64 expectedRevision) external onlyOwner {
         require(revision == expectedRevision && signer != address(0), "Invalid configuration");
         reservationSigner = signer;
+        _afterReservationSignerConfigured(signer);
         executionEnabled = enabled;
         revision++;
         emit ConfigurationChanged(revision, signer, enabled);
+    }
+
+    function _afterReservationSignerConfigured(address signer) internal virtual {}
+
+    function _validReservationSignature(bytes32 digest, bytes memory signature) internal view virtual returns (bool) {
+        return SignatureChecker.isValidSignatureNow(reservationSigner, digest, signature);
+    }
+
+    function _validAccountConsent(address account, bytes32 digest, bytes memory signature) internal view virtual returns (bool) {
+        return SignatureChecker.isValidSignatureNow(account, digest, signature);
     }
 
     function operationDigest(PackedUserOperation calldata operation) public view returns (bytes32) {
@@ -79,8 +90,8 @@ abstract contract ORIOTreasuryPaymasterCore is BasePaymaster, EIP712 {
         require(permit.maximumPaymentUnits > 0 && permit.maximumNetworkWei > 0
             && maxCost <= permit.maximumNetworkWei, "Gas authorization cap exceeded");
         bytes32 signedDigest = permitHash(operation, permit);
-        bool valid = SignatureChecker.isValidSignatureNow(reservationSigner, signedDigest, operatorConsent)
-            && SignatureChecker.isValidSignatureNow(operation.sender, signedDigest, userConsent);
+        bool valid = _validReservationSignature(signedDigest, operatorConsent)
+            && _validAccountConsent(operation.sender, signedDigest, userConsent);
         if (!valid) return ("", _packValidationData(true, permit.validUntil, permit.validAfter));
         usedReservations[permit.reservationId] = true;
         emit GasReservationConsumed(permit.reservationId, permit.quoteDigest, userOpHash, operation.sender);

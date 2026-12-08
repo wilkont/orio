@@ -55,6 +55,7 @@ test('Base candidates pin EntryPoint and paymaster, start paused, and process us
  const account={address:predicted,api:new Interface(artifacts[file].ORIOBaseRecoverableGasAccount.abi)};
  ok(await f.call(factory,'createAccount',args));ok(await f.call(factory,'createAccount',args));
  assert.equal((await f.read(account,'owner'))[0],user.address);
+ assert.equal((await f.read(account,'ownerUsesERC1271'))[0],false);
  assert.equal((await f.read(account,'paymaster'))[0].toLowerCase(),pm.address.toLowerCase());
  const target=await f.deploy('test/GasExecutionTarget.sol','GasExecutionTarget',[]);
  const reservationId=id('base-shaped reserved prepaid gas');
@@ -85,6 +86,7 @@ test('Base candidates pin EntryPoint and paymaster, start paused, and process us
  rejected(await submit());
  assert.equal((await f.read(pm,'usedReservations',[reservationId]))[0],false);
  ok(await f.govern(pm,'configure',[operator.address,true,0]));
+ assert.equal((await f.read(pm,'reservationSignerUsesERC1271'))[0],false);
  const outcome=await submit();ok(outcome);
  const event=f.logs(outcome,entry).find(l=>l.name==='UserOperationEvent');
  assert.equal(event.args.success,true);
@@ -93,6 +95,42 @@ test('Base candidates pin EntryPoint and paymaster, start paused, and process us
  assert.equal((await f.read(pm,'usedReservations',[reservationId]))[0],true);
  assert.equal(await f.balance(predicted),0n);
  rejected(await submit());
+});
+
+test('Base wallet retains its enrolled signature mode and re-enrolls a contract owner on recovery',async()=>{
+ const f=await createFixture(artifacts,8453),entryHash=await localEntry(f);
+ const paymaster=await f.deploy(file,'ORIOBaseTreasuryPaymaster',[entryHash,f.authority.address]);
+ const paymasterHash=keccak256(await f.vm.stateManager.getCode(createAddressFromString(paymaster.address)));
+ const owner=new Wallet(bytesToHex(f.outsiderKey)),replacement=new Wallet('0x'+'55'.repeat(32));
+ const guardians=['33','44'].map(k=>new Wallet('0x'+k.repeat(32))).sort((a,b)=>BigInt(a.address)<BigInt(b.address)?-1:1);
+ const deployWallet=address=>f.deploy(file,'ORIOBaseRecoverableGasAccount',[
+  entryHash,paymaster.address,paymasterHash,address,guardians.map(guardian=>guardian.address),2,172800,
+ ]);
+ const wallet=await deployWallet(owner.address),contractOwner=await deployWallet(replacement.address);
+ const digest=id('wallet authority mode test');
+ const magic='0x1626ba7e',invalid='0xffffffff';
+ const ownerHash=(await f.read(wallet,'authorizationHash',[digest]))[0];
+ const ownerSignature=owner.signingKey.sign(ownerHash).serialized;
+ const signatureStatus=async signature=>(await f.read(wallet,'isValidSignature',[digest,signature]))[0];
+ assert.equal((await f.read(wallet,'ownerUsesERC1271'))[0],false);
+ assert.equal(await signatureStatus(ownerSignature),magic);
+ // Code that appears after enrollment must not silently change the selected signature type.
+ await f.vm.stateManager.putCode(createAddressFromString(owner.address),hexToBytes('0x60006000fd'));
+ assert.equal(await signatureStatus(ownerSignature),magic);
+
+ const expiry=f.time()+60n;
+ const recoveryDigest=(await f.read(wallet,'recoveryHash',[contractOwner.address,expiry]))[0];
+ const approvals=guardians.map(guardian=>[guardian.address,guardian.signingKey.sign(recoveryDigest).serialized]);
+ ok(await f.call(wallet,'proposeRecovery',[contractOwner.address,expiry,approvals]));
+ assert.equal(await signatureStatus(ownerSignature),invalid);
+ f.advance(172800);
+ ok(await f.call(wallet,'finalizeRecovery'));
+ assert.equal((await f.read(wallet,'ownerUsesERC1271'))[0],true);
+ assert.equal(await signatureStatus(ownerSignature),invalid);
+ const newOwnerHash=(await f.read(wallet,'authorizationHash',[digest]))[0];
+ const nestedHash=(await f.read(contractOwner,'authorizationHash',[newOwnerHash]))[0];
+ assert.equal(await signatureStatus(replacement.signingKey.sign(nestedHash).serialized),magic);
+ assert.equal(await signatureStatus(replacement.signingKey.sign(newOwnerHash).serialized),invalid);
 });
 
 test('Base-only gas candidate rejects Sepolia even at the pinned EntryPoint address',async()=>{

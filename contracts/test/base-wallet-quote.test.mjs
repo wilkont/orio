@@ -263,6 +263,7 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
   first:{sourceId:'one',endpoint:'https://one.example'},second:{sourceId:'two',endpoint:'https://two.example'}};
  const block={number:'0x15',hash:id('live-admission fixture checkpoint'),timestamp:'0x'+BigInt(Date.parse(now)/1000).toString(16)};
  const views=new Interface(['function owner() view returns (address)','function ownerRevision() view returns (uint256)',
+ 'function ownerUsesERC1271() view returns (bool)', 'function reservationSignerUsesERC1271() view returns (bool)',
   'function pendingRecovery() view returns (address,uint48,bytes32)','function entryPoint() view returns (address)',
   'function paymaster() view returns (address)','function revision() view returns (uint64)',
   'function reservationSigner() view returns (address)','function executionEnabled() view returns (bool)',
@@ -280,6 +281,7 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
    const decoded=views.parseTransaction({data:params[0].data});
    const values={owner:[authorization.owner],ownerRevision:[2n],pendingRecovery:[address(0),0n,'0x'+'0'.repeat(64)],
     entryPoint:[entryPoint],paymaster:[roles.paymaster],revision:[1n],reservationSigner:[authorization.treasurySigner],
+    ownerUsesERC1271:[false],reservationSignerUsesERC1271:[false],
     executionEnabled:[true],usedReservations:[false],getNonce:[9n],balanceOf:[900_000_000_000n],...changes.values};
    if(decoded.name==='usedReservations')assert.equal(decoded.args[0],changes.usedReservation??proof.reservationId);
    if(decoded.name==='getNonce')assert.deepEqual([decoded.args[0].toLowerCase(),decoded.args[1]],[owner,0n]);
@@ -364,7 +366,8 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  await assert.rejects(verifyBaseWalletBundlerEstimate({...bindings,clock:()=>observedTime},bundler,slowBundler),/outlasted the quote/);
  for(const [values,error] of [[{getNonce:[10n]},/nonce/],[{balanceOf:[899_999_999_999n]},/prefund/],
   [{usedReservations:[true]},/reservation/],[{executionEnabled:[false]},/paymaster binding/],
-  [{ownerRevision:[3n]},/owner, revision/],[{pendingRecovery:[address(13),19n,id('new proposal')]},/recovery/]])
+  [{ownerRevision:[3n]},/owner, revision/],[{ownerUsesERC1271:[true]},/signer type/],
+  [{reservationSignerUsesERC1271:[true]},/signer type/],[{pendingRecovery:[address(13),19n,id('new proposal')]},/recovery/]])
   await assert.rejects(verifyBaseWalletReadyForBundlerCheck(bindings,transport({values})),error);
  await assert.rejects(verifyBaseWalletReadyForBundlerCheck(bindings,transport({code:'0x6000'})),/signer type/);
 });

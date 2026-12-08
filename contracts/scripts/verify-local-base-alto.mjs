@@ -316,8 +316,16 @@ try {
 } finally {
   provider?.destroy();
   for (const relay of loopbackRelays) { relay.close(); relay.closeAllConnections(); }
-  const running = docker(['ps', '-aq', '--filter', `network=${network}`]).split(/\s+/).filter(Boolean);
-  for (const container of containers.filter(id => running.some(s => id.startsWith(s)))) docker(['stop', container]);
+  const remainingContainers = () => docker(['ps', '-aq', '--no-trunc', '--filter', `network=${network}`])
+    .split(/\s+/).filter(Boolean);
+  // An --rm container may exit while the relays close. Recheck before treating removal as failed.
+  for (const container of remainingContainers().filter(id => containers.includes(id))) {
+    try {
+      docker(['rm', '-f', container]);
+    } catch (error) {
+      if (remainingContainers().includes(container)) throw error;
+    }
+  }
   docker(['network', 'rm', network]);
 }
 assert(evidence);

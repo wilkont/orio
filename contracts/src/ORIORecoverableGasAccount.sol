@@ -53,9 +53,13 @@ abstract contract ORIORecoverableGasAccountCore is BaseAccount, IERC1271, EIP712
         return _hashTypedDataV4(keccak256(abi.encode(AUTHORIZATION,digest,ownerRevision)));
     }
     function isValidSignature(bytes32 digest,bytes memory signature) public view override returns(bytes4){
-        return pendingRecovery.nextOwner == address(0) && SignatureChecker.isValidSignatureNow(owner,authorizationHash(digest),signature)
+        return pendingRecovery.nextOwner == address(0) && _validOwnerSignature(authorizationHash(digest),signature)
             ? IERC1271.isValidSignature.selector : bytes4(0xffffffff);
     }
+    function _validOwnerSignature(bytes32 digest, bytes memory signature) internal view virtual returns (bool) {
+        return SignatureChecker.isValidSignatureNow(owner, digest, signature);
+    }
+    function _afterOwnerRecovery(address newOwner) internal virtual {}
     function recoveryHash(address nextOwner,uint48 validUntil) public view returns(bytes32){
         return _hashTypedDataV4(keccak256(abi.encode(RECOVERY,nextOwner,ownerRevision,recoveryNonce,validUntil)));
     }
@@ -80,13 +84,14 @@ abstract contract ORIORecoverableGasAccountCore is BaseAccount, IERC1271, EIP712
     /// @dev A separately gas-authorized relayer may submit this while account execution is frozen.
     function cancelRecovery(uint48 validUntil,bytes calldata ownerSignature) external nonReentrant {
         require(pendingRecovery.nextOwner != address(0) && validUntil >= block.timestamp && validUntil <= block.timestamp+1 days
-            && SignatureChecker.isValidSignatureNow(owner,cancellationHash(validUntil),ownerSignature), Unauthorized());
+            && _validOwnerSignature(cancellationHash(validUntil),ownerSignature), Unauthorized());
         bytes32 digest=pendingRecovery.authorization;delete pendingRecovery;emit RecoveryCancelled(digest);
     }
     function finalizeRecovery() external nonReentrant {
         Recovery memory recovery=pendingRecovery;
         require(recovery.nextOwner != address(0) && block.timestamp >= recovery.readyAt, InvalidRecovery());
         address previous=owner;owner=recovery.nextOwner;ownerRevision++;delete pendingRecovery;
+        _afterOwnerRecovery(owner);
         emit OwnerRecovered(previous,owner,ownerRevision);
     }
     function _requireForExecute() internal view override {

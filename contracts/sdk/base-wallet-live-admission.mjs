@@ -7,6 +7,7 @@ import {simulateReservedBaseWalletCalls} from './base-wallet-call-simulation.mjs
 
 const views=new Interface([
  'function owner() view returns (address)', 'function ownerRevision() view returns (uint256)',
+ 'function ownerUsesERC1271() view returns (bool)', 'function reservationSignerUsesERC1271() view returns (bool)',
  'function pendingRecovery() view returns (address,uint48,bytes32)', 'function entryPoint() view returns (address)',
  'function paymaster() view returns (address)', 'function revision() view returns (uint64)',
  'function reservationSigner() view returns (address)', 'function executionEnabled() view returns (bool)',
@@ -66,13 +67,15 @@ async function observeBaseWalletAdmission(input,simulation,proof,readers){
   const one=async(...args)=>(await call(...args))[0];
   const sender=proof.sender,pm=paymaster.address,ep=entry.address;
   const [owner,ownerRevision,recovery,walletEntry,walletPaymaster,signer,revision,enabled,used,
-    currentNonce,deposit,paymasterEntry]=await Promise.all([
+    currentNonce,deposit,paymasterEntry,ownerUsesERC1271,signerUsesERC1271]=await Promise.all([
    one(sender,'owner'),one(sender,'ownerRevision'),call(sender,'pendingRecovery'),one(sender,'entryPoint'),one(sender,'paymaster'),
    one(pm,'reservationSigner'),one(pm,'revision'),one(pm,'executionEnabled'),one(pm,'usedReservations',[proof.reservationId]),
    one(ep,'getNonce',[sender,nonce>>64n]),one(ep,'balanceOf',[pm]),one(pm,'entryPoint'),
+   one(sender,'ownerUsesERC1271'),one(pm,'reservationSignerUsesERC1271'),
    code(sender,input.expectedWalletRuntimeHash,keccak256),code(pm,'0x'+paymaster.runtimeSha256),code(ep,'0x'+entry.runtimeSha256),
    code(authorization.owner,null),code(authorization.treasurySigner,null),
   ]);
+  if(ownerUsesERC1271||signerUsesERC1271)throw Error('Base wallet admission enrolled signer type differs');
   if(owner.toLowerCase()!==authorization.owner||String(ownerRevision)!==proof.ownerRevision||
     recovery[0]!==zero||recovery[1]!==0n||recovery[2]!==zeroHash)throw Error('Base wallet owner, revision or recovery has changed');
   if(signer.toLowerCase()!==authorization.treasurySigner||String(revision)!==proof.paymasterRevision||
