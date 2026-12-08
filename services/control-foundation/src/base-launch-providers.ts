@@ -13,7 +13,8 @@ const exact=(value:Record<string,unknown>,keys:readonly string[])=>Object.keys(v
 const parse=(bytes:Buffer)=>chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
 const address=/^0x[0-9a-f]{40}(?![\s\S])/;
 const hash=/^0x[0-9a-f]{64}(?![\s\S])/;
-const pythUsdcFeed='0xeaa020c61cc479712813461ce153894a96a6c00b21ed0cfc2798d1f9a9e9c94a';
+export const pythUsdcFeed='0xeaa020c61cc479712813461ce153894a96a6c00b21ed0cfc2798d1f9a9e9c94a';
+export const chainlinkStreamsV3Feed=/^0x(?:0003|1003)[0-9a-f]{60}(?![\s\S])/;
 const positiveTimestamp=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 
 /** Checks owner-signed scope and exact supporting bytes, not the truth of vendor claims.
@@ -49,7 +50,7 @@ export function verifyBaseLaunchProviders(deployment:Deployment,operations:Buffe
    if(!exact(source,['product','feedId','guard','sampleCount','maximumObservedAgeSeconds'])||
     source.product!==(i===0?'PYTH_CORE_HERMES':'CHAINLINK_DATA_STREAMS')||
     typeof source.feedId!=='string'||!hash.test(source.feedId)||
-    (i===0?source.feedId!==pythUsdcFeed:!/^0x(?:0003|1003)/.test(source.feedId))||
+    (i===0?source.feedId!==pythUsdcFeed:!chainlinkStreamsV3Feed.test(source.feedId))||
     typeof source.guard!=='string'||!address.test(source.guard)||BigInt(source.guard)===0n||
     typeof source.sampleCount!=='number'||!Number.isSafeInteger(source.sampleCount)||source.sampleCount<2||
     typeof source.maximumObservedAgeSeconds!=='number'||!Number.isSafeInteger(source.maximumObservedAgeSeconds)||
