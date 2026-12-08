@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import {Readable} from 'node:stream';
+import test from 'node:test';
+import {Wallet,id} from 'ethers';
+import {ControlLedger} from '../../services/control-foundation/src/ledger.ts';
+import {GasControls,gasAccounts} from '../../services/control-foundation/src/gas-controls.ts';
+import {companyBundleSigningApprovalBytes} from '../../services/control-foundation/src/company-bundle-signing-approval.ts';
+import {prepareSyntheticCompanyBundle} from '../scripts/base-company-archive-qualification-fixture.mjs';
+import {observeCompanyBaseBundleLiquidity} from '../sdk/base-company-bundle-liquidity.mjs';
+import {rehearseProtectedCompanyBundleSigning} from '../sdk/base-company-bundle-protected-signing.mjs';
+import {companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
+ verifyVersionedCompanyBaseBundleSubmission} from '../sdk/base-company-bundle-archive-store.mjs';
+import {fixtureKeyArn,kmsFixtureClient} from '../test/helpers/kms-signing-fixture.mjs';
+
+const {Pool}=createRequire(new URL('../../services/control-foundation/package.json',import.meta.url))('pg');
+const rootUrl=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank');
+if(!['127.0.0.1','localhost'].includes(rootUrl.hostname)||rootUrl.pathname!=='/orio_test')
+ throw Error('Use the isolated local PostgreSQL test harness');
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+const json=data=>Buffer.from(JSON.stringify(data));
+const evidence='a'.repeat(64);
+
+test('company bundle joins real reserved UserOperation, one KMS-protocol claim, and verified archive in PostgreSQL',async()=>{
+ const root=new Pool({connectionString:rootUrl.href}),runId=randomUUID().replaceAll('-','');
+ const name='orio_test_gas_'+runId,runtime=name+'_rt',url=new URL(rootUrl);url.pathname='/'+name;
+ let pool;
+ try{
+  await root.query('CREATE DATABASE '+name);
+  pool=new Pool({connectionString:url.href});
+  for(const migration of ['001_ledger','008_gas_controls','009_gas_execution_bindings','018_protected_gas_signing',
+   '028_base_recovery_relay_local_receipts','029_base_recovery_relay_local_prepare','032_base_company_bundle_local_close',
+   '033_base_company_bundle_local_submission','034_base_company_bundle_local_liquidity','035_base_company_bundle_local_signing_claim',
+   '036_base_company_bundle_local_signing_completion']){
+   const directory=Number(migration.slice(0,3))<20?'migrations':'pending-migrations';
+   const path=new URL('../../services/control-foundation/'+directory+'/'+migration+'.sql',import.meta.url);
+   await pool.query((await readFile(path,'utf8')).replaceAll('orio_ledger_runtime',runtime));
+  }
+  const ledger=new ControlLedger(pool),controls=new GasControls(pool);
+  const keys={owner:Wallet.createRandom(),reservation:Wallet.createRandom(),relayer:Wallet.createRandom()};
+  const {input,permit,quote}=await prepareSyntheticCompanyBundle({qualificationId:runId,keys,loadReservation:async quote=>{
+   const accounts=gasAccounts(quote);
+   const cash='gas_cash_fixture',capital='gas_company_capital_fixture',eth='native:8453:ETH';
+   for(const [id,asset,normalSide] of [[accounts.prepaid,quote.paymentAsset,'credit'],[cash,quote.paymentAsset,'debit'],
+    [accounts.ethAvailable,eth,'debit'],[capital,eth,'credit']])await ledger.createAccount({id,asset,normalSide,allowNegative:false});
+   await ledger.post({idempotencyKey:'fund',externalRef:'company-archive-fixture-funding',description:'Synthetic gas funding',postings:[
+    {accountId:accounts.prepaid,side:'credit',units:'10000'},{accountId:cash,side:'debit',units:'10000'},
+    {accountId:accounts.ethAvailable,side:'debit',units:'2000000000000'},{accountId:capital,side:'credit',units:'2000000000000'},
+   ]});
+   await controls.reserve(quote,{ownerRef:quote.ownerRef,quoteDigest:quote.digest,actionDigest:quote.actionDigest,
+    maximumPaymentUnits:quote.maximumPaymentUnits,authorizationDigest:evidence});
+   return controls.signingReservation(quote.transactionId);
+  }});
+  const timestamp=Math.floor(Date.now()/1000),blockHash=id('company integration '+runId),hex=n=>'0x'+BigInt(n).toString(16);
+  const makeReaders=({sourceId})=>{
+   const header={number:'0xa',hash:blockHash,timestamp:hex(timestamp),baseFeePerGas:hex(100000)};
+   const state={sourceId,async request(method){
+    if(method==='eth_getCode')return '0x';
+    if(method==='eth_getTransactionCount')return hex(input.relayerNonce);
+    return header;
+   }};
+   return {state,balance:{sourceId,request:async()=>hex(2000000000000n)},fees:{sourceId,async request(method,args){
+    if(method==='eth_chainId')return '0x2105';
+    if(method==='eth_getBlockByNumber')return header;
+    const amount=args[0].data.startsWith('0xf1c7a58b')?20000000000n:0n;
+    return '0x'+amount.toString(16).padStart(64,'0');
+   }}};
+  };
+  const {draft,liquidity}=await observeCompanyBaseBundleLiquidity(input,{sourceId:'one'},{sourceId:'two'},{makeReaders});
+  const preparedRef='eip155:8453:reservation:'+permit.permit.reservationId.slice(2);
+  await controls.prepare(quote.transactionId,draft.operationId,preparedRef,quote.operations[0].callDigest);
+  await controls.prepareProtectedSignature(quote.transactionId,draft.operationId,preparedRef,permit.digest);
+  await controls.bindExecution(quote.transactionId,draft.operationId,preparedRef,
+   'eip155:8453:userop:'+draft.userOperationHash.slice(2),draft.signedEnvelopeDigest);
+  const draftBytes=json(draft),draftSha256=sha(draftBytes),liquidityBytes=json(liquidity);
+  await controls.stageCompanyBundleRehearsal(draftBytes,draftSha256,liquidityBytes,sha(liquidityBytes));
+
+  const authority=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(authority.publicKey.export({format:'pem',type:'spki'}));
+  const trust={publicKeyPem,expectedPublicKeySha256:sha(publicKeyPem)};
+  const approved=(body,encode)=>({...body,signature:sign(null,encode(body),authority.privateKey).toString('base64')});
+  const shared={transactionId:draft.transactionId,quoteDigest:draft.quoteDigest};
+  const approval=approved({...shared,draftSha256,liquidityEvidenceDigest:liquidity.evidenceDigest,
+   signingDigest:draft.signingDigest,relayer:draft.relayer,keyArn:fixtureKeyArn,packageSha256:evidence,
+   issuedAt:Date.now(),expiresAt:liquidity.expiresAt},companyBundleSigningApprovalBytes);
+  const signingTrust={...trust,expectedKeyArn:fixtureKeyArn,expectedPackageSha256:evidence,expectedRelayer:draft.relayer};
+  let signRequests=0;
+  const dependencies={claim:(approval,trust)=>controls.claimCompanyBundleSigningRehearsal(approval,trust),
+   createFixtureKmsClient:()=>kmsFixtureClient(keys.relayer,async()=>{
+    signRequests+=1;
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM orio_gas.local_company_bundle_signing_claims')).rows[0].n,1);
+   })};
+  const signingInput={draftBytes,expectedDraftSha256:draftSha256,approval,trust:signingTrust};
+  const signed=await rehearseProtectedCompanyBundleSigning(signingInput,dependencies);
+  await assert.rejects(rehearseProtectedCompanyBundleSigning(signingInput,dependencies),/already consumed/);
+  assert.equal(signRequests,1);
+
+  const scope={bucket:'orio-base-archive-q-'+runId.slice(0,12),encryptionKeyArn:fixtureKeyArn};
+  const storedObjects=new Map();
+  const fixtureClient=commandName=>({async send(command){
+   assert.equal(command.constructor.name,commandName);
+   const {input}=command;
+   if(commandName==='PutObjectCommand'){
+    assert.equal(input.IfNoneMatch,'*');
+    assert.equal(storedObjects.has(input.Key),false);
+    storedObjects.set(input.Key,{body:Buffer.from(input.Body),version:'local-v'+storedObjects.size,checksum:input.ChecksumSHA256});
+   }
+   const row=storedObjects.get(input.Key);
+   if(commandName==='GetObjectCommand')assert.equal(input.VersionId,row.version);
+   return {$metadata:{httpStatusCode:200},VersionId:row.version,ContentLength:row.body.length,
+    ContentType:'application/json',ServerSideEncryption:'aws:kms',SSEKMSKeyId:scope.encryptionKeyArn,
+    ChecksumType:'FULL_OBJECT',ChecksumSHA256:row.checksum,Body:Readable.from([row.body])};
+  }});
+  const reference=bytes=>({sha256:sha(bytes),bytes:bytes.length});
+  const archiveScope={...scope,...shared,preparationDigest:draft.preparationDigest};
+  const stored=await storeVersionedCompanyBaseBundleArchive({scope,trust,draftBytes,archiveBytes:signed.archiveBytes,approval:
+   approved({...archiveScope,draft:reference(draftBytes),submission:reference(signed.archiveBytes),
+   issuedAt:Date.now(),expiresAt:Number(draft.validUntil)*1000},companyBundleArchiveWriteAuthorizationBytes)},
+   {client:fixtureClient('PutObjectCommand')});
+  assert.equal(stored.status,'VERSIONED_COMPANY_BUNDLE_ARCHIVE_STORED');
+  const historical=Number(draft.validUntil)*1000+120_000;
+  const readback=await verifyVersionedCompanyBaseBundleSubmission({scope,trust,approval:
+   approved({...archiveScope,...stored.versions,submissionVerifiedAt:stored.submissionVerifiedAt,
+    issuedAt:historical,expiresAt:historical+1000},companyBundleArchiveAuthorizationBytes)},
+   {clock:()=>historical,client:fixtureClient('GetObjectCommand')});
+  const proof=json(readback.verifiedSubmission),completion=json(signed.completion);
+  const recorded=await controls.recordCompanyBundleSubmissionRehearsal(proof,sha(proof),signed.archiveSha256,completion,sha(completion));
+  assert.equal(recorded.transactionHash,signed.transactionHash);
+  assert.equal(recorded.completionDigest,signed.completion.completionDigest);
+  assert.equal(recorded.broadcastAuthorized,false);
+  assert.equal(storedObjects.size,2);
+  assert.equal((await ledger.verify()).ok,true);
+ }finally{
+  if(pool){await pool.end();await root.query('DROP DATABASE '+name);await root.query('DROP ROLE IF EXISTS '+runtime);}
+  await root.end();
+ }
+});

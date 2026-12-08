@@ -19,18 +19,14 @@ const address=()=>wallet().address.toLowerCase();
 const decimalTime=seconds=>new Date(seconds*1000).toISOString();
 const pack=(a,b)=>a.toString(16).padStart(32,'0')+b.toString(16).padStart(32,'0');
 
-/** Synthetic-only fixture for the approved AWS archive scope. This closure
- * retains no real company signing material and exposes no transaction bytes. */
-export async function prepareCompanyArchiveQualificationFixture({qualificationId,bucket,encryptionKeyArn},clock=Date.now){
+/** Build a synthetic wallet operation against the caller's disposable reservation. */
+export async function prepareSyntheticCompanyBundle({qualificationId,keys,loadReservation},clock=Date.now){
  if(typeof qualificationId!=='string'||!/^[a-f0-9]{32}(?![\s\S])/.test(qualificationId))
   throw Error('Use the qualification ID pinned for the archive stack');
- if(typeof bucket!=='string'||!/^orio-base-archive-q-[a-z0-9]{8,30}(?![\s\S])/.test(bucket))
-  throw Error('Use a dedicated qualification archive bucket');
  const issued=clock();
  if(!Number.isSafeInteger(issued)||issued<5000)throw Error('Invalid fixture clock');
  const seconds=Math.floor(issued/1000),estimatedAt=decimalTime(seconds-5),expiresAt=decimalTime(seconds+55);
  const transactionId='archive-qualification:'+qualificationId;
- const keys={owner:wallet(),reservation:wallet(),relayer:wallet()};
  const sender=address();
  const roles={controller:address(),currency:address(),'reserve-vault':address(),master,'withdrawal-claims':address(),
   'entry-point':entryPoint,paymaster:address(),'wallet-factory':address()};
@@ -52,7 +48,7 @@ export async function prepareCompanyArchiveQualificationFixture({qualificationId
   charge:{transactionId,paymentAsset:'erc20:8453:'+master,paymentKind:'STABLECOIN',paymentMethod:'PREPAID',
    rate:{unitsNumerator:'3',weiDenominator:'1000000000',evidenceDigest:runtimeDigest}}};
  const {quote}=quoteBaseWalletAction(quoteInput);
- const reservation={quote,reserveReceipt:{sequence:'1',requestHash:runtimeDigest,eventHash:runtimeDigest},authorizationDigest:runtimeDigest};
+ const reservation=await loadReservation(quote);
  const authorization={wallet:sender,owner:keys.owner.address.toLowerCase(),ownerRevision:'1',ownerKind:'EOA',
   treasurySigner:keys.reservation.address.toLowerCase(),treasurySignerKind:'EOA',paymasterRevision:'1',recoveryPending:false};
  const operation={sender,nonce:'0',initCode:'0x',callData:action.callData,accountGasLimits:'0x'+pack(400000,300000),
@@ -63,7 +59,19 @@ export async function prepareCompanyArchiveQualificationFixture({qualificationId
   keys.owner.signingKey.sign(baseAccountAuthorizationHash(sender,'1',permit.digest)).serialized,
   keys.reservation.signingKey.sign(permit.digest).serialized);
  operation.signature=keys.owner.signingKey.sign(baseAccountAuthorizationHash(sender,'1',basePackedUserOperationHash(operation))).serialized;
- const draft=prepareUnsignedCompanyBaseBundle({quoteInput,reservation,operation,authorization,relayerNonce:nonce},()=>issued);
+ return {input:{quoteInput,reservation,operation,authorization,relayerNonce:nonce},permit,issued,expiresAt,transactionId,quote};
+}
+
+/** Synthetic-only fixture for the approved AWS archive scope. This closure
+ * retains no real company signing material and exposes no transaction bytes. */
+export async function prepareCompanyArchiveQualificationFixture({qualificationId,bucket,encryptionKeyArn},clock=Date.now){
+ if(typeof bucket!=='string'||!/^orio-base-archive-q-[a-z0-9]{8,30}(?![\s\S])/.test(bucket))
+  throw Error('Use a dedicated qualification archive bucket');
+ const keys={owner:wallet(),reservation:wallet(),relayer:wallet()};
+ const evidence=sha(Buffer.from('synthetic fixture'));
+ const {input,issued,expiresAt,transactionId,quote}=await prepareSyntheticCompanyBundle({qualificationId,keys,
+  loadReservation:async quote=>({quote,reserveReceipt:{sequence:'1',requestHash:evidence,eventHash:evidence},authorizationDigest:evidence})},clock);
+ const draft=prepareUnsignedCompanyBaseBundle(input,()=>issued);
  const native=Transaction.from(draft.unsignedType2);
  native.signature=keys.relayer.signingKey.sign(native.unsignedHash);
  const draftBytes=Buffer.from(JSON.stringify(draft));
