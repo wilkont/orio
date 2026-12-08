@@ -4,13 +4,14 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {Readable} from 'node:stream';
 import test from 'node:test';
-import {Wallet,id} from 'ethers';
+import {Interface,Wallet,id,keccak256,ZeroAddress,ZeroHash} from 'ethers';
 import {ControlLedger} from '../../services/control-foundation/src/ledger.ts';
 import {GasControls,gasAccounts} from '../../services/control-foundation/src/gas-controls.ts';
 import {companyBundleSigningApprovalBytes} from '../../services/control-foundation/src/company-bundle-signing-approval.ts';
 import {prepareSyntheticCompanyBundle} from '../scripts/base-company-archive-qualification-fixture.mjs';
 import {observeCompanyBaseBundleLiquidity} from '../sdk/base-company-bundle-liquidity.mjs';
 import {rehearseProtectedCompanyBundleSigning} from '../sdk/base-company-bundle-protected-signing.mjs';
+import {verifyCompanyBaseBundleBroadcastReadiness} from '../sdk/base-company-bundle-broadcast-readiness.mjs';
 import {companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
  verifyVersionedCompanyBaseBundleSubmission} from '../sdk/base-company-bundle-archive-store.mjs';
 import {fixtureKeyArn,kmsFixtureClient} from '../test/helpers/kms-signing-fixture.mjs';
@@ -54,8 +55,8 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
    return controls.signingReservation(quote.transactionId);
   }});
   const timestamp=Math.floor(Date.now()/1000),blockHash=id('company integration '+runId),hex=n=>'0x'+BigInt(n).toString(16);
+  const header={number:'0xa',hash:blockHash,timestamp:hex(timestamp),baseFeePerGas:hex(100000)};
   const makeReaders=({sourceId})=>{
-   const header={number:'0xa',hash:blockHash,timestamp:hex(timestamp),baseFeePerGas:hex(100000)};
    const state={sourceId,async request(method){
     if(method==='eth_getCode')return '0x';
     if(method==='eth_getTransactionCount')return hex(input.relayerNonce);
@@ -130,6 +131,43 @@ test('company bundle joins real reserved UserOperation, one KMS-protocol claim, 
   assert.equal(recorded.completionDigest,signed.completion.completionDigest);
   assert.equal(recorded.broadcastAuthorized,false);
   assert.equal(storedObjects.size,2);
+
+  const views=new Interface(['function owner() view returns(address)','function ownerRevision() view returns(uint256)',
+   'function ownerUsesERC1271() view returns(bool)','function pendingRecovery() view returns(address,uint48,bytes32)',
+   'function entryPoint() view returns(address)','function paymaster() view returns(address)','function revision() view returns(uint64)',
+   'function reservationSigner() view returns(address)','function reservationSignerUsesERC1271() view returns(bool)',
+   'function executionEnabled() view returns(bool)','function usedReservations(bytes32) view returns(bool)',
+   'function getNonce(address,uint192) view returns(uint256)','function balanceOf(address) view returns(uint256)']);
+  const proofOptions=(reservationUsed=false)=>({makeLiquidityReaders:makeReaders,walletReaders:{
+   makeSimulationReader:()=>({chain:async()=>'0x2105',block:async()=>header,walletCode:async()=>'0x6000',simulate:async()=>'0x'}),
+   makeStateReader:({sourceId})=>({sourceId,async request(method,params){
+    if(method==='eth_chainId')return '0x2105';
+    if(method==='eth_getBlockByNumber')return header;
+    if(method==='eth_getCode')return [input.authorization.owner,input.authorization.treasurySigner].includes(params[0])?'0x':'0x6000';
+    assert.equal(method,'eth_call');
+    const decoded=views.parseTransaction({data:params[0].data});
+    const readback={owner:[input.authorization.owner],ownerRevision:[BigInt(input.authorization.ownerRevision)],
+     ownerUsesERC1271:[false],pendingRecovery:[ZeroAddress,0n,ZeroHash],entryPoint:[draft.entryPoint],
+     paymaster:[input.operation.paymasterAndData.slice(0,42)],revision:[BigInt(input.authorization.paymasterRevision)],
+     reservationSigner:[input.authorization.treasurySigner],reservationSignerUsesERC1271:[false],
+     executionEnabled:[true],usedReservations:[reservationUsed],getNonce:[BigInt(input.operation.nonce)],balanceOf:[2000000000000n]};
+    return views.encodeFunctionResult(decoded.name,readback[decoded.name]);
+   }}),
+  }});
+  const handoffInput={draftBytes,expectedDraftSha256:draftSha256,archiveBytes:signed.archiveBytes,
+   expectedArchiveSha256:signed.archiveSha256,verifiedSubmissionBytes:proof,completionBytes:completion,
+   expectedCompletionSha256:sha(completion),recorded,walletInput:{...input,expectedWalletRuntimeHash:keccak256('0x6000'),
+    first:{sourceId:'one',endpoint:'https://one.example'},second:{sourceId:'two',endpoint:'https://two.example'}}};
+  const readiness=await verifyCompanyBaseBundleBroadcastReadiness(handoffInput,proofOptions());
+  assert.equal(readiness.transactionHash,recorded.transactionHash);
+  assert.equal(readiness.completionDigest,recorded.completionDigest);
+  assert.equal(readiness.broadcastAuthorized,false);
+  assert.equal(readiness.submitted,false);
+  assert.doesNotMatch(JSON.stringify(readiness),/signedTransaction|unsignedType2|privateKey/);
+  await assert.rejects(verifyCompanyBaseBundleBroadcastReadiness({...handoffInput,
+   recorded:{...recorded,transactionHash:'0x'+'2'.repeat(64)}},{}),/committed archive/);
+  await assert.rejects(verifyCompanyBaseBundleBroadcastReadiness(handoffInput,proofOptions(true)),/reservation has changed/);
+  await assert.rejects(verifyCompanyBaseBundleBroadcastReadiness(handoffInput,{clock:()=>historical}),/outside its submission window/);
   assert.equal((await ledger.verify()).ok,true);
  }finally{
   if(pool){await pool.end();await root.query('DROP DATABASE '+name);await root.query('DROP ROLE IF EXISTS '+runtime);}

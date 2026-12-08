@@ -34,7 +34,7 @@ export async function prepareSyntheticCompanyBundle({qualificationId,keys,loadRe
  const verified={configuration:{chainId:'8453',controller:roles.controller,currency:roles.currency,vault:roles['reserve-vault'],
   master,claims:roles['withdrawal-claims']},runtime:{status:'VERIFIED_LISTED_RUNTIME_ONLY',chainId:'8453',
   contractSetDigest:sha(Buffer.from(qualificationId)),blockHash:snapshot,blockNumber:'1',blockTimestamp:String(seconds-5),
-  contracts:Object.entries(roles).map(([role,address])=>({role,address,runtimeSha256:runtimeDigest}))},
+  contracts:Object.entries(roles).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('6000','hex'))}))},
  approvalSetDigest:id('synthetic qualification '+qualificationId)};
  const phase='TRANSFER',input={recipient:address(),atoms:'1'};
  const action=prepareBaseWalletAction(verified,sender,phase,input);
