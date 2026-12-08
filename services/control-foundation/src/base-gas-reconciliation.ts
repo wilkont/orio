@@ -12,6 +12,25 @@ const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const oracle='0x420000000000000000000000000000000000000f';
 const hex=(v:bigint)=>'0x'+v.toString(16);
 
+/** Call only with a snapshot from finalizedReceipt on this source. */
+export async function readFinalizedBaseOuterFees(source:Reader,snapshot:Awaited<ReturnType<typeof finalizedReceipt>>){
+ const {receipt}=snapshot;
+ const used=chainQuantity(receipt.gasUsed),price=chainQuantity(receipt.effectiveGasPrice),l1=chainQuantity(receipt.l1Fee);
+ if(used===0n||price===0n||used>100_000_000n)throw Error('Invalid outer fee evidence');
+ const number=hex(BigInt(snapshot.blockNumber));
+ const block=chainObject(await source.request('eth_getBlockByNumber',[number,false]));
+ const observedTime=chainQuantity(block.timestamp);
+ if(chainQuantity(block.number)!==BigInt(snapshot.blockNumber)||chainHash(block.hash)!==snapshot.blockHash||
+  observedTime===0n)throw Error('Invalid finalized Base fee block');
+ const raw=await source.request('eth_call',[{to:oracle,data:'0x275aedd2'+used.toString(16).padStart(64,'0')},
+  {blockHash:snapshot.blockHash,requireCanonical:true}]);
+ if(typeof raw!=='string'||!/^0x[0-9a-f]{64}(?![\s\S])/.test(raw))throw Error('Missing finalized operator fee observation');
+ const operator=BigInt(raw);
+ if(receipt.operatorFee!==undefined&&chainQuantity(receipt.operatorFee)!==operator)throw Error('Outer operator fee evidence changed');
+ return {outerExecutionWei:String(used*price),outerGasUsed:String(used),outerEffectiveGasPriceWei:String(price),
+  outerL1Wei:String(l1),outerOperatorWei:String(operator),blockTimestamp:String(observedTime)};
+}
+
 /** Measure one direct, finalized Base bundle. This has no quote or authority to bill. */
 export async function observeFinalizedBaseBundleFees(first:Reader,second:Reader,
  operation:ExpectedUserOperation,relayerAddress:string){
@@ -36,20 +55,7 @@ export async function observeFinalizedBaseBundleFees(first:Reader,second:Reader,
     chainIdentifier(final.data,/^0x[0-9a-f]{256}$/)!=='0x'+[debit.nonce,debit.success?'1':'0',debit.entryPointDebitWei,debit.actualGasUsed]
      .map(word=>BigInt(word).toString(16).padStart(64,'0')).join(''))
    throw Error('Final EntryPoint event changed during reconciliation');
-  const used=chainQuantity(receipt.gasUsed),price=chainQuantity(receipt.effectiveGasPrice),l1=chainQuantity(receipt.l1Fee);
-  if(used===0n||price===0n||used>100_000_000n)throw Error('Invalid outer fee evidence');
-  const number=hex(BigInt(snapshot.blockNumber));
-  const block=chainObject(await source.request('eth_getBlockByNumber',[number,false]));
-  const observedTime=chainQuantity(block.timestamp);
-  if(chainQuantity(block.number)!==BigInt(snapshot.blockNumber)||chainHash(block.hash)!==snapshot.blockHash||
-   observedTime===0n)throw Error('Invalid finalized Base fee block');
-  const raw=await source.request('eth_call',[{to:oracle,data:'0x275aedd2'+used.toString(16).padStart(64,'0')},
-   {blockHash:snapshot.blockHash,requireCanonical:true}]);
-  if(typeof raw!=='string'||!/^0x[0-9a-f]{64}(?![\s\S])/.test(raw))throw Error('Missing finalized operator fee observation');
-  const operator=BigInt(raw);
-  if(receipt.operatorFee!==undefined&&chainQuantity(receipt.operatorFee)!==operator)throw Error('Outer operator fee evidence changed');
-  return {outerExecutionWei:String(used*price),outerGasUsed:String(used),outerEffectiveGasPriceWei:String(price),
-   outerL1Wei:String(l1),outerOperatorWei:String(operator),blockTimestamp:String(observedTime)};
+  return readFinalizedBaseOuterFees(source,snapshot);
  };
  const [a,b]=await Promise.all([breakdown(first),breakdown(second)]);
  if(gasDigest(a)!==gasDigest(b))throw Error('Base providers disagree on finalized outer fees');
