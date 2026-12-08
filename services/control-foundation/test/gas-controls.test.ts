@@ -210,19 +210,22 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
    relayer,keyArn,packageSha256,issuedAt,expiresAt:issuedAt+12_000,...overrides};
   return {...body,signature:sign(null,walletEnrollmentSigningApprovalBytes(body),authority.privateKey).toString('base64')};
  };
+ const fixtureArchive=(q:GasQuote)=>Buffer.from('synthetic archive '+q.transactionId);
+ const archiveDigest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
  const report=(q:GasQuote,target:string,staged:Pick<Awaited<ReturnType<typeof draft>>,'draftSha256'|'preparationDigest'|'signingDigest'>,
-  overrides:Record<string,string>={})=>{
+  overrides:Record<string,string>={},completionOptions:Partial<{archiveBytes:Buffer;approvalDigest:string;completedAt:string}>={})=>{
+  const completion={archiveBytes:fixtureArchive(q),approvalDigest:evidence,completedAt:new Date().toISOString(),...completionOptions};
   const proof={chainId:'8453',transactionId:q.transactionId,ownerRef,account:target,relayer,relayNonce:'42',
    transactionHash:'0x'+'4'.repeat(64),callDigest:q.operations[0]!.callDigest,quoteDigest:q.digest,authorizationDigest:evidence,
-   submissionArchiveSha256:'b'.repeat(64),validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),
+   submissionArchiveSha256:archiveDigest(completion.archiveBytes),validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),
    draftSha256:staged.draftSha256,preparationDigest:staged.preparationDigest,signingDigest:staged.signingDigest,...overrides};
   const bytes=Buffer.from(JSON.stringify({status:'VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION',...proof,
    bindingDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',proof]),recorded:false,broadcastAuthorized:false,
    submitted:false,financialExecutionEnabled:false}));
-  return [bytes,createHash('sha256').update(bytes).digest('hex')] as const;
+  return [bytes,createHash('sha256').update(bytes).digest('hex'),completion] as const;
  };
  const q=enrollmentQuote(account);
- const archive='b'.repeat(64),transactionHash='0x'+'4'.repeat(64),policy='d'.repeat(64);
+ const archive=archiveDigest(fixtureArchive(q)),transactionHash='0x'+'4'.repeat(64),policy='d'.repeat(64);
  const finalReport=(l1='20')=>{
   const receipt={outerExecutionWei:'100',outerGasUsed:'50',outerEffectiveGasPriceWei:'2',outerL1Wei:l1,outerOperatorWei:'5',
    blockTimestamp:String(Math.ceil(Date.parse(q.estimatedAt)/1000)),blockHash:'0x'+'e'.repeat(64),blockNumber:'12',logIndex:'0',
@@ -259,13 +262,23 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  const attempts=await Promise.allSettled(Array.from({length:2},()=>controls.claimWalletEnrollmentSigningRehearsal(approved,trust)));
  assert.equal(attempts.filter(result=>result.status==='fulfilled').length,1);
  assert.match(String(attempts.find(result=>result.status==='rejected')?.reason),/already consumed or expired/);
+ const successful=attempts.find(result=>result.status==='fulfilled')!.value;
+ const completion={approvalDigest:successful.approvalDigest,completedAt:successful.claimedAt};
+ await assert.rejects(controls.readWalletEnrollmentArchiveRehearsal(q.transactionId),/archive was not retained/);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),/exact consumed signing claim/);
  const held=await ledger.verify();
- const [first,second]=await Promise.all([
-  controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),
- ]);
+ const submission=report(q,account,unsigned,{},completion);
+ const [first,second]=await Promise.all(Array.from({length:2},()=>controls.bindBaseWalletEnrollmentRehearsal(...submission)));
+ assert.ok(first);
  assert.deepEqual(first,second);
  assert.equal(first.broadcastAuthorized,false);
- await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned,{submissionArchiveSha256:'c'.repeat(64)})),/Conflicting immutable/);
+ const recovered=await controls.readWalletEnrollmentArchiveRehearsal(q.transactionId);
+ assert.deepEqual(recovered.archiveBytes,fixtureArchive(q));
+ assert.equal(recovered.expectedArchiveDigest,archive);
+ assert.equal(recovered.executionRef,first.executionRef);
+ assert.equal(recovered.broadcastAuthorized,false);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned,{},
+  {...completion,archiveBytes:Buffer.from('another archive')})),/Conflicting immutable/);
  await assert.rejects(controls.cancelUnsubmitted(q.transactionId),/requires reconciliation/);
  assert.deepEqual((await ledger.verify()).head,held.head);
  await assert.rejects(controls.rehearseBaseWalletEnrollmentReceipt(...finalReport('31')),/not collectible/);
@@ -293,12 +306,12 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  const stored=(await pool.query('SELECT execution_ref FROM orio_gas.submissions')).rows;
  assert.deepEqual(stored,[{execution_ref:first.executionRef}]);
  assert.equal((await pool.query('SELECT purpose FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].purpose,'WALLET_ENROLLMENT');
- const failedHash='0x'+'5'.repeat(64),failedArchive='c'.repeat(64);
+ const failedHash='0x'+'5'.repeat(64),failedArchive=archiveDigest(fixtureArchive(q2));
  const failedDraft=await draft(q2,other,'43');
  await controls.stageBaseWalletEnrollmentRehearsal(...failedDraft.args);
- await controls.claimWalletEnrollmentSigningRehearsal(approve(q2,failedDraft),trust);
+ const failedClaim=await controls.claimWalletEnrollmentSigningRehearsal(approve(q2,failedDraft),trust);
  const failedSubmission=await controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,failedDraft,{transactionHash:failedHash,
-  relayNonce:'43',submissionArchiveSha256:failedArchive}));
+  relayNonce:'43'},{approvalDigest:failedClaim.approvalDigest,completedAt:failedClaim.claimedAt}));
  const failedReport=(derive=(report:Record<string,unknown>)=>report)=>{
   const receipt={outerExecutionWei:'100',outerGasUsed:'50',outerEffectiveGasPriceWei:'2',outerL1Wei:'250',outerOperatorWei:'5',
    blockTimestamp:String(Math.ceil(Date.parse(q2.expiresAt)/1000)),blockHash:'0x'+'e'.repeat(64),blockNumber:'12',
@@ -332,12 +345,18 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  const abandoned=await draft(unsignedQuote,unsignedTarget,'44'),uncertain=await draft(claimedQuote,claimedTarget,'45');
  await controls.stageBaseWalletEnrollmentRehearsal(...abandoned.args);
  await controls.stageBaseWalletEnrollmentRehearsal(...uncertain.args);
- await controls.claimWalletEnrollmentSigningRehearsal(approve(claimedQuote,uncertain,{expiresAt:deadline-100}),trust);
+ const uncertainClaim=await controls.claimWalletEnrollmentSigningRehearsal(approve(claimedQuote,uncertain,{expiresAt:deadline-100}),trust);
  await assert.rejects(controls.expireUnsignedWalletEnrollmentRehearsal(unsignedQuote.transactionId),/has not expired/);
  await assert.rejects(pool.query('DELETE FROM orio_gas.local_base_relayer_nonce_claims WHERE transaction_id=$1',
   [unsignedQuote.transactionId]),/immutable without an expired unsigned enrollment refund/);
  await setTimeout(Math.max(0,deadline-Date.now()+25));
  await assert.rejects(controls.expireUnsignedWalletEnrollmentRehearsal(claimedQuote.transactionId),/may have been signed/);
+ await assert.rejects(controls.readWalletEnrollmentArchiveRehearsal(claimedQuote.transactionId),/archive was not retained/);
+ const lateBinding=await controls.bindBaseWalletEnrollmentRehearsal(...report(claimedQuote,claimedTarget,uncertain,
+  {relayNonce:'45',transactionHash:'0x'+'7'.repeat(64)},
+  {approvalDigest:uncertainClaim.approvalDigest,completedAt:uncertainClaim.claimedAt}));
+ assert.equal((await controls.readWalletEnrollmentArchiveRehearsal(claimedQuote.transactionId)).executionRef,lateBinding.executionRef);
+ assert.equal(lateBinding.broadcastAuthorized,false);
  const beforeExpiry=(await ledger.verify()).head;
  await pool.query(`CREATE FUNCTION public.reject_enrollment_nonce_release() RETURNS trigger LANGUAGE plpgsql AS $$
    BEGIN RAISE EXCEPTION 'tested nonce release failure'; END $$;

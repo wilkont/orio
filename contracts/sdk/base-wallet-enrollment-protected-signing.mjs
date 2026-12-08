@@ -10,14 +10,15 @@ import {verifySignedBaseWalletEnrollmentSubmission} from './base-wallet-enrollme
 const sha=data=>createHash('sha256').update(data).digest('hex');
 
 /** Rehearsal only. Requires injected fixture adapters and has no network signing or broadcast entry point. */
-export async function rehearseProtectedWalletEnrollmentSigning(input,{clock=Date.now,claim,createFixtureKmsClient}){
- if(typeof claim!=='function'||typeof createFixtureKmsClient!=='function')throw Error('Wallet enrollment signing rehearsal requires fixture adapters');
+export async function rehearseProtectedWalletEnrollmentSigning(input,{clock=Date.now,claim,retainSubmission,createFixtureKmsClient}){
+ if(typeof claim!=='function'||typeof retainSubmission!=='function'||typeof createFixtureKmsClient!=='function')
+  throw Error('Wallet enrollment signing rehearsal requires fixture adapters');
  if(!Buffer.isBuffer(input.draftBytes)||!input.draftBytes.length||input.draftBytes.length>16_384||
   sha(input.draftBytes)!==input.expectedDraftDigest)throw Error('Untrusted wallet enrollment signing draft');
  const draftBytes=Buffer.from(input.draftBytes),options={...input.preparation,quote:structuredClone(input.preparation.quote)};
  const approval=structuredClone(input.approval),staged=structuredClone(input.staged),expectedDraftDigest=input.expectedDraftDigest;
  const trust={...input.trust,publicKeyPem:Buffer.from(input.trust.publicKeyPem)};
- let client;
+ let client,archiveBytes;
  try{
   const stored=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(draftBytes));
   const {status,nonceLocked,persistedForSigning,signed,submitted,financialExecutionEnabled,preparationDigest,...draft}=stored;
@@ -71,17 +72,25 @@ export async function rehearseProtectedWalletEnrollmentSigning(input,{clock=Date
    const transaction=Transaction.from(stored.unsignedType2);
    transaction.signature=signature;
    const now=new Date(completedAt).toISOString();
-   const archiveBytes=Buffer.from(JSON.stringify({schemaVersion:1,intent:stored.intent,quote:options.quote,
+   archiveBytes=Buffer.from(JSON.stringify({schemaVersion:1,intent:stored.intent,quote:options.quote,
     signature:options.signature,signedTransaction:transaction.serialized,authorizationDigest:stored.authorizationDigest,
     consentVerifiedAt:new Date(started).toISOString()}));
    const archiveSha256=sha(archiveBytes);
    const binding=verifySignedBaseWalletEnrollmentSubmission({archiveBytes,expectedArchiveDigest:archiveSha256,
     draftBytes,expectedDraftDigest,staged,now});
-   return {status:'PROTECTED_WALLET_ENROLLMENT_SIGNATURE_REHEARSED',approvalDigest,archiveBytes,archiveSha256,binding,
+   const reportBytes=Buffer.from(JSON.stringify(binding));
+   const retained=await retainSubmission(reportBytes,sha(reportBytes),{approvalDigest,completedAt:now,archiveBytes});
+   if(retained?.status!=='LOCAL_BASE_WALLET_ENROLLMENT_SUBMISSION_BOUND'||retained.transactionId!==staged.transactionId||
+    retained.approvalDigest!==approvalDigest||retained.archiveSha256!==archiveSha256||retained.bindingDigest!==binding.bindingDigest||
+    retained.executionRef!=='eip155:8453:tx:'+binding.transactionHash||
+    [retained.broadcastAuthorized,retained.submitted,retained.financialExecutionEnabled].some(value=>value!==false))
+    throw Error('Signed wallet enrollment archive retention was not confirmed');
+   return {status:'PROTECTED_WALLET_ENROLLMENT_SIGNATURE_REHEARSED',approvalDigest,archiveSha256,binding,
     broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
   }catch{throw Error('Wallet enrollment signing claim consumed; reconcile the signature before continuing');}
  }finally{
   draftBytes.fill(0);
+  archiveBytes?.fill(0);
   client?.destroy?.();
  }
 }

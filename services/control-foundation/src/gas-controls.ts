@@ -1124,8 +1124,10 @@ export class GasControls {
     });
   }
 
-  /** Bind an independently verified signed enrollment report to a single already staged, prepaid attempt. */
-  async bindBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedReportDigest:string){
+  /** Retain the exact private signed archive and its independently verified binding in one transaction. */
+  async bindBaseWalletEnrollmentRehearsal(bytes:Buffer,expectedReportDigest:string,completion:{
+    approvalDigest:string;completedAt:string;archiveBytes:Buffer;
+  }){
     const db=this.walletEnrollmentDatabase();
     const digest=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value)&&BigInt('0x'+value)!==0n;
     const address=(value:unknown):value is string=>typeof value==='string'&&/^0x[a-f0-9]{40}(?![\s\S])/.test(value)&&BigInt(value)!==0n;
@@ -1146,6 +1148,12 @@ export class GasControls {
       typeof signingDigest!=='string'||!signingDigest.startsWith('0x')||!digest(signingDigest.slice(2))||
       typeof validUntil!=='string'||!/^[1-9][0-9]{0,14}(?![\s\S])/.test(validUntil)||BigInt(validUntil)>=1n<<48n)
       throw Error('Invalid exact wallet enrollment submission binding');
+    const {approvalDigest,completedAt,archiveBytes}=completion;
+    const signedAt=Date.parse(completedAt);
+    if(!digest(approvalDigest)||!Number.isSafeInteger(signedAt)||new Date(signedAt).toISOString()!==completedAt||
+      !Buffer.isBuffer(archiveBytes)||!archiveBytes.length||archiveBytes.length>32_768||
+      createHash('sha256').update(archiveBytes).digest('hex')!==submissionArchiveSha256)
+      throw Error('Wallet enrollment completion lacks the exact signed archive');
     const executionRef='eip155:8453:tx:'+transactionHash,operationId='create-base-wallet';
     return this.transaction(async client=>{
       const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
@@ -1162,29 +1170,55 @@ export class GasControls {
       if(draft?.relay_nonce!==relayNonce||draft.relayer!==relayer||draft.draft_sha256!==draftSha256||
         draft.preparation_digest!==preparationDigest||draft.signing_digest!==signingDigest)
         throw Error('Enrollment submission lacks the exact staged signing draft');
-      const claim=(await client.query(`SELECT signing_digest FROM orio_gas.local_wallet_enrollment_signing_claims
+      const claim=(await client.query(`SELECT signing_digest,approval_digest,claimed_at,expires_at FROM orio_gas.local_wallet_enrollment_signing_claims
         WHERE transaction_id=$1`,[transactionId])).rows[0];
-      if(claim?.signing_digest!==signingDigest)throw Error('Enrollment submission lacks a consumed signing claim');
-      const previous=(await client.query(`SELECT execution_ref,relayer,relay_nonce::text,archive_sha256,report_sha256,binding_digest
+      if(claim?.signing_digest!==signingDigest||claim.approval_digest!==approvalDigest)
+        throw Error('Enrollment submission lacks the exact consumed signing claim');
+      if(signedAt<claim.claimed_at.getTime()||signedAt>=claim.expires_at.getTime())
+        throw Error('Wallet enrollment signature is outside the signing claim window');
+      const previous=(await client.query(`SELECT execution_ref,relayer,relay_nonce::text,completed_at,archive_sha256,report_sha256,binding_digest
         FROM orio_gas.local_wallet_enrollment_submissions WHERE transaction_id=$1`,[transactionId])).rows[0];
       if(previous){
         if(previous.execution_ref!==executionRef||previous.relayer!==relayer||previous.relay_nonce!==relayNonce||
-           previous.archive_sha256!==submissionArchiveSha256||previous.report_sha256!==expectedReportDigest||previous.binding_digest!==bindingDigest)
+           previous.completed_at.getTime()!==signedAt||previous.archive_sha256!==submissionArchiveSha256||
+           previous.report_sha256!==expectedReportDigest||previous.binding_digest!==bindingDigest)
           throw Error('Conflicting immutable wallet enrollment submission');
       }else{
         if(await this.closure(client,transactionId))throw Error('Gas reservation is closed');
         const now=await this.now(client);
-        validateGasQuote(quote,now);
-        if(BigInt(Date.parse(now))>=BigInt(validUntil)*1000n)throw Error('Wallet enrollment quote is expired');
-        const draftAge=Date.parse(now)-draft.observed_at.getTime();
+        if(signedAt>Date.parse(now))throw Error('Wallet enrollment signature completion is in the future');
+        validateGasQuote(quote,completedAt);
+        if(BigInt(signedAt)>=BigInt(validUntil)*1000n)throw Error('Wallet enrollment quote expired before signing');
+        const draftAge=signedAt-draft.observed_at.getTime();
         if(draftAge<0||draftAge>60_000)throw Error('Wallet enrollment signing draft is stale');
         await client.query('INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES($1,$2,$3)',
           [transactionId,operationId,executionRef]);
-        await client.query('INSERT INTO orio_gas.local_wallet_enrollment_submissions VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
-          [transactionId,operationId,executionRef,relayer,relayNonce,submissionArchiveSha256,expectedReportDigest,bindingDigest]);
+        await client.query(`INSERT INTO orio_gas.local_wallet_enrollment_submissions
+          (transaction_id,operation_id,execution_ref,relayer,relay_nonce,approval_digest,completed_at,archive_sha256,archive_bytes,report_sha256,binding_digest)
+          VALUES($1,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9,$10,$11)`,[transactionId,operationId,executionRef,relayer,
+          relayNonce,approvalDigest,completedAt,submissionArchiveSha256,archiveBytes,expectedReportDigest,bindingDigest]);
       }
-      return {status:'LOCAL_BASE_WALLET_ENROLLMENT_SUBMISSION_BOUND' as const,transactionId,executionRef,bindingDigest,
+      return {status:'LOCAL_BASE_WALLET_ENROLLMENT_SUBMISSION_BOUND' as const,transactionId,executionRef,bindingDigest,approvalDigest,
+        archiveSha256:submissionArchiveSha256,
         broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Recover a retained private archive after an ambiguous broker response. No broadcast authority is returned. */
+  async readWalletEnrollmentArchiveRehearsal(transactionId:string){
+    const db=this.walletEnrollmentDatabase();
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected wallet enrollment archive identity');
+      await this.locked(client,transactionId);
+      const row=(await client.query(`SELECT execution_ref,approval_digest,archive_sha256,archive_bytes,binding_digest
+        FROM orio_gas.local_wallet_enrollment_submissions WHERE transaction_id=$1`,[transactionId])).rows[0];
+      if(!row)throw Error('Wallet enrollment archive was not retained');
+      if(createHash('sha256').update(row.archive_bytes).digest('hex')!==row.archive_sha256)
+        throw Error('Retained wallet enrollment archive failed its checksum');
+      return {transactionId,executionRef:row.execution_ref as string,approvalDigest:row.approval_digest as string,
+        expectedArchiveDigest:row.archive_sha256 as string,archiveBytes:row.archive_bytes as Buffer,bindingDigest:row.binding_digest as string,
+        broadcastAuthorized:false,financialExecutionEnabled:false};
     });
   }
 

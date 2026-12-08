@@ -27,17 +27,23 @@ CREATE TABLE orio_gas.local_wallet_enrollment_signing_claims (
  key_arn text NOT NULL,
  package_sha256 text NOT NULL CHECK (package_sha256 ~ '^[a-f0-9]{64}$'),
  claimed_at timestamptz NOT NULL,
- expires_at timestamptz NOT NULL CHECK (expires_at > claimed_at)
+ expires_at timestamptz NOT NULL CHECK (expires_at > claimed_at),
+ UNIQUE (transaction_id,approval_digest)
 );
 CREATE TABLE orio_gas.local_wallet_enrollment_submissions (
- transaction_id text PRIMARY KEY REFERENCES orio_gas.local_wallet_enrollment_signing_claims,
+ transaction_id text PRIMARY KEY,
  operation_id text NOT NULL CHECK (operation_id = 'create-base-wallet'),
  execution_ref text NOT NULL UNIQUE REFERENCES orio_gas.submissions(execution_ref),
  relayer text NOT NULL,
  relay_nonce bigint NOT NULL,
+ approval_digest text NOT NULL CHECK (approval_digest ~ '^[a-f0-9]{64}$'),
+ completed_at timestamptz NOT NULL,
  archive_sha256 text NOT NULL CHECK (archive_sha256 ~ '^[a-f0-9]{64}$'),
+ archive_bytes bytea NOT NULL CHECK (octet_length(archive_bytes) BETWEEN 1 AND 32768
+  AND encode(sha256(archive_bytes),'hex') = archive_sha256),
  report_sha256 text NOT NULL CHECK (report_sha256 ~ '^[a-f0-9]{64}$'),
  binding_digest text NOT NULL CHECK (binding_digest ~ '^[a-f0-9]{64}$'),
+ FOREIGN KEY (transaction_id,approval_digest) REFERENCES orio_gas.local_wallet_enrollment_signing_claims(transaction_id,approval_digest),
  FOREIGN KEY (transaction_id,operation_id) REFERENCES orio_gas.submissions(transaction_id,operation_id),
  FOREIGN KEY (relayer,relay_nonce) REFERENCES orio_gas.local_base_relayer_nonce_claims(relayer,nonce)
 );

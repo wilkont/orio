@@ -302,7 +302,18 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
    if(failure)throw Error('fixture uncertain response');
   });
  };
- const broker={clock,claim,createFixtureKmsClient:fixture()};
+ let retainedArchive;
+ const retainSubmission=async (reportBytes,expectedReportDigest,completion)=>{
+  assert.equal(sha(reportBytes),expectedReportDigest);
+  assert.deepEqual(JSON.parse(String(reportBytes)),binding);
+  assert.equal(completion.approvalDigest,consumed.approvalDigest);
+  assert.equal(completion.completedAt,enrollmentNow(0));
+  retainedArchive=Buffer.from(completion.archiveBytes);
+  return {status:'LOCAL_BASE_WALLET_ENROLLMENT_SUBMISSION_BOUND',transactionId:binding.transactionId,
+   approvalDigest:completion.approvalDigest,archiveSha256:sha(retainedArchive),bindingDigest:binding.bindingDigest,
+   executionRef:'eip155:8453:tx:'+binding.transactionHash,broadcastAuthorized:false,submitted:false,financialExecutionEnabled:false};
+ };
+ const broker={clock,claim,retainSubmission,createFixtureKmsClient:fixture()};
  await assert.rejects(rehearseProtectedWalletEnrollmentSigning({...brokerInput,preparation:{...draftInput,
   second:enrollmentSource(enrollmentInput.second,'nonce')}},broker),/funding or nonce/);
  assert.equal(claimed,false);
@@ -311,12 +322,22 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
  assert.equal(rehearsal.broadcastAuthorized,false);
  assert.deepEqual(rehearsal.binding,binding);
  assert.equal(rehearsal.archiveSha256,archivedCreation.expectedArchiveDigest);
+ assert.deepEqual(retainedArchive,creationArchive);
+ assert.equal(Object.hasOwn(rehearsal,'archiveBytes'),false);
  await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,broker),/already consumed/);
  assert.equal(signingRequests,1);
  claimed=false;
  await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,{...broker,createFixtureKmsClient:fixture(true)}),/reconcile the signature/);
  await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,broker),/already consumed/);
  assert.equal(signingRequests,2);
+ claimed=false;
+ await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,{...broker,retainSubmission:async (...args)=>{
+  await retainSubmission(...args);
+  throw Error('fixture response lost after archive commit');
+ }}),/reconcile the signature/);
+ assert.deepEqual(retainedArchive,creationArchive);
+ await assert.rejects(rehearseProtectedWalletEnrollmentSigning(brokerInput,broker),/already consumed/);
+ assert.equal(signingRequests,3);
 
  const creationBlock=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const expiredFork=await f.vm.shallowCopy();
