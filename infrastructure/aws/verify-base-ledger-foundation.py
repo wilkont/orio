@@ -1,6 +1,7 @@
 """Read only the paused Base ledger foundation's AWS metadata."""
 import argparse
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import re
 import subprocess
@@ -11,6 +12,16 @@ REGION = "us-east-1"
 DATABASE = "orio-base-ledger-prod"
 STACK = "orio-base-ledger-production-foundation"
 LIFECYCLE_COMPLETE = {"CREATE_COMPLETE", "UPDATE_COMPLETE"}
+CF_PREFIX = f"arn:aws:cloudformation:{REGION}:{ACCOUNT}"
+UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+RESOURCE_TYPES = {
+    "Network": "AWS::EC2::VPC", "DatabaseSecurity": "AWS::EC2::SecurityGroup",
+    "DataRoutes": "AWS::EC2::RouteTable", "ComputeRoutes": "AWS::EC2::RouteTable",
+    **{name: "AWS::EC2::Subnet" for name in ("DataA", "DataB", "ComputeA", "ComputeB")},
+    **{name + "Routes": "AWS::EC2::SubnetRouteTableAssociation" for name in ("DataA", "DataB", "ComputeA", "ComputeB")},
+    "Database": "AWS::RDS::DBInstance", "DatabaseSubnets": "AWS::RDS::DBSubnetGroup",
+    "DatabaseParameters": "AWS::RDS::DBParameterGroup",
+}
 
 
 def require(condition, reason):
@@ -26,6 +37,55 @@ def aws_read(service, operation, *args):
     return json.loads(result.stdout)
 
 
+def verify_foundation_change_set(stack_arn, change_set_arn, template_sha256, postgres_version, aws=aws_read):
+    require(re.fullmatch(rf"{CF_PREFIX}:stack/{STACK}/{UUID}", stack_arn)
+            and re.fullmatch(rf"{CF_PREFIX}:changeSet/[A-Za-z][A-Za-z0-9-]{{0,127}}/{UUID}", change_set_arn),
+            "Expected the exact foundation stack and change-set ARNs")
+    require(re.fullmatch(r"[a-f0-9]{64}", template_sha256) and re.fullmatch(r"17\.[0-9]+", postgres_version),
+            "Expected independently reviewed template SHA-256 and PostgreSQL minor version")
+    require(aws("sts", "get-caller-identity")["Account"] == ACCOUNT, "Unexpected AWS account")
+    stacks = aws("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
+    require(len(stacks) == 1 and stacks[0]["StackId"] == stack_arn and stacks[0]["StackName"] == STACK
+            and stacks[0]["StackStatus"] == "REVIEW_IN_PROGRESS" and not stacks[0].get("ParentId"),
+            "Expected a new, unexecuted foundation stack")
+    scope = ("--stack-name", stack_arn, "--change-set-name", change_set_arn)
+    plan = aws("cloudformation", "describe-change-set", *scope, "--no-paginate")
+    require(plan["StackId"] == stack_arn and plan["StackName"] == STACK and plan["ChangeSetId"] == change_set_arn
+            and plan["Status"] == "CREATE_COMPLETE" and plan["ExecutionStatus"] == "AVAILABLE"
+            and not any(plan.get(field) for field in ("NextToken", "IncludeNestedStacks", "ParentChangeSetId", "RootChangeSetId",
+                                                      "Capabilities", "NotificationARNs", "ImportExistingResources", "DeploymentMode"))
+            and plan.get("OnStackFailure", "ROLLBACK") == "ROLLBACK", "Change set is incomplete, executed or outside the approved scope")
+    parameters = plan["Parameters"]
+    require(len(parameters) == 1 and parameters[0]["ParameterKey"] == "PostgresMinorVersion"
+            and parameters[0]["ParameterValue"] == postgres_version and not parameters[0].get("UsePreviousValue")
+            and not parameters[0].get("ResolvedValue"), "Unexpected foundation parameter")
+    resources = {}
+    for change in plan["Changes"]:
+        resource = change["ResourceChange"]
+        name = resource["LogicalResourceId"]
+        require(change["Type"] == "Resource" and resource["Action"] == "Add" and name not in resources
+                and not resource.get("PhysicalResourceId") and resource.get("Replacement") in (None, "False"),
+                "Change set contains a non-addition, a duplicate or a replacement")
+        resources[name] = resource["ResourceType"]
+    require(resources == RESOURCE_TYPES, "Change set resources differ from the approved foundation")
+    body = aws("cloudformation", "get-template", *scope, "--template-stage", "Original")["TemplateBody"]
+    require(isinstance(body, str) and sha256(body.encode("utf-8")).hexdigest() == template_sha256,
+            "AWS original template does not match the approved bytes")
+    choices = aws("rds", "describe-orderable-db-instance-options", "--engine", "postgres", "--engine-version", postgres_version,
+                  "--db-instance-class", "db.t4g.medium", "--vpc")["OrderableDBInstanceOptions"]
+    require(any(option["Engine"] == "postgres" and option["EngineVersion"] == postgres_version
+                and option["DBInstanceClass"] == "db.t4g.medium" and option["StorageType"] == "gp3"
+                and all(option[field] is True for field in ("Vpc", "MultiAZCapable", "SupportsStorageEncryption",
+                                                            "SupportsIAMDatabaseAuthentication"))
+                and option["MinStorageSize"] <= 20 <= option["MaxStorageSize"]
+                and len({az["Name"] for az in option["AvailabilityZones"]}) >= 2 for option in choices),
+            "Exact PostgreSQL minor version is not orderable with the reviewed RDS requirements")
+    return {"status": "PRIVATE_BASE_LEDGER_CHANGE_SET_VERIFIED", "observedAt": datetime.now(timezone.utc).isoformat(),
+            "account": ACCOUNT, "region": REGION, "stackArn": stack_arn, "changeSetArn": change_set_arn,
+            "templateSha256": template_sha256, "postgresVersion": postgres_version, "resourceCount": len(resources),
+            "deploymentExecuted": False, "financialExecutionEnabled": False}
+
+
 def verify_foundation(stack_arn, aws=aws_read):
     require(re.fullmatch(rf"arn:aws:cloudformation:{REGION}:{ACCOUNT}:stack/{STACK}/[0-9a-f-]{{36}}", stack_arn),
             "Expected the exact production ledger foundation stack ARN")
@@ -36,17 +96,9 @@ def verify_foundation(stack_arn, aws=aws_read):
             and stacks[0]["StackStatus"] in LIFECYCLE_COMPLETE, "Exact foundation stack is unavailable")
     rows = aws("cloudformation", "list-stack-resources", "--stack-name", stack_arn)["StackResourceSummaries"]
     resources = {item["LogicalResourceId"]: item for item in rows}
-    expected_kinds = {
-        "Network": "VPC", "DataA": "Subnet", "DataB": "Subnet", "ComputeA": "Subnet", "ComputeB": "Subnet",
-        "DataRoutes": "RouteTable", "ComputeRoutes": "RouteTable", "DatabaseSecurity": "SecurityGroup",
-        **{name + "Routes": "SubnetRouteTableAssociation" for name in ("DataA", "DataB", "ComputeA", "ComputeB")},
-    }
-    expected_kinds = {name: "AWS::EC2::" + kind for name, kind in expected_kinds.items()}
-    expected_kinds.update(Database="AWS::RDS::DBInstance", DatabaseSubnets="AWS::RDS::DBSubnetGroup",
-                          DatabaseParameters="AWS::RDS::DBParameterGroup")
-    require(len(rows) == len(resources) and resources.keys() == expected_kinds.keys()
+    require(len(rows) == len(resources) and resources.keys() == RESOURCE_TYPES.keys()
             and all(resources[name]["ResourceType"] == kind and resources[name]["ResourceStatus"] in LIFECYCLE_COMPLETE
-                    for name, kind in expected_kinds.items()), "Foundation has unexpected or incomplete resources")
+                    for name, kind in RESOURCE_TYPES.items()), "Foundation has unexpected or incomplete resources")
     ids = {name: item["PhysicalResourceId"] for name, item in resources.items()}
     require(ids["Database"] == DATABASE, "Database identity differs from the production foundation")
     vpc = ids["Network"]
@@ -126,9 +178,13 @@ def verify_foundation(stack_arn, aws=aws_read):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stack_arn")
+    parser.add_argument("--review-change-set", nargs=3, metavar=("ARN", "TEMPLATE_SHA256", "POSTGRES_MINOR"),
+                        help="Verify an available, unexecuted foundation change set")
     args = parser.parse_args()
     try:
-        print(json.dumps(verify_foundation(args.stack_arn)))
+        result = (verify_foundation_change_set(args.stack_arn, *args.review_change_set)
+                  if args.review_change_set else verify_foundation(args.stack_arn))
+        print(json.dumps(result))
     except ValueError as exc:
         parser.exit(1, f"Foundation not verified. {exc}\n")
     except (KeyError, TypeError, OSError, subprocess.SubprocessError):

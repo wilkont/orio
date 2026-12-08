@@ -1,4 +1,5 @@
 import importlib.util
+from hashlib import sha256
 from pathlib import Path
 import unittest
 
@@ -9,6 +10,31 @@ SPEC.loader.exec_module(FOUNDATION)
 ACCOUNT = FOUNDATION.ACCOUNT
 STACK = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{FOUNDATION.STACK}/a30d8b27-925e-41de-92be-8dbffd21c891"
 DATABASE = FOUNDATION.DATABASE
+CHANGE_SET = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:changeSet/orio-ledger-review/4c800e95-c96a-4d27-a179-826c226786da"
+TEMPLATE = Path(__file__).with_name("base-ledger-production-foundation.yaml").read_bytes()
+
+
+def preview_fixture():
+    resource_types = {row["LogicalResourceId"]: row["ResourceType"] for row in
+                      aws_fixture()[("cloudformation", "list-stack-resources")]["StackResourceSummaries"]}
+    return {
+        ("sts", "get-caller-identity"): {"Account": ACCOUNT},
+        ("cloudformation", "describe-stacks"): {"Stacks": [{"StackId": STACK, "StackName": FOUNDATION.STACK,
+                                                             "StackStatus": "REVIEW_IN_PROGRESS"}]},
+        ("cloudformation", "describe-change-set"): {
+            "ChangeSetId": CHANGE_SET, "StackId": STACK, "StackName": FOUNDATION.STACK,
+            "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE", "OnStackFailure": "ROLLBACK",
+            "Parameters": [{"ParameterKey": "PostgresMinorVersion", "ParameterValue": "17.5"}],
+            "Changes": [{"Type": "Resource", "ResourceChange": {"Action": "Add", "LogicalResourceId": name,
+                                                                 "ResourceType": kind}} for name, kind in resource_types.items()],
+        },
+        ("cloudformation", "get-template"): {"TemplateBody": TEMPLATE.decode()},
+        ("rds", "describe-orderable-db-instance-options"): {"OrderableDBInstanceOptions": [
+            {"Engine": "postgres", "EngineVersion": "17.5", "DBInstanceClass": "db.t4g.medium", "StorageType": "gp3",
+             "Vpc": True, "MultiAZCapable": True, "SupportsStorageEncryption": True, "SupportsIAMDatabaseAuthentication": True,
+             "MinStorageSize": 20, "MaxStorageSize": 1000, "AvailabilityZones": [{"Name": "us-east-1a"}, {"Name": "us-east-1b"}]},
+        ]},
+    }
 
 
 def aws_fixture():
@@ -51,6 +77,40 @@ def aws_fixture():
 
 
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_review_checks_original_template_and_exact_aws_scope(self):
+        fixture = preview_fixture()
+
+        def aws(service, operation, *args):
+            if operation in ("describe-change-set", "get-template"):
+                self.assertEqual(args[:4], ("--stack-name", STACK, "--change-set-name", CHANGE_SET))
+                self.assertEqual(args[4:], ("--no-paginate",) if operation == "describe-change-set" else ("--template-stage", "Original"))
+            return fixture.pop((service, operation))
+
+        report = FOUNDATION.verify_foundation_change_set(STACK, CHANGE_SET, sha256(TEMPLATE).hexdigest(), "17.5", aws)
+        self.assertEqual(fixture, {})
+        self.assertEqual(report["resourceCount"], 15)
+        self.assertEqual(report["changeSetArn"], CHANGE_SET)
+        self.assertFalse(report["deploymentExecuted"] or report["financialExecutionEnabled"])
+
+    def test_review_rejects_unexpected_plans_and_rds_drift(self):
+        mutations = {
+            "different_stack": lambda f: f[("cloudformation", "describe-stacks")]["Stacks"][0].update(StackStatus="CREATE_COMPLETE"),
+            "executed": lambda f: f[("cloudformation", "describe-change-set")].update(ExecutionStatus="EXECUTE_COMPLETE"),
+            "paginated": lambda f: f[("cloudformation", "describe-change-set")].update(NextToken="more"),
+            "replacement": lambda f: f[("cloudformation", "describe-change-set")]["Changes"][0]["ResourceChange"].update(Action="Modify"),
+            "duplicate": lambda f: f[("cloudformation", "describe-change-set")]["Changes"].append(
+                f[("cloudformation", "describe-change-set")]["Changes"][0]),
+            "different_parameter": lambda f: f[("cloudformation", "describe-change-set")]["Parameters"][0].update(ParameterValue="17.6"),
+            "changed_template": lambda f: f[("cloudformation", "get-template")].update(TemplateBody=TEMPLATE.decode() + "\n"),
+            "rds_no_multi_az": lambda f: f[("rds", "describe-orderable-db-instance-options")]["OrderableDBInstanceOptions"][0].update(MultiAZCapable=False),
+        }
+        for name, mutate in mutations.items():
+            fixture = preview_fixture()
+            mutate(fixture)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                FOUNDATION.verify_foundation_change_set(STACK, CHANGE_SET, sha256(TEMPLATE).hexdigest(), "17.5",
+                                                        lambda service, operation, *args: fixture[(service, operation)])
+
     def test_readback_covers_only_paused_foundation(self):
         fixture = aws_fixture()
         report = FOUNDATION.verify_foundation(STACK, lambda service, operation, *args: fixture.pop((service, operation)))
