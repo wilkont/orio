@@ -11,7 +11,7 @@ const resource=/^db-[A-Z0-9]{8,64}(?![\s\S])/;
 const managedRdsSecret=/^arn:aws:secretsmanager:us-east-1:720232346199:secret:rds!db-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-[a-zA-Z0-9]{6}(?![\s\S])/;
 
 interface RestoreSnapshot {
- head:Checkpoint;accounts:string;postings:string;outbox:string;balancesDigest:string;
+ head:Checkpoint;accounts:string;postings:string;outbox:string;balancesDigest:string;outboxDigest:string;
 }
 
 export interface BaseLedgerRestoreBaseline {
@@ -37,16 +37,22 @@ export async function observeBaseLedgerRestoreSnapshot(client:PoolClient,expecte
  const journal=await ControlLedger.verifySnapshot(client,expected?.head);
  if(!journal.ok)throw Error('Restored journal integrity did not verify');
  const {rows}=await client.query<{
-  accounts:string;postings:string;outbox:string;balances_digest:string;
+  accounts:string;postings:string;outbox:string;balances_digest:string;outbox_digest:string;
  }>(`SELECT (SELECT count(*)::text FROM orio_ledger.accounts) AS accounts,
     (SELECT count(*)::text FROM orio_ledger.postings) AS postings,
     (SELECT count(*)::text FROM orio_ledger.outbox) AS outbox,
     (SELECT encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_array(id,asset,normal_side,allow_negative,units::text)
-       ORDER BY id COLLATE "C"),'[]'::jsonb)::text,'UTF8')),'hex') FROM orio_ledger.balances) AS balances_digest`);
+       ORDER BY id COLLATE "C"),'[]'::jsonb)::text,'UTF8')),'hex') FROM orio_ledger.balances) AS balances_digest,
+    (SELECT encode(sha256(convert_to(coalesce(jsonb_agg(jsonb_build_array(journal_sequence::text,attempts,token::text,
+       extract(epoch from leased_until)::text,extract(epoch from next_attempt_at)::text,
+       extract(epoch from delivered_at)::text,extract(epoch from dead_letter_at)::text)
+       ORDER BY journal_sequence),'[]'::jsonb)::text,'UTF8')),'hex') FROM orio_ledger.outbox) AS outbox_digest`);
  const totals=rows[0];
- if(!totals||![totals.accounts,totals.postings,totals.outbox].every(v=>count.test(v))||!hash.test(totals.balances_digest)||
-   totals.outbox!==journal.head.sequence)throw Error('Restored journal counts or balances are invalid');
- const snapshot={head:journal.head,accounts:totals.accounts,postings:totals.postings,outbox:totals.outbox,balancesDigest:totals.balances_digest};
+ if(!totals||![totals.accounts,totals.postings,totals.outbox].every(v=>count.test(v))||
+   ![totals.balances_digest,totals.outbox_digest].every(v=>hash.test(v))||
+   totals.outbox!==journal.head.sequence)throw Error('Restored journal counts or digests are invalid');
+ const snapshot={head:journal.head,accounts:totals.accounts,postings:totals.postings,outbox:totals.outbox,
+  balancesDigest:totals.balances_digest,outboxDigest:totals.outbox_digest};
  if(expected&&gasDigest(snapshot)!==gasDigest(expected))throw Error('Restored ledger differs from the exact checkpoint baseline');
  return snapshot;
 }
@@ -60,7 +66,7 @@ export function readBaseLedgerRestoreBaseline(bytes:Buffer,expectedDigest:string
  if(baseline?.status!=='BASE_LEDGER_CHECKPOINT_BASELINE_RECORDED'||baseline.sourceResourceId!==sourceResourceId||baseline.checkpointArn!==checkpointArn||
   typeof baseline.sourceCredentialArnSha256!=='string'||!hash.test(baseline.sourceCredentialArnSha256)||!s||!s.head||
   ![s.head.sequence,s.accounts,s.postings,s.outbox].every(v=>typeof v==='string'&&count.test(v))||
-  ![s.head.eventHash,s.balancesDigest].every(v=>typeof v==='string'&&hash.test(v))||s.outbox!==s.head.sequence)
+  ![s.head.eventHash,s.balancesDigest,s.outboxDigest].every(v=>typeof v==='string'&&hash.test(v))||s.outbox!==s.head.sequence)
   throw Error('Baseline identity or digest data does not match the reviewed checkpoint');
  return baseline;
 }
