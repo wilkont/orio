@@ -92,6 +92,7 @@ test('packages multiple authenticated updates without exposing report digests or
   });
   const first = sample(nowMs, -10, 'a');
   const sameReport = sample(nowMs + 1000, -10, 'a');
+  const differentReportAtSameTime = sample(nowMs + 1500, -10, 'c');
   const second = sample(nowMs + 2500, 2, 'b');
   const args = [manifest, digest, configuration.chainlinkFeedId] as const;
   const result = prepareSignedPriceDeliveryAttachment(...args, [first, sameReport, second]);
@@ -110,6 +111,10 @@ test('packages multiple authenticated updates without exposing report digests or
   assert.deepEqual(scope.feeds.map(feed => feed.guard), guards);
   assert.throws(() => prepareSignedPriceDeliveryAttachment(...args, [first, sameReport]), /two distinct updates/);
   assert.throws(() => prepareSignedPriceDeliveryAttachment(...args, [first, sample(nowMs + 2500, 2, 'a')]), /reused/);
+  assert.deepEqual(prepareSignedPriceDeliveryAttachment(...args, [first, differentReportAtSameTime, second]).sources,
+    result.sources);
+  assert.throws(() => prepareSignedPriceDeliveryAttachment(...args, [first, differentReportAtSameTime,
+    sample(nowMs + 2500, 2, 'c')]), /reused/);
   assert.throws(() => prepareSignedPriceDeliveryAttachment(...args, [first, sample(nowMs + 301000, 301, 'b')]), /consecutive/);
   assert.throws(() => prepareSignedPriceDeliveryAttachment(manifest, 'f'.repeat(64), configuration.chainlinkFeedId, [first, second]),
     /pinned Base contract set/);

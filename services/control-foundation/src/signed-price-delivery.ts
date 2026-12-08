@@ -148,7 +148,7 @@ export function prepareSignedPriceDeliveryAttachment(
     {product: 'CHAINLINK_DATA_STREAMS', feedId: chainlinkFeedId, guard: guards[1]!, sampleCount: 0, maximumObservedAgeSeconds: 0},
   ];
   const lastPublishedAt = [0, 0];
-  const seenDigests = [new Set<string>(), new Set<string>()];
+  const reportPublishedAt = sources.map(() => new Map<string, number>());
   let firstObservedAtMs = 0;
   let lastObservedAtMs = 0;
   for (const input of samples) {
@@ -163,7 +163,7 @@ export function prepareSignedPriceDeliveryAttachment(
       const source = chainObject(sample.sources[i]);
       const published = timestamp(source.publishedAt), age = Math.floor(observed / 1000) - published;
       const digests = source.reportDigests;
-      const previous = seenDigests[i]!;
+      const publicationTimes = reportPublishedAt[i]!;
       // Normal polling may repeat the current report. Score freshness on every
       // poll and count each genuinely updated provider observation once.
       if (source.product !== expected.product || source.feedId !== expected.feedId || age < 0 || age > maximumAgeSeconds ||
@@ -171,11 +171,13 @@ export function prepareSignedPriceDeliveryAttachment(
           (i === 1 && digests.length !== 1) || new Set(digests).size !== digests.length ||
           !digests.every(digest => typeof digest === 'string' && sha256Pattern.test(digest)))
         throw Error('Invalid or stale authenticated source sample');
-      if (published > lastPublishedAt[i]!) {
-        if (digests.some(digest => previous.has(digest))) throw Error('Provider report was reused with a newer observation time');
-        expected.sampleCount++;
-        for (const digest of digests) previous.add(digest);
+      for (const digest of digests) {
+        const firstPublication = publicationTimes.get(digest);
+        if (firstPublication !== undefined && firstPublication !== published)
+          throw Error('Provider report was reused with a newer observation time');
+        publicationTimes.set(digest, published);
       }
+      if (published > lastPublishedAt[i]!) expected.sampleCount++;
       lastPublishedAt[i] = published;
       expected.maximumObservedAgeSeconds = Math.max(expected.maximumObservedAgeSeconds, age);
     }
