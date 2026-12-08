@@ -13,14 +13,12 @@ import { baseAccountAuthorizationHash } from '../sdk/base-wallet-signed-operatio
 
 const [report, mode, version] = process.argv.slice(2);
 assert(process.argv.length <= 5 && report?.endsWith('.json') && (mode === undefined ||
-  ['--isolated-submit', '--anvil-admission-check'].includes(mode)) && (version === undefined || version === '--alto-v1.2.8'),
+  ['--isolated-submit', '--anvil-admission-check'].includes(mode)) && (version === undefined ||
+  ['--alto-v1.2.8', '--alto-trace-candidate'].includes(version)),
   'Supply a new local JSON report path and an optional isolated mode and pinned image selection');
 const localSubmission = mode !== undefined;
 const anvilImage = 'ghcr.io/foundry-rs/foundry@sha256:8347b728d5d393dac1c018691b36f506d23b9dcd78341d40ea0fcb11c3a19cdd';
 const gethImage = 'ethereum/client-go@sha256:5015dcab74ec5c9ef6584ada930ea353264a1c4e72383f256802e3178e10918c';
-const altoImage = version === '--alto-v1.2.8'
-  ? 'ghcr.io/pimlicolabs/alto@sha256:f2661042aadefc6a4fc9c5826a14404f574c7ef2de76bdf83fe6a0829137b3c5'
-  : 'ghcr.io/pimlicolabs/alto@sha256:4c53ad1eb0dca773d1f7ec5bff6de4bf251c679aa1d97ae73ce43d14f53f06ad';
 const point = '0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const network = `orio-alto-${randomUUID()}`;
 const containers = [];
@@ -32,6 +30,16 @@ const docker = (args, input) => {
     throw Error(`Docker ${args[0]} failed during isolated qualification`);
   }
 };
+function resolveAltoImage() {
+  if (version === '--alto-v1.2.8') return 'ghcr.io/pimlicolabs/alto@sha256:f2661042aadefc6a4fc9c5826a14404f574c7ef2de76bdf83fe6a0829137b3c5';
+  if (version !== '--alto-trace-candidate') return 'ghcr.io/pimlicolabs/alto@sha256:4c53ad1eb0dca773d1f7ec5bff6de4bf251c679aa1d97ae73ce43d14f53f06ad';
+  assert.equal(mode, '--isolated-submit');
+  const [image] = JSON.parse(docker(['image', 'inspect', 'orio-alto-trace-qualification:v1.2.8']));
+  assert.equal(image.Config.Labels['org.orio.alto.scope'], 'local-trace-qualification');
+  assert.match(image.Id, /^sha256:[a-f0-9]{64}$/);
+  return image.Id;
+}
+const altoImage = resolveAltoImage();
 function runContainer(args) {
   const container = docker(['run', '-d', '--rm', '--network', network, '--cap-drop', 'ALL', ...args]);
   assert.match(container, /^[a-f0-9]{64}$/);
@@ -251,6 +259,12 @@ try {
       return { remaining, actualGasCost, transactionHash: operations[0].transactionHash, matchingReservationEvents: charges.length };
     };
     const signedParams = [{ ...wire, signature: operation.signature }, point];
+    if (version === '--alto-trace-candidate') {
+      const invalid = await rpc(bundlerUrl, 'eth_sendUserOperation', [wire, point]);
+      assert(invalid.error, 'Expected the safe validator to reject the invalid account signature');
+      assert.equal(await paymaster.usedReservations(permit.reservationId), false);
+      evidence.invalidSignatureRejectedByBundler = { code: invalid.error.code, message: invalid.error.message };
+    }
     const submitted = await rpc(bundlerUrl, 'eth_sendUserOperation', signedParams);
     evidence.onlyPlaceholderSignatureSentToBundler = false;
     if (submitted.error) {
@@ -258,6 +272,11 @@ try {
       assert.equal(await paymaster.usedReservations(permit.reservationId), false);
       evidence.status = 'LOCAL_ALTO_ADMISSION_REJECTED';
       evidence.admissionRejection = { code: submitted.error.code, message: submitted.error.message };
+      const checkedAddress = /un-deployed contract address (0x[0-9a-f]{40})/i.exec(submitted.error.message ?? '')?.[1]?.toLowerCase();
+      if (checkedAddress) {
+        if (checkedAddress === owner.address.toLowerCase()) evidence.admissionRejection.addressRole = 'WALLET_OWNER';
+        else if (checkedAddress === treasury.address.toLowerCase()) evidence.admissionRejection.addressRole = 'TREASURY_SIGNER';
+      }
       if (mode === '--isolated-submit') {
         // Execute the same synthetic operation directly to isolate EntryPoint
         // and paymaster behavior from the bundler's rejected submission.

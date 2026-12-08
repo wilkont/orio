@@ -1,0 +1,4 @@
+FROM ghcr.io/pimlicolabs/alto@sha256:f2661042aadefc6a4fc9c5826a14404f574c7ef2de76bdf83fe6a0829137b3c5
+LABEL org.orio.alto.scope="local-trace-qualification"
+COPY scripts/patch-local-alto-trace.mjs /tmp/patch-local-alto-trace.mjs
+RUN node /tmp/patch-local-alto-trace.mjs
