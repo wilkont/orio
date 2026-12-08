@@ -1,11 +1,55 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { baseLedgerRolePolicy } from '../src/base-ledger-policy.ts';
 import { createBaseLedgerWriterHandler } from '../src/base-ledger-writer-runtime.ts';
 import { HttpsBaseLedgerWriterReader } from '../src/chain-rpc.ts';
 
 const versionArn = 'arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod:4';
 const action = { action: 'import-finalized-base-step' };
 const context = { invokedFunctionArn: versionArn, getRemainingTimeInMillis: () => 120_000 };
+
+test('AWS writer is paused and only reaches the bound database and private RPC interfaces', async () => {
+  const path = new URL('../../../infrastructure/aws/base-ledger-writer.json', import.meta.url);
+  const { Resources: resources, Rules: rules } = JSON.parse(await readFile(path, 'utf8'));
+  assert.deepEqual(Object.keys(resources).sort(), ['DatabaseIngress', 'Logs', 'PrimaryRpcEndpoint', 'Role',
+    'RpcEndpointGroup', 'RpcEndpointIngress', 'SecondaryRpcEndpoint', 'Version', 'WorkerGroup', 'Writer']);
+  assert(Object.values(resources).every(resource => (resource as { Condition: string }).Condition === 'Target'));
+  const reviewed = baseLedgerRolePolicy('writer', 'db-ABCDEFGHIJK');
+  const role = resources.Role.Properties;
+  const [policy] = role.Policies;
+  assert.equal(role.Policies.length, 1);
+  assert.equal(role.RoleName, reviewed.roleArn.split('/').at(-1));
+  assert.deepEqual(role.AssumeRolePolicyDocument, reviewed.trust);
+  assert.equal(policy.PolicyName, 'OrioBaseLedgerExactRuntime');
+  assert.equal(policy.PolicyDocument.Statement[0].Resource['Fn::Sub'],
+    reviewed.dbUserArn.replace('db-ABCDEFGHIJK', '${DatabaseResourceId}'));
+  policy.PolicyDocument.Statement[0].Resource = reviewed.dbUserArn;
+  assert.deepEqual(policy.PolicyDocument, reviewed.permissions);
+
+  const writer = resources.Writer.Properties;
+  assert.equal(writer.FunctionName, reviewed.functionArn.split(':').at(-1));
+  assert.equal(writer.ReservedConcurrentExecutions, 0);
+  assert.equal(writer.Environment.Variables.ORIO_LEDGER_MODE, 'BASE_LEDGER_PAUSED');
+  assert.deepEqual(writer.Environment.Variables.ORIO_LEDGER_INSTALL_AUTHORIZATION_ID, { Ref: 'AuthorizationId' });
+  assert.deepEqual(writer.VpcConfig, { SubnetIds: { Ref: 'PrivateComputeSubnets' }, SecurityGroupIds: [{ Ref: 'WorkerGroup' }] });
+  assert.deepEqual(writer.Code, { S3Bucket: { Ref: 'ArtifactBucket' }, S3ObjectVersion: { Ref: 'ArtifactVersion' },
+    S3Key: { 'Fn::Sub': 'base-ledger-writer/${ArtifactSha256}.zip' } });
+  assert.deepEqual(resources.Version.Properties.CodeSha256, { Ref: 'CodeSha256' });
+  assert.deepEqual(resources.WorkerGroup.Properties.SecurityGroupEgress, [
+    { IpProtocol: 'tcp', FromPort: 5432, ToPort: 5432, DestinationSecurityGroupId: { Ref: 'DatabaseGroup' } },
+    { IpProtocol: 'tcp', FromPort: 443, ToPort: 443, DestinationSecurityGroupId: { Ref: 'RpcEndpointGroup' } },
+  ]);
+  for (const [group, port] of [['Database', 5432], ['RpcEndpoint', 443]] as const)
+    assert.deepEqual(resources[`${group}Ingress`].Properties, { GroupId: { Ref: `${group}Group` },
+      SourceSecurityGroupId: { Ref: 'WorkerGroup' }, IpProtocol: 'tcp', FromPort: port, ToPort: port });
+  for (const endpoint of ['Primary', 'Secondary'])
+    assert.deepEqual(resources[`${endpoint}RpcEndpoint`].Properties, { VpcEndpointType: 'Interface', VpcId: { Ref: 'Vpc' },
+      ServiceName: { Ref: `${endpoint}RpcService` }, PrivateDnsEnabled: true, SubnetIds: { Ref: 'PrivateComputeSubnets' },
+      SecurityGroupIds: [{ Ref: 'RpcEndpointGroup' }] });
+  assert.deepEqual(rules.DistinctRpcServices.Assertions[0].Assert,
+    { 'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'PrimaryRpcService' }, { Ref: 'SecondaryRpcService' }] }] });
+});
 
 test('only the published writer can run a fixed step, and it returns a limited result', async () => {
   let calls = 0;
