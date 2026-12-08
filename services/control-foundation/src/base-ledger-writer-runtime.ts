@@ -30,22 +30,50 @@ export function baseLedgerWriterConfiguration(env: Readonly<Record<string, strin
 
 type Invocation = { invokedFunctionArn?: string; getRemainingTimeInMillis?: () => number };
 type StepResult = Awaited<ReturnType<AutonomousImportWorker['step']>>;
+const singleAction = 'import-finalized-base-step';
+const batchAction = 'import-finalized-base-batch';
+const maximumSteps = 8;
+const rejected = { ok: false, error: 'BASE_LEDGER_WRITE_REQUEST_REJECTED' } as const;
+const reconciliationRequired = { ok: false, error: 'BASE_LEDGER_IMPORT_RECONCILIATION_REQUIRED' } as const;
 
-/** Run one bounded step under the published version after an operations-controlled resume. */
+/** Run ordered steps under the published version after an operations-controlled resume. */
 export function createBaseLedgerWriterHandler(versionArn: string, importStep: () => Promise<StepResult>) {
   return async (event: unknown, context?: Invocation) => {
     if (!event || typeof event !== 'object' || Object.getPrototypeOf(event) !== Object.prototype ||
-        Reflect.ownKeys(event).length !== 1 || !Object.hasOwn(event, 'action') ||
-        Reflect.get(event, 'action') !== 'import-finalized-base-step' || context?.invokedFunctionArn !== versionArn)
-      return { ok: false as const, error: 'BASE_LEDGER_WRITE_REQUEST_REJECTED' };
-    try {
+        Reflect.ownKeys(event).length !== 1 || !Object.hasOwn(event, 'action') || context?.invokedFunctionArn !== versionArn)
+      return { ...rejected };
+    const action = Reflect.get(event, 'action');
+    if (action !== singleAction && action !== batchAction) return { ...rejected };
+    const hasTime = () => {
       const remaining = context.getRemainingTimeInMillis?.();
-      if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 60_000)
-        return { ok: false as const, error: 'BASE_LEDGER_WRITE_REQUEST_REJECTED' };
-      const { state, throughBlock } = await importStep();
-      return { ok: true as const, state, throughBlock, financialExecutionEnabledByWorker: false as const };
+      return typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 60_000;
+    };
+    let completedSteps = 0;
+    let lastConfirmed: StepResult | null = null;
+    try {
+      if (!hasTime()) return { ...rejected };
+      if (action === singleAction) {
+        const { state, throughBlock } = await importStep();
+        return { ok: true as const, state, throughBlock, financialExecutionEnabledByWorker: false as const };
+      }
+      let stop: 'STEP_LIMIT' | 'TIME_BUDGET' | 'WAITING' = 'STEP_LIMIT';
+      while (completedSteps < maximumSteps) {
+        if (completedSteps && !hasTime()) {
+          stop = 'TIME_BUDGET';
+          break;
+        }
+        const { state, throughBlock } = await importStep();
+        lastConfirmed = { state, throughBlock };
+        completedSteps++;
+        if (state === 'WAITING') {
+          stop = 'WAITING';
+          break;
+        }
+      }
+      return { ok: true as const, completedSteps, stop, lastConfirmed, financialExecutionEnabledByWorker: false as const };
     } catch {
-      return { ok: false as const, error: 'BASE_LEDGER_IMPORT_RECONCILIATION_REQUIRED' };
+      if (action === singleAction) return { ...reconciliationRequired };
+      return { ...reconciliationRequired, completedSteps, lastConfirmed, financialExecutionEnabledByWorker: false as const };
     }
   };
 }

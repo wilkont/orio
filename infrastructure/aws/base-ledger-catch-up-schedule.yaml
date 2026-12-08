@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Disabled schedule and scoped workflow for the reviewed Base ledger writer version.
+Parameters:
+  WriterVersionArn:
+    Type: String
+    AllowedPattern: 'arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod:[1-9][0-9]{0,11}'
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': '720232346199'}
+              ArnEquals: {'aws:SourceArn': 'arn:aws:states:us-east-1:720232346199:stateMachine:orio-base-ledger-catch-up'}
+      Policies:
+        - PolicyName: InvokeExactLedgerWriterVersion
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Ref WriterVersionArn
+  WriterWorkflow:
+    Type: AWS::StepFunctions::StateMachine
+    Condition: Target
+    Properties:
+      StateMachineName: orio-base-ledger-catch-up
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt WorkflowRole.Arn
+      Definition:
+        StartAt: ImportFinalizedBatch
+        TimeoutSeconds: 270
+        States:
+          ImportFinalizedBatch:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            TimeoutSeconds: 250
+            Parameters:
+              FunctionName: !Ref WriterVersionArn
+              Payload: {action: import-finalized-base-batch}
+            Next: ConfirmWriterResult
+          ConfirmWriterResult:
+            Type: Choice
+            Choices:
+              - And:
+                  - {Variable: $.Payload.ok, IsPresent: true}
+                  - {Variable: $.Payload.financialExecutionEnabledByWorker, IsPresent: true}
+                  - {Variable: $.Payload.completedSteps, IsPresent: true}
+                  - {Variable: $.Payload.stop, IsPresent: true}
+                  - {Variable: $.Payload.ok, BooleanEquals: true}
+                  - {Variable: $.Payload.financialExecutionEnabledByWorker, BooleanEquals: false}
+                  - {Variable: $.Payload.completedSteps, NumericGreaterThanEquals: 1}
+                  - {Variable: $.Payload.completedSteps, NumericLessThanEquals: 8}
+                  - Or:
+                      - {Variable: $.Payload.stop, StringEquals: WAITING}
+                      - {Variable: $.Payload.stop, StringEquals: TIME_BUDGET}
+                      - {Variable: $.Payload.stop, StringEquals: STEP_LIMIT}
+                Next: Confirmed
+            Default: ReconciliationRequired
+          Confirmed:
+            Type: Succeed
+            OutputPath: $.Payload
+          ReconciliationRequired:
+            Type: Fail
+            Error: BaseLedgerReconciliationRequired
+            Cause: Inspect the durable cursor before resuming the private writer.
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Condition: Target
+    Properties: {Name: orio-base-ledger-catch-up}
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': '720232346199'}
+              ArnEquals: {'aws:SourceArn': !GetAtt ScheduleGroup.Arn}
+      Policies:
+        - PolicyName: StartExactLedgerCatchUpWorkflow
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref WriterWorkflow
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: Target
+    Properties:
+      Name: orio-base-ledger-catch-up
+      GroupName: !Ref ScheduleGroup
+      State: DISABLED
+      ScheduleExpression: rate(5 minutes)
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !Ref WriterWorkflow
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: '{}'
+        RetryPolicy: {MaximumEventAgeInSeconds: 60, MaximumRetryAttempts: 0}
+  WorkflowFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Target
+    Properties:
+      AlarmDescription: The Base ledger catch-up workflow failed. Inspect the durable cursor before resuming.
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions: [{Name: StateMachineArn, Value: !Ref WriterWorkflow}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+Outputs:
+  WriterWorkflowArn:
+    Condition: Target
+    Value: !Ref WriterWorkflow

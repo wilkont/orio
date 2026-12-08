@@ -71,6 +71,61 @@ test('only the published writer can run a fixed step, and it returns a limited r
   assert.deepEqual(await failed(action, context), { ok: false, error: 'BASE_LEDGER_IMPORT_RECONCILIATION_REQUIRED' });
 });
 
+const batchAction = { action: 'import-finalized-base-batch' };
+
+test('bounded catch-up runs sequential steps and stops at the fixed invocation cap', async () => {
+  let calls = 0;
+  let active = 0;
+  const writer = createBaseLedgerWriterHandler(versionArn, async () => {
+    assert.equal(++active, 1);
+    await Promise.resolve();
+    active--;
+    return { state: 'EMPTY_ADVANCED', throughBlock: String(++calls), privateFixture: 'must stay private' };
+  });
+  assert.equal((await writer({ ...batchAction, maximumSteps: 1000 }, context)).ok, false);
+  assert.equal((await writer(batchAction, { ...context, invokedFunctionArn: versionArn.replace(/4$/, '$LATEST') })).ok, false);
+  assert.equal(calls, 0);
+  assert.deepEqual(await writer(batchAction, context), {
+    ok: true, completedSteps: 8, stop: 'STEP_LIMIT', lastConfirmed: { state: 'EMPTY_ADVANCED', throughBlock: '8' },
+    financialExecutionEnabledByWorker: false,
+  });
+  assert.equal(calls, 8);
+});
+
+test('bounded catch-up stops at waiting, rechecks time for every step and reports confirmed progress on failure', async () => {
+  let calls = 0;
+  const waiting = createBaseLedgerWriterHandler(versionArn, async () => {
+    calls++;
+    return { state: 'WAITING', throughBlock: '123' };
+  });
+  assert.deepEqual(await waiting(batchAction, context), {
+    ok: true, completedSteps: 1, stop: 'WAITING', lastConfirmed: { state: 'WAITING', throughBlock: '123' },
+    financialExecutionEnabledByWorker: false,
+  });
+  assert.equal(calls, 1);
+
+  calls = 0;
+  const timed = createBaseLedgerWriterHandler(versionArn, async () => {
+    calls++;
+    return { state: 'EXECUTION_IMPORTED', throughBlock: '123' };
+  });
+  assert.deepEqual(await timed(batchAction, { ...context, getRemainingTimeInMillis: () => calls ? 59_999 : 60_000 }), {
+    ok: true, completedSteps: 1, stop: 'TIME_BUDGET', lastConfirmed: { state: 'EXECUTION_IMPORTED', throughBlock: '123' },
+    financialExecutionEnabledByWorker: false,
+  });
+
+  calls = 0;
+  const failing = createBaseLedgerWriterHandler(versionArn, async () => {
+    if (calls++) throw Error('private provider details');
+    return { state: 'CLAIM_IMPORTED', throughBlock: '123' };
+  });
+  assert.deepEqual(await failing(batchAction, context), {
+    ok: false, error: 'BASE_LEDGER_IMPORT_RECONCILIATION_REQUIRED', completedSteps: 1,
+    lastConfirmed: { state: 'CLAIM_IMPORTED', throughBlock: '123' }, financialExecutionEnabledByWorker: false,
+  });
+  assert.equal(calls, 2);
+});
+
 test('writer RPC rejects broadcasting, latest price calls, and unrestricted logs before transport', async () => {
   let calls = 0;
   const transport: typeof fetch = async () => {
