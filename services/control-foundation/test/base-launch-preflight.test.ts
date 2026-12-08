@@ -122,7 +122,7 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
    };
    assert.ok(gasCalls[data]);return gasCalls[data];
   }
-  assert.ok(['0x3c2b3f54','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d','0x78f2605c'].includes(data)||
+  assert.ok(['0x3c2b3f54','0x37935e27','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d','0x78f2605c'].includes(data)||
    data.startsWith('0x70a08231')||data==='0x26210df7'+word(BigInt(master)));
   return '0x'+word(0n);
  }});
@@ -268,7 +268,7 @@ test('draft pins the approval set, controller, chain and earliest expiry without
  assert.equal(result.authority,expected.get('launch-authority'));
  assert.equal(result.financialExecutionEnabled,false);
  assert.equal(result.authorizationExpiresAt,String(time+80n));
- assert.equal(result.calldata,'0xf5a8fbfb'+result.approvalSetDigest.slice(2)+word(time+80n));
+ assert.equal(result.calldata,'0x49185194'+result.approvalSetDigest.slice(2)+word(time+80n));
  assert.deepEqual(result.gasTreasury,{paymaster:expected.get('paymaster'),walletFactory:expected.get('wallet-factory'),
   depositWei:'110',minimumDepositWei:'100',revision:'3'});
  assert.deepEqual(await prepareBaseActivation({...f,approvals:f.approvals.reverse()}),result);
@@ -294,6 +294,7 @@ test('preflight denies weaker approval scope, tampering, incomplete bindings and
  await assert.rejects(prepareBaseActivation(fixture({missing:'paymaster'})),/required runtime role/);
  await assert.rejects(prepareBaseActivation(fixture({change:'0x4b178bd3'})),/binding/);
  await assert.rejects(prepareBaseActivation(fixture({change:'0x3c2b3f54'})),/fresh inactive/);
+ await assert.rejects(prepareBaseActivation(fixture({change:'0x37935e27'})),/fresh inactive/);
  await assert.rejects(prepareBaseActivation(fixture({split:'0x18160ddd'})),/reserve providers disagree/);
  await assert.rejects(prepareBaseActivation(fixture({window:60000})),/timelock window/);
  let reads=0;

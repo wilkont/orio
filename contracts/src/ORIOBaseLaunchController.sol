@@ -5,17 +5,19 @@ import {ORIOAutonomousControllerCore} from "./ORIOAutonomousController.sol";
 import {ORIOPriceRound} from "./ORIORuleReserveOracle.sol";
 
 /// @notice Candidate for a fresh Base mainnet deployment, not a migration of customer reserves.
-/// @dev The launch authority can open issuance once. It cannot pause it, rotate authority,
-/// control withdrawals, change valuation, or take any customer assets.
+/// @dev The launch authority commits the release, then opens issuance after ledger reconciliation.
+/// It cannot pause after opening, rotate authority, control withdrawals, change valuation or take assets.
 contract ORIOBaseLaunchController is ORIOAutonomousControllerCore {
     address public constant NATIVE_BASE_USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address public immutable launchAuthority;
     bytes32 public launchApprovalDigest;
+    bytes32 public launchOpeningDigest;
 
     error InvalidBaseLaunchConfiguration();
     error InvalidIssuanceActivation();
     error IssuanceNotActivated();
-    event IssuanceActivated(bytes32 indexed approvalDigest, uint48 authorizationExpiresAt);
+    event LaunchCommitted(bytes32 indexed approvalDigest, uint48 authorizationExpiresAt);
+    event IssuanceOpened(bytes32 indexed approvalDigest, bytes32 indexed openingEvidenceDigest, uint48 authorizationExpiresAt);
 
     constructor(ORIOPriceRound sourceA, ORIOPriceRound sourceB, address company, uint48 period, address authority)
         ORIOAutonomousControllerCore(_baseMaster(), sourceA, sourceB, company, period) {
@@ -26,14 +28,25 @@ contract ORIOBaseLaunchController is ORIOAutonomousControllerCore {
 
     /// @dev Digest is the public commitment to externally verified exact release approvals.
     /// The immutable authority, not this contract, verifies those approvals before execution.
-    function activateIssuance(bytes32 approvalDigest, uint48 authorizationExpiresAt) external {
+    function commitLaunch(bytes32 approvalDigest, uint48 authorizationExpiresAt) external {
         if (msg.sender != launchAuthority || launchApprovalDigest != bytes32(0) || approvalDigest == bytes32(0)
             || authorizationExpiresAt <= block.timestamp)
             revert InvalidIssuanceActivation();
         (, bool allowed) = oracle.read();
         if (!allowed) revert InvalidIssuanceActivation();
         launchApprovalDigest = approvalDigest;
-        emit IssuanceActivated(approvalDigest, authorizationExpiresAt);
+        emit LaunchCommitted(approvalDigest, authorizationExpiresAt);
+    }
+
+    /// @dev The authority attests the exact finalized ledger and operational opening evidence.
+    function openIssuance(bytes32 approvalDigest, bytes32 openingEvidenceDigest, uint48 authorizationExpiresAt) external {
+        if (msg.sender != launchAuthority || approvalDigest == bytes32(0) || approvalDigest != launchApprovalDigest
+            || openingEvidenceDigest == bytes32(0) || launchOpeningDigest != bytes32(0)
+            || authorizationExpiresAt <= block.timestamp) revert InvalidIssuanceActivation();
+        (, bool allowed) = oracle.read();
+        if (!allowed) revert InvalidIssuanceActivation();
+        launchOpeningDigest = openingEvidenceDigest;
+        emit IssuanceOpened(approvalDigest, openingEvidenceDigest, authorizationExpiresAt);
     }
 
     function _baseMaster() private view returns (IERC20Metadata) {
@@ -44,6 +57,6 @@ contract ORIOBaseLaunchController is ORIOAutonomousControllerCore {
     }
 
     function _requireIssuance() internal view override {
-        if (launchApprovalDigest == bytes32(0)) revert IssuanceNotActivated();
+        if (launchOpeningDigest == bytes32(0)) revert IssuanceNotActivated();
     }
 }

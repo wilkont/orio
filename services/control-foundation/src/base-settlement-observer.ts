@@ -8,7 +8,7 @@ import { verifyRuntimeContractEvidence } from './runtime-contract-evidence.ts';
 import type { BaseShadowFact } from './base-shadow-accounting.ts';
 
 export type BaseSettlementReader=ChainReader&ReserveReader;
-const activationTopic='0x5926150a0070f9d523bfbd0d8ad9be3d6806e99f6636adbc8e05ec4828593a9b';
+const launchCommitmentTopic='0x1ab7df44e0c6c405ec50daa967e6d00a19a5ef98a733548f13724af4450bbd5d';
 const executionTopic='0xc2617efa69bab66782fa219543714338489c4e9e178271560a91b82c3f612b58';
 const max48=1n<<48n;
 const index=(value:unknown):string=>{
@@ -50,7 +50,7 @@ export async function verifyActivatedBaseDeployment(input:ActivatedBaseEvidenceI
   ['0x8bc2d690',slot(c.companyRecipient)],['0xee97f7f3',slot(c.master)],
   ['0xe5a6b10f',slot(c.currency)],['0xfbfa77cf',slot(c.vault)],['0xa247bc32',slot(c.claims)]] as const;
  const word=(v:string)=>slot(v).slice(2);
- const payload='f5a8fbfb'+approvalSetDigest.slice(2)+word(String(expectedExpiry));
+ const payload='49185194'+approvalSetDigest.slice(2)+word(String(expectedExpiry));
  const executionData='0x'+word(c.controller)+word('0')+word('96')+word('68')+payload.padEnd(192,'0');
  const activated=await Promise.all([first,second].map(async reader=>{
   for(const [data,expected] of bindings)
@@ -58,9 +58,10 @@ export async function verifyActivatedBaseDeployment(input:ActivatedBaseEvidenceI
     throw Error('Release commitment or controller binding mismatch');
   if(await reader.request('eth_call',[{to:authority,data:'0x7958004c'+operationId.slice(2)},pin])!==slot('3'))
    throw Error('Reviewed timelock operation is not finalized as done');
+  const openingEvidenceDigest=chainHash(await reader.request('eth_call',[{to:c.controller,data:'0x37935e27'},pin]));
   const snapshot=await finalizedReceipt(reader,c.chainId,activationTx),log=finalizedLog(snapshot,activationTx,activationIndex);
   const {topics,data}=log;
-  if(chainAddress(log.address)!==c.controller||!Array.isArray(topics)||topics.length!==2||chainHash(topics[0])!==activationTopic||chainHash(topics[1])!==approvalSetDigest||
+  if(chainAddress(log.address)!==c.controller||!Array.isArray(topics)||topics.length!==2||chainHash(topics[0])!==launchCommitmentTopic||chainHash(topics[1])!==approvalSetDigest||
     data!==slot(String(expectedExpiry)))
    throw Error('Finalized launch event did not bind the approved release digest');
   const executed=finalizedLog(snapshot,activationTx,timelockIndex);
@@ -74,11 +75,11 @@ export async function verifyActivatedBaseDeployment(input:ActivatedBaseEvidenceI
      eventTime>BigInt(runtime.blockTimestamp)||BigInt(snapshot.blockNumber)<BigInt(c.deploymentBlock)||
      BigInt(snapshot.blockNumber)>BigInt(runtime.blockNumber))
    throw Error('Launch event time or finalized height outside the bound scope');
-  return {blockNumber:snapshot.blockNumber,blockHash:snapshot.blockHash,eventTime:String(eventTime),expiry:String(expiry)};
+  return {blockNumber:snapshot.blockNumber,blockHash:snapshot.blockHash,eventTime:String(eventTime),expiry:String(expiry),openingEvidenceDigest};
  }));
  if(gasDigest(activated[0])!==gasDigest(activated[1]))throw Error('Launch receipt providers disagree');
- const live=activated[0]!;
- return {configuration:c,runtime,approvalSetDigest,activation:{transactionHash:activationTx,logIndex:activationIndex,
+ const {openingEvidenceDigest,...live}=activated[0]!;
+ return {configuration:c,runtime,approvalSetDigest,openingEvidenceDigest,activation:{transactionHash:activationTx,logIndex:activationIndex,
   operationId,timelockLogIndex:timelockIndex,...live}};
 }
 
@@ -87,7 +88,8 @@ export async function verifyObservedBaseSettlement(input:ActivatedBaseEvidenceIn
 }){
  const tx=chainHash(input.receipt.transactionHash),receiptIndex=index(input.receipt.logIndex),action=input.receipt.action;
  if(!['execution','payout'].includes(action))throw Error('Invalid Base settlement observation action');
- const {configuration:c,runtime,approvalSetDigest,activation}=await verifyActivatedBaseDeployment(input);
+ const {configuration:c,runtime,approvalSetDigest,activation,openingEvidenceDigest}=await verifyActivatedBaseDeployment(input);
+ if(openingEvidenceDigest===slot('0'))throw Error('Base issuance opening has not finalized');
  const {first,second}=input;
  const fact:BaseShadowFact=action==='execution'?{action,proof:await verifyAutonomousExecution(first,second,c,tx,receiptIndex)}:
   {action,proof:await verifyAutonomousClaim(first,second,c,tx,receiptIndex)};

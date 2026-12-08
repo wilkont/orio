@@ -168,10 +168,10 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
   ]);
   if(entryPointDeposit!==paymasterDeposit||BigInt('0x'+entryPointDeposit)<BigInt(gasPolicy.minimumDepositWei))
     throw Error('Base Gas Treasury deposit is below the signed minimum or did not reconcile');
-  const [digest,{delayWord}]=await Promise.all([
-    call(controller,'0x3c2b3f54'),verifyBaseLaunchGovernance(authority,governancePolicy,call),
+  const [digest,openingDigest,{delayWord}]=await Promise.all([
+    call(controller,'0x3c2b3f54'),call(controller,'0x37935e27'),verifyBaseLaunchGovernance(authority,governancePolicy,call),
   ]);
-  if (digest!==zero||[reserve.version,reserve.supplyAtoms,reserve.roundingUsd54,
+  if (digest!==zero||openingDigest!==zero||[reserve.version,reserve.supplyAtoms,reserve.roundingUsd54,
     ...Object.values(reserve.units)].some(value=>value!=='0'))
     throw Error('Controller is not a fresh inactive zero-balance deployment');
   const price=BigInt(reserve.valuation.masterUsd36);
@@ -179,7 +179,7 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
     throw Error('Oracle did not allow issuance at the checkpoint');
   if (reserve.findings.length) throw Error('Finalized Base reserve findings: '+reserve.findings.join(', '));
   const delay=BigInt('0x'+delayWord);
-  const calldata='0xf5a8fbfb'+approvalSetDigest.slice(2)+word(expiry);
+  const calldata='0x49185194'+approvalSetDigest.slice(2)+word(expiry);
   const observedTime=BigInt(runtime.blockTimestamp);
   let timelockDraft;
   if(request){

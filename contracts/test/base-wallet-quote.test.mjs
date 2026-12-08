@@ -32,7 +32,8 @@ const roles={controller:address(1),currency:address(2),'reserve-vault':address(3
 const verified={configuration:{chainId:'8453',controller:roles.controller,currency:roles.currency,vault:roles['reserve-vault'],
  master:roles.master,claims:roles['withdrawal-claims']},runtime:{status:'VERIFIED_LISTED_RUNTIME_ONLY',chainId:'8453',
  contractSetDigest:'a'.repeat(64),blockHash:id('synthetic finalized block'),blockNumber:'10',blockTimestamp:String(Date.parse('2026-11-28T21:40:00Z')/1000),
- contracts:Object.entries(roles).map(([role,address])=>({role,address,runtimeSha256:sha256('0x6000').slice(2)}))},approvalSetDigest:id('synthetic activation')};
+ contracts:Object.entries(roles).map(([role,address])=>({role,address,runtimeSha256:sha256('0x6000').slice(2)}))},
+ approvalSetDigest:id('synthetic launch commitment'),openingEvidenceDigest:id('synthetic issuance opening')};
 const batchAbi=new Interface(['function executeBatch((address target,uint256 value,bytes data)[] calls)']);
 const tokenAbi=new Interface(['function approve(address,uint256)','function transfer(address,uint256)']);
 const controllerAbi=new Interface(['function purchase(bytes32,uint256,uint256,uint256)']);
@@ -162,12 +163,14 @@ test('changed wallet, release, calls, estimate, or prepaid method cannot be quot
  for(const mutation of [
   {account:address(17)}, {input:{...input,grossMasterUnits:'2000000'}},
   {verified:{...verified,approvalSetDigest:id('another approval set')}},
+  {verified:{...verified,openingEvidenceDigest:id('another hosted opening evidence digest')}},
   {estimate:{...f.estimate,paymaster:address(99)}},{estimate:{...f.estimate,callDigest:'0'.repeat(64)}},
  ])assert.throws(()=>quoteBaseWalletAction({...f,...mutation}),/exact wallet operation/);
  assert.throws(()=>quoteBaseWalletAction({...f,charge:{...f.charge,paymentMethod:'ADDITIONAL_BALANCE'}}),/prepaid/);
  assert.throws(()=>quoteBaseWalletAction({...f,now:f.estimate.expiresAt}),/expire/);
  assert.throws(()=>quoteBaseWalletAction({...f,verified:{...verified,runtime:{...verified.runtime,blockTimestamp:'1000'}}}),/checkpoint/);
  assert.throws(()=>baseAutonomousWallet({...verified,approvalSetDigest:'0x'+'0'.repeat(64)}),/launch required/);
+ assert.throws(()=>baseAutonomousWallet({...verified,openingEvidenceDigest:'0x'+'0'.repeat(64)}),/launch required/);
 });
 
 test('redemption admission must use the authenticated owner and each lifecycle phase has its own digest',()=>{

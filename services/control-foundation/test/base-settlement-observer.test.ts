@@ -37,7 +37,8 @@ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453'
  'withdrawal-claims':deployment.claims,'master':deployment.master,'launch-authority':authority}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
 
 function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number;differentUnits?:boolean;wrongCommitment?:boolean;
- badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean;approvalSetDigest?:string}={}){
+ badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean;approvalSetDigest?:string;
+ openingEvidenceDigest?:string;differentOpening?:boolean}={}){
  const expiry=opts.expiry??950,expiryWord=hash(expiry);
  const approved=opts.approvalSetDigest??activation.approvalSetDigest;
  const reader=(sourceId:string):BaseSettlementReader=>({sourceId,async request(method,params){
@@ -55,6 +56,7 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number
     return hash(opts.incomplete?2:3);
    }
    assert.equal(call.to,deployment.controller);
+   if(call.data==='0x37935e27')return opts.differentOpening&&sourceId==='second'?hash(24):opts.openingEvidenceDigest??hash(24);
    return call.data==='0x3c2b3f54'?opts.wrongCommitment?hash(666):approved:bindings.get(call.data);
   }
   assert.equal(method,'eth_getTransactionReceipt');
@@ -63,10 +65,10 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number
   const log=(i:number,address:string,topics:string[],data:string)=>({...identity,logIndex:quantity(i),address,topics,data,removed:false});
   const payoutLogIndex=opts.payoutLogIndex??4;
   const units=hash(opts.differentUnits&&sourceId==='second'?101:100),recipient=addrWord(address(50));
-  const payload='f5a8fbfb'+approved.slice(2)+expiryWord.slice(2);
+  const payload='49185194'+approved.slice(2)+expiryWord.slice(2);
   const executionData=addrWord(deployment.controller)+[opts.badExecutionData?1:0,96,68].map(n=>hash(n).slice(2)).join('')+payload.padEnd(192,'0');
   return {...identity,status:'0x1',logs:isLaunch?
-   [log(2,deployment.controller,['0x5926150a0070f9d523bfbd0d8ad9be3d6806e99f6636adbc8e05ec4828593a9b',approved],
+   [log(2,deployment.controller,['0x1ab7df44e0c6c405ec50daa967e6d00a19a5ef98a733548f13724af4450bbd5d',approved],
     opts.wrongExpiry?hash(expiry+1):expiryWord),log(3,authority,['0xc2617efa69bab66782fa219543714338489c4e9e178271560a91b82c3f612b58',
      opts.badOperation?hash(52):activation.operationId,hash(0)],executionData)]:
    [log(payoutLogIndex-1,deployment.master,[autonomousTopics.transfer,addrWord(deployment.claims),recipient],units),
@@ -85,6 +87,14 @@ test('verifies both finalized launch and Base payout while exposing no customer 
  assert.equal(result.ledgerPosted,false);
  assert.equal(result.receipt.transactionHash,receipt.transactionHash);
  assert.equal(JSON.stringify(result).includes(address(50)),false);
+});
+test('the hosted verifier can bind a finalized commitment while financial receipts stay closed',async()=>{
+ const pending=fixture({openingEvidenceDigest:hash(0)});
+ const closed=await verifyActivatedBaseDeployment(pending);
+ assert.equal(closed.activation.blockNumber,'11');
+ assert.equal(closed.openingEvidenceDigest,hash(0));
+ await assert.rejects(observeBaseSettlement(pending),/opening has not finalized/);
+ await assert.rejects(verifyActivatedBaseDeployment(fixture({openingEvidenceDigest:hash(0),differentOpening:true})),/providers disagree/);
 });
 test('rejects stale activation, wrong release commitment, pre-activation and disputed payouts',async()=>{
  for(const [options,message] of [

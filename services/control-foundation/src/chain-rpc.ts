@@ -334,7 +334,7 @@ function baseLaunchOperationHash(data:string):boolean {
   const word=(n:bigint)=>n.toString(16).padStart(64,'0');
   return /^0{24}[0-9a-f]{40}$/.test(fields[0]!)&&fields[0]!==word(0n)&&fields[1]===word(0n)&&
     fields[2]===word(160n)&&fields[3]===word(0n)&&fields[4]!==word(0n)&&fields[5]===word(68n)&&
-    /^f5a8fbfb[0-9a-f]{56}$/.test(fields[6]!)&&
+    /^49185194[0-9a-f]{56}$/.test(fields[6]!)&&
     /^[0-9a-f]{8}0{52}[0-9a-f]{4}$/.test(fields[7]!)&&/^[0-9a-f]{8}0{56}$/.test(fields[8]!)&&
     BigInt('0x'+fields[6]!.slice(8)+fields[7]!.slice(0,8))!==0n&&
     BigInt('0x'+fields[7]!.slice(60)+fields[8]!.slice(0,8))!==0n;
