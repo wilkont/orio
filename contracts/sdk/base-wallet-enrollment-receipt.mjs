@@ -34,12 +34,29 @@ function verifiedArchive({archiveBytes,expectedArchiveDigest}){
 /** Prepare an immutable submission binding. This checks signed bytes but does not authorize or attempt broadcast. */
 export function verifySignedBaseWalletEnrollmentSubmission(input){
  const {intent,quote,authorizationDigest,consentVerifiedAt,signed}=verifiedArchive(input);
+ const {draftBytes,expectedDraftDigest,staged}=input;
+ if(!Buffer.isBuffer(draftBytes)||!draftBytes.length||draftBytes.length>16_384||!digest(expectedDraftDigest)||
+  sha(draftBytes)!==expectedDraftDigest)throw Error('Untrusted staged wallet enrollment signing draft');
+ const {status,preparationDigest,nonceLocked,persistedForSigning,signed:wasSigned,submitted,financialExecutionEnabled,...draft}=
+  chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(draftBytes)));
+ if(status!=='UNSIGNED_BASE_WALLET_ENROLLMENT_RELAY_DRAFT'||
+  [nonceLocked,persistedForSigning,wasSigned,submitted,financialExecutionEnabled].some(value=>value!==false)||
+  preparationDigest!==gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-DRAFT/v1',draft])||
+  staged?.status!=='LOCAL_BASE_WALLET_ENROLLMENT_DRAFT_STAGED'||staged.signingAuthorized!==false||
+  staged.transactionId!==intent.transactionId||staged.relayer!==intent.relayer||staged.relayNonce!==String(signed.nonce)||
+  staged.draftSha256!==expectedDraftDigest||staged.preparationDigest!==preparationDigest||staged.signingDigest!==draft.signingDigest||
+  gasDigest(draft.intent)!==gasDigest(intent)||draft.quoteDigest!==quote.digest||draft.authorizationDigest!==authorizationDigest||
+  draft.relayerNonce!==String(signed.nonce)||draft.unsignedType2!==signed.unsignedSerialized||draft.signingDigest!==signed.unsignedHash)
+  throw Error('Signed wallet enrollment does not match the staged draft');
  const now=Date.parse(input.now);
+ const checkpoint=BigInt(chainObject(draft.checkpoint).timestamp)*1000n;
  if(!Number.isSafeInteger(now)||new Date(now).toISOString()!==input.now||now<Date.parse(consentVerifiedAt)||
-    BigInt(now)>=BigInt(intent.validUntil)*1000n)throw Error('Wallet enrollment submission is outside the authorized time window');
+    BigInt(now)<checkpoint||BigInt(now)-checkpoint>60_000n||BigInt(now)>=BigInt(intent.validUntil)*1000n)
+  throw Error('Wallet enrollment submission is outside the authorized time window');
  const binding={chainId:'8453',transactionId:intent.transactionId,ownerRef:intent.owner,account:intent.account,relayer:intent.relayer,
   relayNonce:String(signed.nonce),transactionHash:signed.hash,callDigest:intent.transaction.callDigest,quoteDigest:quote.digest,
-  authorizationDigest,submissionArchiveSha256:input.expectedArchiveDigest,validUntil:intent.validUntil};
+  authorizationDigest,submissionArchiveSha256:input.expectedArchiveDigest,validUntil:intent.validUntil,
+  draftSha256:expectedDraftDigest,preparationDigest,signingDigest:draft.signingDigest};
  return {status:'VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION',...binding,
   bindingDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',binding]),recorded:false,broadcastAuthorized:false,
   submitted:false,financialExecutionEnabled:false};

@@ -182,10 +182,25 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
    paymentAsset:'erc20:8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
    operations:[{...base.operations[0]!,operationId:'create-base-wallet'}]},base.estimatedAt);
  };
- const report=(q:GasQuote,target:string,overrides:Record<string,string>={})=>{
+ const draft=async(q:GasQuote,target:string,nonce='42',time=Math.floor(Date.now()/1000))=>{
+  const held=await controls.signingReservation(q.transactionId);
+  const body={intent:{chainId:'8453',transactionId:q.transactionId,owner:ownerRef,account:target,relayer,actionDigest:q.actionDigest,
+   validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),transaction:{value:'0',callDigest:q.operations[0]!.callDigest}},
+   quoteDigest:q.digest,authorizationDigest:evidence,reserveReceipt:held.reserveReceipt,
+   checkpoint:{blockNumber:'42000000',blockHash:'0x'+'8'.repeat(64),timestamp:String(time)},
+   relayerNonce:nonce,unsignedType2:'0x0201',signingDigest:'0x'+'9'.repeat(64),maximumNetworkWei:q.maximumNetworkWei};
+  const preparationDigest=gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-DRAFT/v1',body]);
+  const bytes=Buffer.from(JSON.stringify({status:'UNSIGNED_BASE_WALLET_ENROLLMENT_RELAY_DRAFT',...body,preparationDigest,
+   nonceLocked:false,persistedForSigning:false,signed:false,submitted:false,financialExecutionEnabled:false}));
+  const draftSha256=createHash('sha256').update(bytes).digest('hex');
+  return {args:[bytes,draftSha256] as const,draftSha256,preparationDigest,signingDigest:body.signingDigest};
+ };
+ const report=(q:GasQuote,target:string,staged:Pick<Awaited<ReturnType<typeof draft>>,'draftSha256'|'preparationDigest'|'signingDigest'>,
+  overrides:Record<string,string>={})=>{
   const proof={chainId:'8453',transactionId:q.transactionId,ownerRef,account:target,relayer,relayNonce:'42',
    transactionHash:'0x'+'4'.repeat(64),callDigest:q.operations[0]!.callDigest,quoteDigest:q.digest,authorizationDigest:evidence,
-   submissionArchiveSha256:'b'.repeat(64),validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),...overrides};
+   submissionArchiveSha256:'b'.repeat(64),validUntil:String(Math.floor(Date.parse(q.expiresAt)/1000)),
+   draftSha256:staged.draftSha256,preparationDigest:staged.preparationDigest,signingDigest:staged.signingDigest,...overrides};
   const bytes=Buffer.from(JSON.stringify({status:'VERIFIED_BASE_NATIVE_WALLET_ENROLLMENT_SUBMISSION',...proof,
    bindingDigest:gasDigest(['ORIO-BASE-WALLET-ENROLLMENT-SUBMISSION/v1',proof]),recorded:false,broadcastAuthorized:false,
    submitted:false,financialExecutionEnabled:false}));
@@ -209,14 +224,25 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  await controls.reserve(q,authorization(q));
  await assert.rejects(controls.rehearseBaseWalletEnrollmentReceipt(...finalReport()),/exact bound native submission/);
  await assert.rejects(controls.prepare(q.transactionId,'create-base-wallet','eip155:8453:tx:unverified',evidence),/dedicated native submission/);
- await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,{authorizationDigest:'c'.repeat(64)})),/exact committed gas hold/);
+ const unsigned=await draft(q,account);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),/exact staged signing draft/);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned,{authorizationDigest:'c'.repeat(64)})),/exact committed gas hold/);
+ const stale=await draft(q,account,'42',Math.floor(Date.now()/1000)-61);
+ await assert.rejects(controls.stageBaseWalletEnrollmentRehearsal(...stale.args),/stale or expired/);
+ const stages=await Promise.all(Array.from({length:2},()=>controls.stageBaseWalletEnrollmentRehearsal(...unsigned.args)));
+ assert.deepEqual(stages[0],stages[1]);
+ assert.equal(stages[0]!.signingAuthorized,false);
+ const conflictingDraft=await draft(q,account,'44');
+ await assert.rejects(controls.stageBaseWalletEnrollmentRehearsal(...conflictingDraft.args),/Conflicting immutable/);
+ await assert.rejects(controls.cancelUnsubmitted(q.transactionId),/Prepared wallet enrollment requires reconciliation/);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned,{signingDigest:'0x'+'b'.repeat(64)})),/exact staged signing draft/);
  const held=await ledger.verify();
  const [first,second]=await Promise.all([
-  controls.bindBaseWalletEnrollmentRehearsal(...report(q,account)),controls.bindBaseWalletEnrollmentRehearsal(...report(q,account)),
+  controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned)),
  ]);
  assert.deepEqual(first,second);
  assert.equal(first.broadcastAuthorized,false);
- await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,{submissionArchiveSha256:'c'.repeat(64)})),/Conflicting immutable/);
+ await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q,account,unsigned,{submissionArchiveSha256:'c'.repeat(64)})),/Conflicting immutable/);
  await assert.rejects(controls.cancelUnsubmitted(q.transactionId),/requires reconciliation/);
  assert.deepEqual((await ledger.verify()).head,held.head);
  await assert.rejects(controls.rehearseBaseWalletEnrollmentReceipt(...finalReport('31')),/not collectible/);
@@ -239,12 +265,15 @@ test('wallet enrollment binds one exact prepaid reservation and rejects reused n
  await assert.rejects(controls.rehearseBaseWalletEnrollmentReceipt(...finalReport('21')),/Conflicting retained/);
  const other='0x'+'5'.repeat(40),q2=enrollmentQuote(other);
  await controls.reserve(q2,authorization(q2));
- await assert.rejects(controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,{transactionHash:'0x'+'5'.repeat(64)})),/local_base_relayer_nonce_claims_pkey/);
+ const duplicateNonce=await draft(q2,other);
+ await assert.rejects(controls.stageBaseWalletEnrollmentRehearsal(...duplicateNonce.args),/local_base_relayer_nonce_claims_pkey/);
  const stored=(await pool.query('SELECT execution_ref FROM orio_gas.submissions')).rows;
  assert.deepEqual(stored,[{execution_ref:first.executionRef}]);
  assert.equal((await pool.query('SELECT purpose FROM orio_gas.local_base_relayer_nonce_claims')).rows[0].purpose,'WALLET_ENROLLMENT');
  const failedHash='0x'+'5'.repeat(64),failedArchive='c'.repeat(64);
- const failedSubmission=await controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,{transactionHash:failedHash,
+ const failedDraft=await draft(q2,other,'43');
+ await controls.stageBaseWalletEnrollmentRehearsal(...failedDraft.args);
+ const failedSubmission=await controls.bindBaseWalletEnrollmentRehearsal(...report(q2,other,failedDraft,{transactionHash:failedHash,
   relayNonce:'43',submissionArchiveSha256:failedArchive}));
  const failedReport=(derive=(report:Record<string,unknown>)=>report)=>{
   const receipt={outerExecutionWei:'100',outerGasUsed:'50',outerEffectiveGasPriceWei:'2',outerL1Wei:'250',outerOperatorWei:'5',

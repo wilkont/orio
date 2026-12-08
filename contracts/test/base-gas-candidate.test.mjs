@@ -258,12 +258,18 @@ test('two-source Base recovery status follows actual factory-enrolled account fr
   signature:signedEnrollment.signature,signedTransaction:signedCreation,authorizationDigest:enrollmentAuthorization.authorization.authorizationDigest,
   consentVerifiedAt:enrollmentAuthorization.consentVerifiedAt}));
  const archivedCreation={archiveBytes:creationArchive,expectedArchiveDigest:sha(creationArchive)};
- const binding=verifySignedBaseWalletEnrollmentSubmission({...archivedCreation,now:enrollmentNow(0)});
+ const enrollmentDraftBytes=Buffer.from(JSON.stringify(nativeDraft)),enrollmentDraftSha256=sha(enrollmentDraftBytes);
+ const enrollmentStage={status:'LOCAL_BASE_WALLET_ENROLLMENT_DRAFT_STAGED',transactionId:nativeDraft.intent.transactionId,
+  relayer:f.sender,relayNonce:String(enrollmentNonce),draftSha256:enrollmentDraftSha256,preparationDigest:nativeDraft.preparationDigest,
+  signingDigest:nativeDraft.signingDigest,signingAuthorized:false};
+ const bindingInput={...archivedCreation,draftBytes:enrollmentDraftBytes,expectedDraftDigest:enrollmentDraftSha256,staged:enrollmentStage,now:enrollmentNow(0)};
+ const binding=verifySignedBaseWalletEnrollmentSubmission(bindingInput);
  assert.equal(binding.relayNonce,String(enrollmentNonce));
  assert.equal(binding.transactionHash,keccak256(signedCreation));
  assert.equal(binding.broadcastAuthorized,false);
  assert.ok(!JSON.stringify(binding).includes(signedCreation));
- assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...archivedCreation,now:enrollmentNow(60)}),/authorized time window/);
+ assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...bindingInput,staged:{...enrollmentStage,relayNonce:String(enrollmentNonce+1n)}}),/staged draft/);
+ assert.throws(()=>verifySignedBaseWalletEnrollmentSubmission({...bindingInput,now:enrollmentNow(60)}),/authorized time window/);
  const creationBlock=createBlock({header:{number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common});
  const expiredFork=await f.vm.shallowCopy();
  const lateCreationBlock=createBlock({header:{number:1n,timestamp:f.time()+60n,gasLimit:30_000_000n,baseFeePerGas:7n}},{common:expiredFork.common});

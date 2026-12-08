@@ -8,8 +8,21 @@ END $$;
 ALTER TABLE orio_gas.local_base_relayer_nonce_claims
  DROP CONSTRAINT local_base_relayer_nonce_claims_purpose_check,
  ADD CHECK (purpose IN ('RECOVERY','COMPANY_BUNDLE','WALLET_ENROLLMENT'));
+CREATE TABLE orio_gas.local_wallet_enrollment_drafts (
+ transaction_id text PRIMARY KEY REFERENCES orio_gas.reservations,
+ relayer text NOT NULL,
+ relay_nonce bigint NOT NULL,
+ draft_sha256 text NOT NULL CHECK (draft_sha256 ~ '^[a-f0-9]{64}$'),
+ draft_bytes bytea NOT NULL CHECK (octet_length(draft_bytes) BETWEEN 1 AND 16384
+  AND encode(sha256(draft_bytes),'hex') = draft_sha256),
+ preparation_digest text NOT NULL CHECK (preparation_digest ~ '^[a-f0-9]{64}$'),
+ signing_digest text NOT NULL CHECK (signing_digest ~ '^0x[a-f0-9]{64}$'),
+ observed_at timestamptz NOT NULL,
+ expires_at timestamptz NOT NULL,
+ FOREIGN KEY (relayer,relay_nonce) REFERENCES orio_gas.local_base_relayer_nonce_claims(relayer,nonce)
+);
 CREATE TABLE orio_gas.local_wallet_enrollment_submissions (
- transaction_id text PRIMARY KEY,
+ transaction_id text PRIMARY KEY REFERENCES orio_gas.local_wallet_enrollment_drafts,
  operation_id text NOT NULL CHECK (operation_id = 'create-base-wallet'),
  execution_ref text NOT NULL UNIQUE REFERENCES orio_gas.submissions(execution_ref),
  relayer text NOT NULL,
@@ -26,7 +39,12 @@ CREATE TABLE orio_gas.local_wallet_enrollment_receipts (
  archive_sha256 text NOT NULL CHECK (archive_sha256 ~ '^[a-f0-9]{64}$'),
  report_sha256 text NOT NULL CHECK (report_sha256 ~ '^[a-f0-9]{64}$')
 );
-REVOKE ALL ON orio_gas.local_wallet_enrollment_submissions,orio_gas.local_wallet_enrollment_receipts FROM PUBLIC;
+REVOKE ALL ON orio_gas.local_wallet_enrollment_drafts,orio_gas.local_wallet_enrollment_submissions,
+ orio_gas.local_wallet_enrollment_receipts FROM PUBLIC;
+CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_wallet_enrollment_drafts
+ FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER immutable_table BEFORE TRUNCATE ON orio_gas.local_wallet_enrollment_drafts
+ FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON orio_gas.local_wallet_enrollment_submissions
  FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER immutable_table BEFORE TRUNCATE ON orio_gas.local_wallet_enrollment_submissions
