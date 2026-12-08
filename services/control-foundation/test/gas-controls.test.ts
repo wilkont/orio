@@ -10,6 +10,7 @@ import { quoteGas } from '../src/gas-policy.ts';
 import type { GasCost, GasQuote } from '../src/gas-policy.ts';
 import { fixture as baseFeeInput,source as baseFeeSource } from './fixtures/base-final-fee.ts';
 import { previewFinalizedBaseGas } from '../src/base-gas-reconciliation.ts';
+import { bindCompanyBaseBundleQuote } from '../src/base-company-bundle-fees.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 import { createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
 import { baseGasQualificationApprovalBytes,stageLocalBaseGasQualificationCommand } from '../src/base-gas-close-preparation.ts';
@@ -167,11 +168,74 @@ test('dedicated finalized Base evidence books expense and credits the refund ato
  assert.deepEqual((await ledger.verify()).head,final.head);
 }));
 
+test('company bundle settles one verified network expense, refunds change and separates relayer ETH under concurrent replay',async()=>fixture(async(pool,ledger,controls)=>{
+ await pool.query(await readFile(new URL('../pending-migrations/032_base_company_bundle_local_close.sql',import.meta.url),'utf8'));
+ const input=baseFeeInput('SEPARATE','300',Date.now()-1000);
+ const q=quoteGas({...input.quote,actionDigest:bindCompanyBaseBundleQuote(
+  input.walletActionDigest,input.feeBasisDigest,input.relayerAddress)},input.quote.estimatedAt);
+ const account=gasAccounts(q),operation=input.operation,relayer='gas_base_relayer_eth_'+input.relayerAddress;
+ const word=(n:bigint)=>n.toString(16).padStart(64,'0');
+ const calldata='0x765e827f'+word(64n)+word(BigInt(input.relayerAddress))+word(1n)+'ab'.repeat(64);
+ const bundleCalldataSha256=createHash('sha256').update(Buffer.from(calldata.slice(2),'hex')).digest('hex');
+ const context={...input,quote:q,bundleCalldataSha256};
+ const prepared='eip155:8453:reservation:'+'9'.repeat(64),execution='eip155:8453:userop:'+operation.userOperationHash.slice(2);
+ const signed='b'.repeat(64),policy='c'.repeat(64),timestamp=Math.floor(Date.parse(q.estimatedAt)/1000)+10;
+ const reader=(name:string,options:Parameters<typeof baseFeeSource>[1]={})=>{
+  const peer=baseFeeSource(name,{time:timestamp,debit:1201,...options});
+  return {sourceId:peer.sourceId,async request(method:string,params:unknown[]){
+   if(method!=='eth_getTransactionByHash')return peer.request(method,params);
+   assert.deepEqual(params,[operation.transactionHash]);
+   return {hash:operation.transactionHash,blockHash:'0x'+'b'.repeat(64),blockNumber:'0xa',type:'0x2',chainId:'0x2105',
+    from:input.relayerAddress,to:operation.entryPointAddress,value:'0x0',input:calldata};
+  }};
+ };
+ const settle=(options:Parameters<typeof baseFeeSource>[1]={},signature=signed)=>
+  controls.rehearseCompanyBaseGasReceipt(reader('first',options),reader('second',options),context,policy,signature);
+ await fund(ledger,q,'10000','10000');
+ await controls.reserve(q,authorization(q));
+ await controls.prepare(q.transactionId,input.operationId,prepared,q.operations[0]!.callDigest);
+ await controls.prepareProtectedSignature(q.transactionId,input.operationId,prepared,'0x'+'d'.repeat(64));
+ await controls.bindExecution(q.transactionId,input.operationId,prepared,execution,signed);
+ const held=(await ledger.verify()).head;
+ await assert.rejects(settle(),/exact staged relayer/);
+ await pool.query('INSERT INTO orio_gas.local_company_bundle_submissions VALUES($1,$2,$3,$4,$5)',
+  [q.transactionId,input.operationId,operation.transactionHash,input.relayerAddress,bundleCalldataSha256]);
+ await assert.rejects(settle({},'e'.repeat(64)),/exact staged relayer/);
+ assert.equal((await settle({reverted:true})).status,'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED');
+ await assert.rejects(settle({debit:1000}),/negative|insufficient/i);
+ assert.deepEqual((await ledger.verify()).head,held);
+ for(const table of ['costs','closures','local_company_bundle_receipts'])
+  assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+table)).rows[0].n,'0');
+ const [first,second]=await Promise.all([settle(),settle()]);
+ assert.deepEqual(first,second);
+ assert.equal(first.status,'DISPOSABLE_COMPANY_BASE_GAS_SETTLED');
+ assert.ok('chargeUnits' in first.closure);
+ assert.equal(first.closure.chargeUnits,'1120');
+ assert.equal(first.closure.refundUnits,'1220');
+ assert.equal(first.treasury.relayerReimbursementWei,'1201');
+ assert.equal(first.financialExecutionEnabled,false);
+ assert.equal(await balance(ledger,account.prepaid),'8880');
+ assert.equal(await balance(ledger,account.expense),'1120');
+ assert.equal(await balance(ledger,account.ethAvailable),'8799');
+ assert.equal(await balance(ledger,account.ethHeld),'0');
+ assert.equal(await balance(ledger,relayer),'81');
+ assert.equal((await ledger.balances()).some(row=>/^(reserve|customer|company_fee|holder)/.test(row.id)),false);
+ const closed=await ledger.verify();
+ assert.equal(closed.ok,true);
+ assert.equal(closed.head.sequence,'5');
+ await assert.rejects(settle({debit:1202}),/Conflicting company bundle closure/);
+ assert.deepEqual((await ledger.verify()).head,closed.head);
+ await assert.rejects(pool.query('TRUNCATE orio_gas.local_company_bundle_receipts'),/append-only/i);
+}));
+
 test('Base rehearsal rejects a nonlocal connection string before contacting RPC or PostgreSQL',async()=>{
  const pool=new Pool({connectionString:'postgresql://postgres@database.invalid/orio_control'});
  const source={sourceId:'never',async request(){throw Error('Unexpected provider request');}};
  try{
   await assert.rejects(new GasControls(pool).rehearseBaseGasReceipt(source,source,baseFeeInput(),'f'.repeat(64),'f'.repeat(64)),/disposable local/);
+  await assert.rejects(new GasControls(pool).rehearseCompanyBaseGasReceipt(source,source,{
+   ...baseFeeInput(),bundleCalldataSha256:'f'.repeat(64),
+  },'f'.repeat(64),'f'.repeat(64)),/disposable local/);
  }finally{await pool.end();}
 });
 

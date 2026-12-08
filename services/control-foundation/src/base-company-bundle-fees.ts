@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chainAddress,chainHash,chainIdentifier,chainObject,chainQuantity } from './chain-evidence.ts';
 import { observeFinalizedBaseBundleFees } from './base-gas-reconciliation.ts';
-import { bindBaseWalletFeeBasis } from './base-network-fees.ts';
 import { gasDigest,gasUnits,reconcileGas,validateGasQuote } from './gas-policy.ts';
 import type { GasCost,GasQuote } from './gas-policy.ts';
 import type { ExpectedUserOperation } from './finalized-user-operation.ts';
@@ -14,9 +13,9 @@ const handleOpsSelector='0x765e827f';
 const zeroAddress='0x'+'0'.repeat(40);
 
 export function bindCompanyBaseBundleQuote(walletActionDigest:string,feeBasisDigest:string,relayerAddress:string){
- if(!shaPattern.test(feeBasisDigest))throw Error('Invalid company Base fee basis digest');
+ if(!shaPattern.test(walletActionDigest)||!shaPattern.test(feeBasisDigest))throw Error('Invalid company Base fee basis digest');
  const relayer=chainAddress(relayerAddress);
- return bindBaseWalletFeeBasis(walletActionDigest,gasDigest(['ORIO-COMPANY-BASE-BUNDLE/v1',feeBasisDigest,relayer]));
+ return gasDigest(['ORIO-BASE-WALLET-QUOTE/company-v1',walletActionDigest,feeBasisDigest,relayer]);
 }
 
 /** From the trusted release and submission archive, not the customer request.

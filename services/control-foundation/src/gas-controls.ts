@@ -3,6 +3,7 @@ import type { Posting, Receipt } from './ledger.ts';
 import { gasDigest, gasReference, gasUnits, reconcileGas, validateGasCost, validateGasQuote } from './gas-policy.ts';
 import type { GasCost, GasQuote } from './gas-policy.ts';
 import { previewFinalizedBaseGas } from './base-gas-reconciliation.ts';
+import { previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
 import { createHash } from 'node:crypto';
 import { chainObject } from './chain-evidence.ts';
 
@@ -381,6 +382,71 @@ export class GasControls {
       await this.recordCostLocked(client,id,quote,observed.cost);
       const closure=await this.settleLocked(client,id,quote,policyDigest);
       return {scope:'DISPOSABLE_LOCAL_BASE_GAS_REHEARSAL' as const,closure,financialExecutionEnabled:false};
+    });
+  }
+
+  /** Atomic company-relayer settlement against a trusted, pre-staged submission in a local fixture. */
+  async rehearseCompanyBaseGasReceipt(
+    first:Parameters<typeof previewFinalizedCompanyBaseGas>[0],second:Parameters<typeof previewFinalizedCompanyBaseGas>[1],
+    input:Parameters<typeof previewFinalizedCompanyBaseGas>[2],policyDigest:string,signedPayloadDigest:string,
+  ){
+    const context=structuredClone(input);
+    if(![policyDigest,signedPayloadDigest].every(value=>/^[a-f0-9]{64}(?![\s\S])/.test(value)))
+      throw Error('Exact company gas policy and signed payload identity required');
+    const url=new URL(this.pool.options.connectionString??'about:blank'),db=url.pathname.slice(1);
+    if(url.protocol!=='postgresql:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username!=='postgres'||
+      url.search||url.hash||!/^orio_test_gas_[a-f0-9]{32}(?![\s\S])/.test(db))
+      throw Error('Company gas rehearsal requires a disposable local PostgreSQL database');
+
+    const proof=await previewFinalizedCompanyBaseGas(first,second,context);
+    const id=context.quote.transactionId;
+    const {cost,treasury}=proof;
+    return this.transaction(async client=>{
+      const identity=(await client.query('SELECT current_database() AS db,session_user AS role')).rows[0];
+      if(identity?.db!==db||identity.role!=='postgres')throw Error('Unexpected company gas rehearsal database identity');
+      const {quote}=await this.locked(client,id);
+      if(gasDigest(quote)!==gasDigest(context.quote))throw Error('Company gas receipt differs from the committed hold');
+      const binding=(await client.query(`
+        SELECT c.native_hash,c.relayer,c.calldata_digest,b.execution_ref,b.signed_payload_digest
+        FROM orio_gas.local_company_bundle_submissions c
+        JOIN orio_gas.execution_bindings b USING(transaction_id,operation_id)
+        JOIN orio_gas.submissions s USING(transaction_id,operation_id)
+        JOIN orio_gas.signing_preparations p ON p.transaction_id=s.transaction_id AND p.operation_id=s.operation_id
+          AND p.prepared_ref=s.execution_ref
+        WHERE c.transaction_id=$1 AND c.operation_id=$2`,[id,context.operationId])).rows[0];
+      if(binding?.native_hash!==context.operation.transactionHash.toLowerCase()||
+        binding.relayer!==context.relayerAddress.toLowerCase()||binding.calldata_digest!==context.bundleCalldataSha256||
+        binding.execution_ref!==cost.executionRef||binding.signed_payload_digest!==signedPayloadDigest)
+        throw Error('Company receipt lacks the exact staged relayer transaction and signed operation');
+
+      const prior=await this.closure(client,id);
+      if(prior){
+        const posted=(await client.query('SELECT evidence_digest,treasury FROM orio_gas.local_company_bundle_receipts WHERE transaction_id=$1',[id])).rows[0];
+        if(prior.kind!=='SETTLED'||prior.policy_digest!==policyDigest||posted?.evidence_digest!==cost.evidenceDigest||
+          gasDigest(posted.treasury)!==gasDigest(treasury))throw Error('Conflicting company bundle closure');
+        return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure:prior.result,treasury,financialExecutionEnabled:false};
+      }
+      if(proof.projection.status!=='PROJECTED')
+        return {status:'DISPOSABLE_COMPANY_BASE_GAS_REVIEW_REQUIRED' as const,closure:proof.projection,treasury,financialExecutionEnabled:false};
+      if(await this.recordCostLocked(client,id,quote,cost)!=='RECORDED')throw Error('Company network expense could not be recorded');
+      const closure=await this.settleLocked(client,id,quote,policyDigest);
+      if(closure.status!=='SETTLED')throw Error('Company gas hold could not be fully closed');
+
+      // The expense and hold release initially reduce the EntryPoint balance by the network cost.
+      // Move the remaining difference between company ETH accounts to match both on-chain balances.
+      const net=BigInt(treasury.relayerNetChangeWei);
+      let sequence:string|null=null;
+      if(net!==0n){
+        const entryPoint=gasAccounts(quote).ethAvailable,relayer='gas_base_relayer_eth_'+binding.relayer;
+        await this.account(client,relayer,'native:8453:ETH','debit');
+        sequence=(await this.journal(client,'gas_company_relayer:'+gasDigest(id),'Company EntryPoint and relayer ETH reconciliation',[
+          {accountId:entryPoint,side:net>0n?'credit':'debit',units:String(net>0n?net:-net)},
+          {accountId:relayer,side:net>0n?'debit':'credit',units:String(net>0n?net:-net)},
+        ])).sequence;
+      }
+      await client.query('INSERT INTO orio_gas.local_company_bundle_receipts VALUES($1,$2,$3::jsonb,$4)',
+        [id,cost.evidenceDigest,JSON.stringify(treasury),sequence]);
+      return {status:'DISPOSABLE_COMPANY_BASE_GAS_SETTLED' as const,closure,treasury,financialExecutionEnabled:false};
     });
   }
 
