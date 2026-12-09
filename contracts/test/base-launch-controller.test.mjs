@@ -476,7 +476,18 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  ok(await f.call(pythAdapter,'set',[100_000_000,f.time()]));
  ok(await f.call(streamsAdapter,'set',[100_000_000,f.time()]));
  const exactOpening=[draft.approvalSetDigest,opening,f.time()+120n];
- const opened=await f.govern(controller,'openIssuance',exactOpening);ok(opened);
+ const openingCalldata=controller.api.encodeFunctionData('openIssuance',exactOpening),openingSalt=id('reviewed opening operation');
+ const openArgs=[getAddress(controller.address),0n,openingCalldata,ZeroHash,openingSalt];
+ const [openingId]=await f.read(f.authority,'hashOperation',openArgs);
+ const openingDraft={...draft,status:'UNSIGNED_ISSUANCE_OPENING_DRAFT',calldata:openingCalldata,openingEvidenceDigest:opening,
+  authorizationExpiresAt:String(exactOpening[2])};
+ const openingTx=(stage)=>({...openingDraft,timelock:{...draft.timelock,operationId:openingId,salt:openingSalt,
+  status:stage==='schedule'?'UNSIGNED_TIMELOCK_SCHEDULE':'UNSIGNED_TIMELOCK_EXECUTION',
+  data:f.authority.api.encodeFunctionData(stage,stage==='schedule'?[...openArgs,5n]:openArgs)}});
+ ok(await reviewSignature(openingTx('schedule'),'schedule'));
+ rejected(await f.call(controller,'purchase',purchase));
+ f.advance(5);
+ const opened=await reviewSignature(openingTx('execute'),'execute');ok(opened);
  assert.deepEqual([...f.logs(opened,controller).find(log=>log.name==='IssuanceOpened').args],exactOpening);
  assert.equal((await f.read(controller,'launchOpeningDigest'))[0],opening);
  rejected(await f.govern(controller,'openIssuance',[draft.approvalSetDigest,id('replacement opening'),f.time()+120n]));

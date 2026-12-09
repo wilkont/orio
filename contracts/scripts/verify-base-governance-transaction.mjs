@@ -13,6 +13,7 @@ const timelock=new Interface([
  'function schedule(address,uint256,bytes,bytes32,bytes32,uint256)',
  'function execute(address,uint256,bytes,bytes32,bytes32) payable',
 ]);
+const issuance=new Interface(['function commitLaunch(bytes32,uint48)','function openIssuance(bytes32,bytes32,uint48)']);
 const matches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
 const pinned=(bytes,expected)=>Buffer.isBuffer(bytes)&&bytes.length>0&&bytes.length<=65536&&
  typeof expected==='string'&&digest.test(expected)&&sha(bytes)===expected;
@@ -33,7 +34,7 @@ export function verifyBaseGovernanceTransaction(input){
     approved.schemaVersion!==1||approved.draftDigest!==expectedDraftDigest||!matches(hash,approved.operationId)||
     approved.operationId!==txDraft?.operationId||approved.stage!==(scheduling?'schedule':'execute')||
     (!scheduling&&txDraft?.status!=='UNSIGNED_TIMELOCK_EXECUTION')||
-    draft.status!=='UNSIGNED_ACTIVATION_DRAFT'||draft.financialExecutionEnabled!==false||draft.chainId!=='8453'||
+    !['UNSIGNED_ACTIVATION_DRAFT','UNSIGNED_ISSUANCE_OPENING_DRAFT'].includes(draft.status)||draft.financialExecutionEnabled!==false||draft.chainId!=='8453'||
     !matches(address,approved.signer)||!matches(address,txDraft.to)||txDraft.to!==draft.authority||txDraft.value!=='0'||
     !matches(hex,txDraft.data)||!matches(/^[1-9][0-9]{0,14}(?![\s\S])/,draft.authorizationExpiresAt)||
     !Number.isSafeInteger(nowMs)||nowMs<0||!Number.isSafeInteger(approved.expiresAtMs)||
@@ -43,11 +44,18 @@ export function verifyBaseGovernanceTransaction(input){
     !Array.isArray(draft.governance?.[scheduling?'proposers':'executors'])||
     !draft.governance[scheduling?'proposers':'executors'].includes(approved.signer))
   throw Error('Governance approval scope, role or expiry is invalid');
+ const opening=draft.status==='UNSIGNED_ISSUANCE_OPENING_DRAFT';
+ if(!matches(hash,draft.approvalSetDigest)||draft.approvalSetDigest===ZeroHash||
+    opening&&(!matches(hash,draft.openingEvidenceDigest)||draft.openingEvidenceDigest===ZeroHash))
+  throw Error('Missing exact governance commitment digest');
+ const expiry=BigInt(draft.authorizationExpiresAt);
+ const required=opening?issuance.encodeFunctionData('openIssuance',[draft.approvalSetDigest,draft.openingEvidenceDigest,expiry]):
+   issuance.encodeFunctionData('commitLaunch',[draft.approvalSetDigest,expiry]);
  const args=[...timelock.decodeFunctionData(approved.stage,txDraft.data)];
  const [target,value,action,predecessor,salt,delay]=args;
  const actualId=keccak256(AbiCoder.defaultAbiCoder().encode(['address','uint256','bytes','bytes32','bytes32'],args.slice(0,5)));
  if(timelock.encodeFunctionData(approved.stage,args)!==txDraft.data||target.toLowerCase()!==draft.target||value!==0n||
-    action!==draft.calldata||predecessor!==ZeroHash||txDraft.predecessor!==ZeroHash||salt!==txDraft.salt||
+    action!==required||action!==draft.calldata||predecessor!==ZeroHash||txDraft.predecessor!==ZeroHash||salt!==txDraft.salt||
     actualId!==approved.operationId||scheduling&&String(delay)!==draft.minimumTimelockDelay)
   throw Error('Timelock action differs from the exact activation commitment');
  if(typeof approved.unsignedType2!=='string'||!hex.test(approved.unsignedType2)||

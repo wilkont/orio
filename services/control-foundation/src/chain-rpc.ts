@@ -326,18 +326,18 @@ export class HttpsBaseDeploymentBalanceReader {
  }
 }
 
-/** One ABI-shaped TimelockController hashOperation read for the fixed launch call. */
+/** ABI-shaped TimelockController hashOperation reads for the two fixed launch calls. */
 function baseLaunchOperationHash(data:string):boolean {
-  if(!/^0x8065657f[0-9a-f]{576}(?![\s\S])/.test(data))return false;
+  if(!/^0x8065657f(?:[0-9a-f]{576}|[0-9a-f]{640})(?![\s\S])/.test(data))return false;
   const fields=data.slice(10).match(/.{64}/g);
-  if(!fields||fields.length!==9)return false;
+  if(!fields)return false;
   const word=(n:bigint)=>n.toString(16).padStart(64,'0');
-  return /^0{24}[0-9a-f]{40}$/.test(fields[0]!)&&fields[0]!==word(0n)&&fields[1]===word(0n)&&
-    fields[2]===word(160n)&&fields[3]===word(0n)&&fields[4]!==word(0n)&&fields[5]===word(68n)&&
-    /^49185194[0-9a-f]{56}$/.test(fields[6]!)&&
-    /^[0-9a-f]{8}0{52}[0-9a-f]{4}$/.test(fields[7]!)&&/^[0-9a-f]{8}0{56}$/.test(fields[8]!)&&
-    BigInt('0x'+fields[6]!.slice(8)+fields[7]!.slice(0,8))!==0n&&
-    BigInt('0x'+fields[7]!.slice(60)+fields[8]!.slice(0,8))!==0n;
+  if(!/^0{24}[0-9a-f]{40}$/.test(fields[0]!)||fields[0]===word(0n)||fields[1]!==word(0n)||
+     fields[2]!==word(160n)||fields[3]!==word(0n)||fields[4]===word(0n))return false;
+  const payload=fields.slice(6).join('');
+  const decoded=fields[5]===word(68n)?/^49185194([0-9a-f]{64})0{52}([0-9a-f]{12})0{56}$/.exec(payload):
+    fields[5]===word(100n)?/^0174d2af([0-9a-f]{64})([0-9a-f]{64})0{52}([0-9a-f]{12})0{56}$/.exec(payload):null;
+  return decoded!==null&&decoded.slice(1).every(value=>BigInt('0x'+value)!==0n);
 }
 
 function singlePythFee(data:string):boolean{

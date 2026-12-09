@@ -54,6 +54,25 @@ test('launch storage RPC reads only the canonical native USDC implementation slo
  assert.equal(requests,1);
 });
 
+test('issuance opening operation hash admits only canonical bytes and nonzero commitments',async()=>{
+ const word=(n:bigint)=>n.toString(16).padStart(64,'0');
+ const to='0x'+'b'.repeat(40),pin={blockHash:'0x'+'c'.repeat(64),requireCanonical:true};
+ const build=(approval:string,evidence:string,expiresAt:bigint)=>'0x8065657f'+word(5n)+word(0n)+word(160n)+word(0n)+word(42n)+word(100n)+
+  ('0174d2af'+approval+evidence+word(expiresAt)).padEnd(256,'0');
+ const approval='1'.repeat(64),evidence='2'.repeat(64),valid=build(approval,evidence,300n),operationId='0x'+'3'.repeat(64);
+ let requests=0;
+ const launch=new HttpsBaseLaunchReader({sourceId:'read-only',endpoint:'https://rpc.example.invalid'},async (_url,init)=>{
+  requests++;
+  assert.deepEqual(JSON.parse(String(init?.body)).params,[{to,data:valid},pin]);
+  return Response.json({jsonrpc:'2.0',id:1,result:operationId});
+ });
+ assert.equal(await launch.request('eth_call',[{to,data:valid},pin]),operationId);
+ for(const data of [build(approval,word(0n),300n),build(word(0n),evidence,300n),build(approval,evidence,1n<<48n),
+  valid.replace('0174d2af','49185194'),valid.slice(0,-1)+'1'])
+  await assert.rejects(launch.request('eth_call',[{to,data},pin]),/Unsupported/);
+ assert.equal(requests,1);
+});
+
 test('launch transport adds only the canonical hash read for the exact activation envelope',async()=>{
  const word=(n:bigint)=>n.toString(16).padStart(64,'0');
  const to='0x'+'b'.repeat(40),pin={blockHash:'0x'+'c'.repeat(64),requireCanonical:true};

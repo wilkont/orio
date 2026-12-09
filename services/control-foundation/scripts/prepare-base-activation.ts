@@ -1,9 +1,13 @@
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { collectBaseActivationApprovals,prepareBaseActivation,prepareBaseActivationApprovalRequests } from '../src/base-launch-preflight.ts';
 import type { BaseTimelockDraftRequest } from '../src/base-launch-preflight.ts';
-import { HttpsBaseLaunchReader, parseRpcHeaders } from '../src/chain-rpc.ts';
+import { HttpsBaseLaunchReader,HttpsBaseSettlementReader,parseRpcHeaders } from '../src/chain-rpc.ts';
+import { verifyBaseLedgerAdmission } from '../src/base-ledger-admission.ts';
+import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
+import { prepareBaseIssuanceOpeningRequest,readBaseIssuanceReconciliation } from '../src/base-issuance-authorization.ts';
 import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
 import { maximumRuntimeManifestBytes } from '../src/runtime-contract-evidence.ts';
 import { baseLegalFiles } from '../src/base-launch-legal.ts';
@@ -12,14 +16,23 @@ import {baseProviderFiles} from '../src/base-launch-providers.ts';
 import type {BaseProviderDocuments} from '../src/base-launch-providers.ts';
 import {baseRecoveryFiles,type BaseRecoveryDocuments} from '../src/base-launch-recovery.ts';
 
-const [bundle,trustDigest,output,stage,argument,expiry]=process.argv.slice(2);
+const [bundle,trustDigest,output,stage,argument,expiry,openingExtra,openingDeadline]=process.argv.slice(2);
+const hash=/^[a-f0-9]{64}(?![\s\S])/;
+const validPin=(pin:string|undefined):pin is string=>typeof pin==='string'&&hash.test(pin);
 const signingRequest=stage==='--prepare-approvals'&&process.argv.length===8&&argument&&expiry&&/^[1-9][0-9]{0,15}$/.test(expiry)?
   {signerId:argument,expiresAt:Number(expiry)}:undefined;
 const collect=stage==='--collect-approvals'&&process.argv.length===6;
-const timelock:BaseTimelockDraftRequest|undefined=stage==='--schedule'&&process.argv.length===6?{stage:'schedule'}:
-  stage==='--execute'&&process.argv.length===7&&argument?{stage:'execute',expectedOperationId:argument}:undefined;
-if ((process.argv.length!==5&&!timelock&&!signingRequest&&!collect)||!bundle||!trustDigest||!/^[a-f0-9]{64}(?![\s\S])/.test(trustDigest)||!output?.endsWith('.json')) {
+const openingRequest=stage==='--prepare-opening-approval'&&process.argv.length===10&&validPin(argument)&&validPin(expiry)&&
+ openingExtra&&openingDeadline&&/^[1-9][0-9]{0,15}(?![\s\S])/.test(openingDeadline)?
+ {writerTrustDigest:argument,reconciliationDigest:expiry,signerId:openingExtra,expiresAt:Number(openingDeadline)}:undefined;
+const openingTimelock:BaseTimelockDraftRequest|undefined=validPin(argument)&&validPin(expiry)?
+ (stage==='--opening-schedule'&&process.argv.length===8?{stage:'schedule'}:
+  stage==='--opening-execute'&&process.argv.length===9&&openingExtra?{stage:'execute',expectedOperationId:openingExtra}:undefined):undefined;
+const timelock:BaseTimelockDraftRequest|undefined=openingTimelock??(stage==='--schedule'&&process.argv.length===6?{stage:'schedule'}:
+  stage==='--execute'&&process.argv.length===7&&argument?{stage:'execute',expectedOperationId:argument}:undefined);
+if ((process.argv.length!==5&&!timelock&&!signingRequest&&!collect&&!openingRequest)||!bundle||!validPin(trustDigest)||!output?.endsWith('.json')) {
   console.error('Usage: node scripts/prepare-base-activation.ts private-release-bundle expected-trust-sha256 new-output.json [--schedule | --execute reviewed-operation-id | --prepare-approvals signer-id expires-at-epoch-ms | --collect-approvals]');
+  console.error('Issuance opening: --prepare-opening-approval writer-trust-sha256 reconciliation-sha256 signer-id expires-at-epoch-ms | --opening-schedule writer-trust-sha256 fresh-reconciliation-sha256 | --opening-execute writer-trust-sha256 fresh-reconciliation-sha256 reviewed-operation-id');
   process.exitCode=2;
 } else {
   try {
@@ -40,13 +53,14 @@ if ((process.argv.length!==5&&!timelock&&!signingRequest&&!collect)||!bundle||!t
       } finally {await fd.close();}
     };
     const parse=async(name:string)=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await load(name)));
-    const reader=(slot:'FIRST'|'SECOND')=>{
+    const config=(slot:'FIRST'|'SECOND')=>{
       const endpoint=process.env[`ORIO_RUNTIME_RPC_${slot}`];
       if (!endpoint) throw Error('Missing runtime provider');
       const sourceId=new URL(endpoint).hostname;
       const headers=parseRpcHeaders(process.env[`ORIO_RUNTIME_RPC_${slot}_HEADERS`]);
-      return new HttpsBaseLaunchReader(headers?{sourceId,endpoint,headers}:{sourceId,endpoint});
+      return headers?{sourceId,endpoint,headers}:{sourceId,endpoint};
     };
+    const reader=(slot:'FIRST'|'SECOND')=>new HttpsBaseLaunchReader(config(slot));
     const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries,documents,providerDocuments,recoveryDocuments]=await Promise.all([
       parse('deployment.json'),signingRequest||collect?undefined:parse('approvals.json'),load('trust-registry.json'),
       load('runtime-contracts.json',maximumRuntimeManifestBytes),
@@ -64,6 +78,28 @@ if ((process.argv.length!==5&&!timelock&&!signingRequest&&!collect)||!bundle||!t
       const collected=collectBaseActivationApprovals({...input,unsignedRequests,detachedSignatures});
       await writeFile(output,JSON.stringify(collected,null,2)+'\n',{flag:'wx',mode:0o600});
       console.log('Wrote five verified detached approvals for activation preflight.');
+    }else if(openingRequest||openingTimelock){
+      const [permit,writerTrustBytes,activationArchiveBytes,reconciliationBytes,openingPermit,freshReconciliationBytes]=await Promise.all([
+        parse('ledger-install-permit.json'),load('ledger-writer-trust.json'),load('activation-archive.json'),load('opening-reconciliation.json'),
+        openingTimelock?parse('issuance-opening-permit.json'):undefined,openingTimelock?load('opening-current-reconciliation.json'):undefined,
+      ]);
+      const pinnedBytes=openingRequest?reconciliationBytes:freshReconciliationBytes!;
+      if(createHash('sha256').update(pinnedBytes).digest('hex')!==expiry)throw Error('Opening reconciliation differs from the exact independent pin');
+      const admission=await verifyBaseLedgerAdmission({permit,writerTrustBytes,expectedWriterTrustDigest:argument!,deployment,approvals,
+        gateEvidence:input.gateEvidence,launchTrustBytes:trustRegistryBytes,expectedLaunchTrustDigest:trustDigest,
+        legalDocuments:input.legalDocuments,recoveryDocuments:input.recoveryDocuments,activationArchiveBytes,runtimeManifest,
+        first:new HttpsBaseSettlementReader(config('FIRST')),second:new HttpsBaseSettlementReader(config('SECOND'))});
+      const now=Date.now();
+      const {approvalSetDigest,earliestExpiryMs}=verifyBaseActivationApprovalSet({...input,approvals,evaluatedAtMs:now});
+      if(openingRequest&&openingRequest.expiresAt>earliestExpiryMs)throw Error('Opening approval outlives the underlying release');
+      const result=openingRequest?prepareBaseIssuanceOpeningRequest({admission,approvalSetDigest,reconciliationBytes,
+        trustBytes:trustRegistryBytes,expectedTrustDigest:trustDigest,signerId:openingRequest.signerId,issuedAt:now,
+        expiresAt:openingRequest.expiresAt}):
+        await prepareBaseActivation({...input,approvals,first:reader('FIRST'),second:reader('SECOND'),timelock:openingTimelock!,
+          opening:{admission,reconciliationBytes,permit:openingPermit,
+            fresh:readBaseIssuanceReconciliation(freshReconciliationBytes!,admission,approvalSetDigest)}});
+      await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});
+      console.log('Wrote unsigned Base issuance opening material.');
     }else{
       const result=signingRequest?prepareBaseActivationApprovalRequests({...input,...signingRequest}):
         await prepareBaseActivation({...input,approvals,first:reader('FIRST'),second:reader('SECOND'),...(timelock?{timelock}:{})});
