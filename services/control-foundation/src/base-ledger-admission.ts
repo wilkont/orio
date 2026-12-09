@@ -186,11 +186,20 @@ export function verifyPausedBaseLedgerAwsReadback(
 
 /** Compare paused AWS metadata with pinned target values without asserting signed admission. */
 export function verifyPausedBaseLedgerTarget(expected:PausedBaseLedgerTarget,evidence:unknown,now=Date.now()){
+ return verifyBaseLedgerTarget(expected,evidence,0,now);
+}
+
+/** Opening evidence requires the exact installed writer running at bounded concurrency. */
+export function verifyRunningBaseLedgerTarget(expected:PausedBaseLedgerTarget,evidence:unknown,now=Date.now()){
+ return verifyBaseLedgerTarget(expected,evidence,1,now);
+}
+
+function verifyBaseLedgerTarget(expected:PausedBaseLedgerTarget,evidence:unknown,expectedConcurrency:0|1,now:number){
  const raw=chainObject(evidence),{observedAt}=raw;
  if(!exact(raw,['observedAt','identity','rds','function','concurrency'])||
     !Number.isSafeInteger(now)||now<0||typeof observedAt!=='number'||!Number.isSafeInteger(observedAt)||
     observedAt<0||observedAt>now||now-observedAt>300_000)
-  throw Error('Paused AWS readback is stale or the installation permit expired');
+  throw Error('AWS readback is stale or invalid');
  const identity=chainObject(raw.identity),rds=chainObject(raw.rds);
  const fn=chainObject(raw.function),concurrency=chainObject(raw.concurrency);
  const observedInstances=rds.DBInstances;
@@ -205,13 +214,13 @@ export function verifyPausedBaseLedgerTarget(expected:PausedBaseLedgerTarget,evi
  const settings=chainObject(chainObject(fn.Environment).Variables),vpc=chainObject(fn.VpcConfig);
  const dbNetwork=chainObject(db.DBSubnetGroup);
  if(fn.FunctionArn!==expected.functionVersionArn||fn.CodeSha256!==expected.codeSha256Base64||fn.Role!==expected.executionRoleArn||
-    fn.State!=='Active'||fn.LastUpdateStatus!=='Successful'||concurrency.ReservedConcurrentExecutions!==0||
+    fn.State!=='Active'||fn.LastUpdateStatus!=='Successful'||concurrency.ReservedConcurrentExecutions!==expectedConcurrency||
     typeof vpc.VpcId!=='string'||!/^vpc-[a-f0-9]{8,32}$/.test(vpc.VpcId)||dbNetwork.VpcId!==vpc.VpcId||
     !Array.isArray(vpc.SubnetIds)||vpc.SubnetIds.length===0||vpc.SubnetIds.some(x=>!text(x,/^subnet-[a-f0-9]{8,32}$/))||
     !Array.isArray(vpc.SecurityGroupIds)||vpc.SecurityGroupIds.length===0||vpc.SecurityGroupIds.some(x=>!text(x,/^sg-[a-f0-9]{8,32}$/))||
     !exact(settings,pausedBaseLedgerEnvironmentKeys)||settings.ORIO_LEDGER_MODE!=='BASE_LEDGER_PAUSED'||
     settings.ORIO_DATABASE_HOST!==expected.databaseHost||settings.ORIO_DATABASE_NAME!==expected.databaseName||
     settings.ORIO_DATABASE_USER!==expected.databaseLogin||settings.ORIO_LEDGER_INSTALL_AUTHORIZATION_ID!==expected.authorizationId)
-  throw Error('AWS private ledger version is not the exact paused worker');
+  throw Error(expectedConcurrency===0?'AWS private ledger version is not the exact paused worker':'AWS private ledger version is not the exact running worker');
  return {observedAt};
 }

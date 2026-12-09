@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { observeBaseSettlement, verifyActivatedBaseDeployment } from '../src/base-settlement-observer.ts';
 import type { BaseSettlementReader } from '../src/base-settlement-observer.ts';
 import { AutonomousSettlement } from '../src/autonomous-settlement.ts';
@@ -9,12 +9,15 @@ import { autonomousTopics } from '../src/finalized-autonomous.ts';
 import type { AutonomousDeployment } from '../src/finalized-autonomous.ts';
 import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
 import { baseLedgerAdmissionBytes, prepareBaseLedgerInstallCommand, prepareBaseLedgerWriterEvidence, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
-import { collectPausedBaseLedgerAwsReadback } from '../src/base-ledger-aws-readback.ts';
+import { collectPausedBaseLedgerAwsReadback,collectRunningBaseLedgerAwsReadback } from '../src/base-ledger-aws-readback.ts';
+import { observeHostedBaseLedgerOpening } from '../src/base-ledger-opening.ts';
+import { initialMonetaryState } from '../src/monetary-engine.ts';
 import type { BaseLedgerAdmission } from '../src/base-ledger-admission.ts';
 import { approvalBytes, gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { gasDigest } from '../src/gas-policy.ts';
-import type { HttpsBaseLedgerWriterReader } from '../src/chain-rpc.ts';
+import type { BaseCustodyReader,HttpsBaseLedgerWriterReader } from '../src/chain-rpc.ts';
+import { circleImplementationSlot } from '../src/chain-rpc.ts';
 import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
 
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
@@ -26,6 +29,7 @@ const deployment:AutonomousDeployment={id:'base-production-candidate',chainId:'8
  controller:address(1),currency:address(2),vault:address(3),claims:address(4),companyRecipient:address(5),
  master:'0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',masterDecimals:6};
 const authority=address(6);
+const oracle=address(61),implementation=address(62);
 const activation={transactionHash:hash(20),logIndex:'2',approvalSetDigest:hash(22),operationId:hash(23),
  timelockLogIndex:'3',authorizationExpiresAt:'950'};
 const receipt={action:'payout' as const,transactionHash:hash(21),logIndex:'4'};
@@ -34,20 +38,25 @@ const bindings=new Map([['0x3c2b3f54',activation.approvalSetDigest],['0x4b178bd3
  ['0xfbfa77cf',addrWord(deployment.vault)],['0xa247bc32',addrWord(deployment.claims)]]);
 const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
  Object.entries({'controller':deployment.controller,'currency':deployment.currency,'reserve-vault':deployment.vault,
- 'withdrawal-claims':deployment.claims,'master':deployment.master,'launch-authority':authority}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
+ 'withdrawal-claims':deployment.claims,'master':deployment.master,'launch-authority':authority,'reserve-oracle':oracle,
+ 'master-implementation':implementation}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
 
 function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number;differentUnits?:boolean;wrongCommitment?:boolean;
  badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean;approvalSetDigest?:string;
  openingEvidenceDigest?:string;differentOpening?:boolean}={}){
  const expiry=opts.expiry??950,expiryWord=hash(expiry);
  const approved=opts.approvalSetDigest??activation.approvalSetDigest;
- const reader=(sourceId:string):BaseSettlementReader=>({sourceId,async request(method,params){
+ const reader=(sourceId:string):BaseSettlementReader&BaseCustodyReader=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
   if(method==='eth_getBlockByNumber'){
    const n=params[0]==='finalized'?15:Number(BigInt(String(params[0])));
    return {number:quantity(n),hash:hash(n),timestamp:quantity(900+n)};
   }
   if(method==='eth_getCode')return '0x60';
+  if(method==='eth_getStorageAt'){
+   assert.deepEqual(params,[deployment.master,circleImplementationSlot,{blockHash:hash(15),requireCanonical:true}]);
+   return addrWord(implementation);
+  }
   if(method==='eth_call'){
    assert.deepEqual(params[1],{blockHash:hash(15),requireCanonical:true});
    const call=params[0] as {to:string;data:string};
@@ -55,7 +64,19 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number
     assert.equal(call.data,'0x7958004c'+activation.operationId.slice(2));
     return hash(opts.incomplete?2:3);
    }
+   if(call.to===deployment.vault||call.to===deployment.claims){
+    if(call.data==='0xf77c4791')return addrWord(deployment.controller);
+    if(['0xd2541e44','0x38d52e0f'].includes(call.data))return addrWord(deployment.master);
+    return hash(0);
+   }
+   if(call.to===deployment.master)return hash(call.data==='0x313ce567'?6:0);
+   if(call.to===deployment.currency)return hash(0);
+   const genesis='0x'+(10n**36n).toString(16).padStart(64,'0');
+   if(call.to===oracle&&call.data==='0x57de26a4')return genesis+hash(1).slice(2);
    assert.equal(call.to,deployment.controller);
+   if(call.data==='0x7dc0d1d0')return addrWord(oracle);
+   if(call.data==='0xd479ad24')return genesis;
+   if(['0x1219a4e4','0x78f2605c'].includes(call.data))return hash(0);
    if(call.data==='0x37935e27')return opts.differentOpening&&sourceId==='second'?hash(24):opts.openingEvidenceDigest??hash(24);
    return call.data==='0x3c2b3f54'?opts.wrongCommitment?hash(666):approved:bindings.get(call.data);
   }
@@ -154,7 +175,7 @@ test('hosted writer requires an installed TLS scope, exact manifested runtime an
  await assert.rejects(AutonomousSettlement.forHostedBaseWriter(pool({},false),authorizationId,reader),/release binding/);
 });
 
-async function admittedFixture(recoveryTime=911000){
+async function admittedFixture(recoveryTime=911000,openingEvidenceDigest=hash(24)){
  const releaseKeys=generateKeyPairSync('ed25519'),writerKeys=generateKeyPairSync('ed25519');
  const authority=(pair:typeof releaseKeys,id:string,roles:readonly string[])=>Buffer.from(JSON.stringify([
   {id,principalId:id,roles,publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}),revoked:false},
@@ -180,7 +201,7 @@ async function admittedFixture(recoveryTime=911000){
  const expectedLaunchTrustDigest=sha(launchTrustBytes),expectedWriterTrustDigest=sha(writerTrustBytes);
  const {approvalSetDigest}=verifyBaseActivationApprovalSet({deployment:release,approvals,gateEvidence,
   trustRegistryBytes:launchTrustBytes,expectedTrustDigest:expectedLaunchTrustDigest,evaluatedAtMs:911000});
- const observed=fixture({approvalSetDigest});
+ const observed=fixture({approvalSetDigest,openingEvidenceDigest});
  const result=await verifyActivatedBaseDeployment(observed);
  const activationArchiveBytes=Buffer.from(JSON.stringify({deployment,contractSetDigest:release.contractSetDigest,activation:observed.activation}));
  const p:BaseLedgerAdmission={
@@ -233,9 +254,8 @@ test('installation refuses changed customer rights or absent legal evidence befo
  }
  await assert.rejects(verifyBaseLedgerAdmission({...input,first,gateEvidence:{...input.gateEvidence,legal:null}}),/signed launch legal manifest/);
 });
-test('paused readback requires the exact physical RDS identity, immutable Lambda and zero concurrency',async()=>{
- const {input,p}=await admittedFixture(),admission=await verifyBaseLedgerAdmission(input);
- const readback={
+function awsFixture(p:BaseLedgerAdmission,concurrency=0){
+ return {
   observedAt:960000,identity:{Account:'720232346199'},
   rds:{DBInstances:[{DBInstanceArn:p.databaseArn,DbiResourceId:p.databaseResourceId,Engine:'postgres',
    DBInstanceStatus:'available',DBName:p.databaseName,PubliclyAccessible:false,StorageEncrypted:true,IAMDatabaseAuthenticationEnabled:true,
@@ -244,8 +264,12 @@ test('paused readback requires the exact physical RDS identity, immutable Lambda
    VpcConfig:{VpcId:'vpc-123abcde',SubnetIds:['subnet-123abcde'],SecurityGroupIds:['sg-123abcde']},Environment:{Variables:{
     ORIO_LEDGER_MODE:'BASE_LEDGER_PAUSED',ORIO_DATABASE_HOST:p.databaseHost,ORIO_DATABASE_NAME:p.databaseName,
     ORIO_DATABASE_USER:p.databaseLogin,ORIO_LEDGER_INSTALL_AUTHORIZATION_ID:p.authorizationId,
-   }}},concurrency:{ReservedConcurrentExecutions:0},
+   }}},concurrency:{ReservedConcurrentExecutions:concurrency},
  };
+}
+test('paused readback requires the exact physical RDS identity, immutable Lambda and zero concurrency',async()=>{
+ const {input,p}=await admittedFixture(),admission=await verifyBaseLedgerAdmission(input);
+ const readback=awsFixture(p);
  const result=verifyPausedBaseLedgerAwsReadback(admission,readback,960001);
  const configuration={...readback.function,Version:p.functionVersionArn.split(':').at(-1),Runtime:'nodejs24.x',Handler:'src/base-ledger-writer-lambda-entry.handler',
   EnvironmentKeys:Object.keys(readback.function.Environment.Variables)};
@@ -261,6 +285,9 @@ test('paused readback requires the exact physical RDS identity, immutable Lambda
  assert.deepEqual(collectPausedBaseLedgerAwsReadback(inspect,p,()=>readback.observedAt),readback);
  assert.deepEqual(calls,['sts:get-caller-identity','rds:describe-db-instances','lambda:get-function-configuration','lambda:get-function-concurrency']);
  assert.throws(()=>collectPausedBaseLedgerAwsReadback(()=>({Account:'710096437887'}),p,()=>960001),/Unexpected AWS account/);
+ assert.throws(()=>collectRunningBaseLedgerAwsReadback(inspect,p,()=>960001),/running worker/);
+ assert.deepEqual(collectRunningBaseLedgerAwsReadback((service,method,...args)=>method==='get-function-concurrency'
+  ?{ReservedConcurrentExecutions:1}:inspect(service,method,...args),p,()=>readback.observedAt),awsFixture(p,1));
  assert.throws(()=>collectPausedBaseLedgerAwsReadback((service,method,...args)=>method==='get-function-configuration'
   ? {...configuration,EnvironmentKeys:[...configuration.EnvironmentKeys,'PGPASSWORD']}
   : inspect(service,method,...args),p,()=>960001),/environment key set/);
@@ -300,6 +327,55 @@ test('paused readback requires the exact physical RDS identity, immutable Lambda
   assert.throws(()=>verifyPausedBaseLedgerAwsReadback(admission,changed,960001),/signed scope|paused worker/);
  }
  assert.throws(()=>verifyPausedBaseLedgerAwsReadback(admission,readback,965000),/permit expired/);
+});
+test('opening captures only the exact running writer and zero-liability ledger at the committed finalized cursor',async()=>{
+ const {input,p}=await admittedFixture(911000,hash(0)),admission=await verifyBaseLedgerAdmission(input);
+ const initialReadbackDigest=sha(Buffer.from('reviewed installation AWS readback'));
+ const endOfBlock=((1n<<256n)-1n).toString(),asset=`erc20:8453:${deployment.master}`;
+ const frame={configuration:admission.configuration,state:initialMonetaryState(asset,'autonomous:fixed-master',6),
+  block_number:'15',log_index:endOfBlock,version:'0',pending_units:'0',company_units:'0',
+  receipt:{status:'HOSTED_BASE_LEDGER_INSTALL_RECORDED',authorizationId:admission.authorizationId,
+   authorizationDigest:admission.authorizationDigest,readbackDigest:initialReadbackDigest,installedAtMs:'959999',financialExecutionEnabled:false},
+  activation_archive_sha256:admission.activationArchiveSha256,runtime_manifest_sha256:admission.contractSetDigest,
+  first_provider:p.providers[0],second_provider:p.providers[1]};
+ const scope={...input,admission,initialReadbackDigest,runningAwsReadback:awsFixture(p,1)};
+ const audit=(changes:{tls?:boolean;frame?:Partial<typeof frame>;hash?:string;clean?:boolean;ledgerHash?:string}={})=>{
+  const statements:string[]=[];
+  const query=async(sql:string)=>{
+   statements.push(sql);
+   if(sql.includes('current_database() AS db'))return {rows:[{db:'orio_base_ledger',owner:true,tls:changes.tls??true,standby:false}]};
+   if(sql.includes('base_install_receipts'))return {rows:[{...frame,...changes.frame}]};
+   if(sql.includes("proof->>'blockHash' AS hash"))return {rows:[{hash:changes.hash??hash(15)}]};
+   if(sql.includes('AS closed'))return {rows:[{closed:changes.clean??true}]};
+   if(sql.includes("current_setting('transaction_read_only')"))return {rows:[{read_only:'on',isolation:'repeatable read'}]};
+   if(sql.includes('FROM orio_ledger.chain_head'))return {rows:[{sequence:'0',event_hash:changes.ledgerHash??'0'.repeat(64)}]};
+   return {rows:[]};
+  };
+  const connect=async()=>({query,release:()=>statements.push('RELEASE')} as unknown as PoolClient);
+  return {connect,statements};
+ };
+ const valid=audit();
+ const result=await observeHostedBaseLedgerOpening({...scope,connect:valid.connect});
+ assert.deepEqual(result.cursor,{blockNumber:'15',blockHash:hash(15),timestamp:'915',logIndex:endOfBlock});
+ assert.equal(result.ledgerHead.sequence,'0');
+ assert.equal(result.writerVersionArn,p.functionVersionArn);
+ assert.equal(result.financialExecutionEnabled,false);
+ assert.equal(valid.statements[0],'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+ assert.deepEqual(valid.statements.slice(-2),['ROLLBACK','RELEASE']);
+ for(const [changes,error] of [
+  [{tls:false},/TLS session/],[{frame:{log_index:'2'}},/completed the common/],
+  [{frame:{receipt:{...frame.receipt,readbackDigest:'f'.repeat(64)}}},/installation receipt/],
+  [{hash:hash(19)},/canonical empty-range/],[{clean:false},/monetary activity/],
+  [{ledgerHash:'f'.repeat(64)},/journal integrity/],
+ ] as const){
+  const invalid=audit(changes);
+  await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect:invalid.connect}),error);
+  assert.deepEqual(invalid.statements.slice(-2),['ROLLBACK','RELEASE']);
+ }
+ const connect=async()=>assert.fail('Do not connect outside the approved closed state');
+ await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect,runningAwsReadback:awsFixture(p)}),/running worker/);
+ const alreadyOpened=fixture({approvalSetDigest:p.approvalSetDigest,expiry:950});
+ await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect,first:alreadyOpened.first,second:alreadyOpened.second}),/committed and closed/);
 });
 test('ledger installation denies modified package, mutable ARN, other database, wrong approval, revoked signer and expiry',async()=>{
  const {input,p,signed,authority,writerKeys}=await admittedFixture();
