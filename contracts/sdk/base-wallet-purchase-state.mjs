@@ -19,6 +19,8 @@ const ceil=(n,d)=>n/d+(n%d?1n:0n);
 /** Trusted private reader. Combine only identical finalized activation and
  * reserve checkpoints; a moving checkpoint requires another observation. */
 export async function observeBasePurchaseState(verified,input){
+ if(!/^0x[0-9a-f]{64}(?![\s\S])/.test(verified.openingEvidenceDigest)||BigInt(verified.openingEvidenceDigest)===0n)
+  throw Error('Base purchase requires a finalized issuance opening');
  if(verified.runtime.contractSetDigest!==input.contractSetDigest)throw Error('Base purchase release differs');
  const {reserve}=await verifyBaseRuntimeAndReserve(input);
  const {checkpoint}=reserve;

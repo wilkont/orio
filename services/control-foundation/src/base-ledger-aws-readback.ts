@@ -1,5 +1,5 @@
 import { chainObject } from './chain-evidence.ts';
-import { pausedBaseLedgerEnvironmentKeys, verifyPausedBaseLedgerTarget } from './base-ledger-admission.ts';
+import { pausedBaseLedgerEnvironmentKeys, verifyPausedBaseLedgerTarget, verifyRunningBaseLedgerTarget } from './base-ledger-admission.ts';
 import { baseLedgerExecutionIdentities } from './base-ledger-policy.ts';
 
 const account = '720232346199';
@@ -8,12 +8,19 @@ const writer = baseLedgerExecutionIdentities.writer;
 const writerArn = `arn:aws:lambda:${region}:${account}:function:${writer.function}`;
 const variableProjection = pausedBaseLedgerEnvironmentKeys.map(key => `${key}:Environment.Variables.${key}`).join(',');
 type AwsRead = (...args: string[]) => unknown;
+type WriterTarget = {functionVersionArn:string;databaseResourceId:string;databaseHost:string;
+ codeSha256Base64:string;authorizationId:string};
 
 /** Collect metadata only. The signed installer independently checks these bytes and the release permit. */
-export function collectPausedBaseLedgerAwsReadback(aws: AwsRead, input: {
- functionVersionArn: string; databaseResourceId: string; databaseHost: string;
- codeSha256Base64: string; authorizationId: string;
-}, clock = Date.now) {
+export function collectPausedBaseLedgerAwsReadback(aws: AwsRead,input:WriterTarget,clock=Date.now){
+ return collectBaseLedgerAwsReadback(aws,input,verifyPausedBaseLedgerTarget,clock);
+}
+
+export function collectRunningBaseLedgerAwsReadback(aws:AwsRead,input:WriterTarget,clock=Date.now){
+ return collectBaseLedgerAwsReadback(aws,input,verifyRunningBaseLedgerTarget,clock);
+}
+
+function collectBaseLedgerAwsReadback(aws:AwsRead,input:WriterTarget,verify:typeof verifyPausedBaseLedgerTarget,clock:()=>number){
  const version = input.functionVersionArn.slice(writerArn.length + 1);
  const scope = {...input, databaseArn:`arn:aws:rds:${region}:${account}:db:${writer.function}`,
   databaseName:'orio_base_ledger',databaseLogin:writer.login,executionRoleArn:`arn:aws:iam::${account}:role/${writer.role}`};
@@ -42,6 +49,6 @@ export function collectPausedBaseLedgerAwsReadback(aws: AwsRead, input: {
  const concurrency = aws('lambda','get-function-concurrency','--function-name',writerArn,'--query',
   '{ReservedConcurrentExecutions:ReservedConcurrentExecutions}');
  const evidence = {observedAt,identity,rds,function:configuration,concurrency};
- verifyPausedBaseLedgerTarget(scope,evidence,clock());
+ verify(scope,evidence,clock());
  return evidence;
 }

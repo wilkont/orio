@@ -12,6 +12,7 @@ import {verifyBaseLaunchProviders} from './base-launch-providers.ts';
 import type {BaseProviderDocuments} from './base-launch-providers.ts';
 import {verifyBaseLaunchRecovery} from './base-launch-recovery.ts';
 import type {BaseRecoveryDocuments} from './base-launch-recovery.ts';
+import {verifyBaseIssuanceOpeningAuthorization} from './base-issuance-authorization.ts';
 
 const sha256=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
@@ -97,6 +98,7 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
   deployment:Deployment; approvals:unknown; gateEvidence:unknown; trustRegistryBytes:Buffer;
   expectedTrustDigest:string; runtimeManifest:Buffer; first:BaseCustodyReader; second:BaseCustodyReader; clock?:()=>number;
   timelock?:BaseTimelockDraftRequest;
+  opening?:Pick<Parameters<typeof verifyBaseIssuanceOpeningAuthorization>[0],'admission'|'reconciliationBytes'|'fresh'|'permit'>;
 }) {
   const {deployment,approvals,gateEvidence,trustRegistryBytes,expectedTrustDigest,runtimeManifest,first,second}=input;
   const clock=input.clock??Date.now;
@@ -110,7 +112,11 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
     gateEvidence,trustRegistryBytes,expectedTrustDigest,evaluatedAtMs:now});
   const {legalEvidence,gasPolicy,governancePolicy,providerEvidence,recoveryEvidence}=
     checkBaseActivationAttachments(deployment,gateEvidence,input,now,earliestExpiry);
-  const expiry=BigInt(Math.floor(earliestExpiry/1000));
+  const opening=input.opening&&verifyBaseIssuanceOpeningAuthorization({...input.opening,approvalSetDigest,
+   trustBytes:trustRegistryBytes,expectedTrustDigest,nowMs:now});
+  if(opening&&(opening.payload.releaseDigest!==deployment.releaseDigest||opening.payload.contractSetDigest!==deployment.contractSetDigest||
+    opening.payload.expiresAt>earliestExpiry))throw Error('Issuance opening differs from the current approved release or expiry');
+  const expiry=opening?BigInt(opening.authorizationExpiresAt):BigInt(Math.floor(earliestExpiry/1000));
   if (expiry<=BigInt(Math.floor(now/1000))||expiry>=1n<<48n) throw Error('Invalid activation expiration');
   const {runtime,reserve}=await verifyBaseRuntimeAndReserve({contractSetDigest:deployment.contractSetDigest,
     runtimeManifest,first,second,nowSeconds:Math.floor(now/1000)});
@@ -168,18 +174,21 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
   ]);
   if(entryPointDeposit!==paymasterDeposit||BigInt('0x'+entryPointDeposit)<BigInt(gasPolicy.minimumDepositWei))
     throw Error('Base Gas Treasury deposit is below the signed minimum or did not reconcile');
-  const [digest,{delayWord}]=await Promise.all([
-    call(controller,'0x3c2b3f54'),verifyBaseLaunchGovernance(authority,governancePolicy,call),
+  const [digest,openingDigest,{delayWord}]=await Promise.all([
+    call(controller,'0x3c2b3f54'),call(controller,'0x37935e27'),verifyBaseLaunchGovernance(authority,governancePolicy,call),
   ]);
-  if (digest!==zero||[reserve.version,reserve.supplyAtoms,reserve.roundingUsd54,
+  if (digest!==(opening?approvalSetDigest.slice(2):zero)||openingDigest!==zero||[reserve.version,reserve.supplyAtoms,reserve.roundingUsd54,
     ...Object.values(reserve.units)].some(value=>value!=='0'))
-    throw Error('Controller is not a fresh inactive zero-balance deployment');
+    throw Error(opening?'Controller is not the committed, closed zero-balance deployment':'Controller is not a fresh inactive zero-balance deployment');
+  if(opening&&(!input.opening||input.opening.admission.configuration.controller!==controller||
+    input.opening.fresh.cursor.blockNumber!==runtime.blockNumber||input.opening.fresh.cursor.blockHash!==runtime.blockHash))
+    throw Error('Opening reconciliation is not at the common finalized launch checkpoint');
   const price=BigInt(reserve.valuation.masterUsd36);
   if (!reserve.valuation.oracleAllowsIssuance||price<995n*10n**33n||price>1005n*10n**33n)
     throw Error('Oracle did not allow issuance at the checkpoint');
   if (reserve.findings.length) throw Error('Finalized Base reserve findings: '+reserve.findings.join(', '));
   const delay=BigInt('0x'+delayWord);
-  const calldata='0xf5a8fbfb'+approvalSetDigest.slice(2)+word(expiry);
+  const calldata=opening?.calldata??'0x49185194'+approvalSetDigest.slice(2)+word(expiry);
   const observedTime=BigInt(runtime.blockTimestamp);
   let timelockDraft;
   if(request){
@@ -212,9 +221,9 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
   const wallSeconds=BigInt(Math.floor(finished/1000));
   if (delay<=0n||
       wallSeconds+(request?.stage==='execute'?0n:delay)>=expiry||
-      finished>=earliestExpiry||wallSeconds-observedTime>3600n)
+     finished>=(opening?.payload.expiresAt??earliestExpiry)||wallSeconds-observedTime>3600n)
     throw Error('Approved activation cannot fit the current timelock window');
-  return {status:'UNSIGNED_ACTIVATION_DRAFT' as const,chainId:'8453',authority,target:controller,value:'0',
+  return {status:opening?'UNSIGNED_ISSUANCE_OPENING_DRAFT' as const:'UNSIGNED_ACTIVATION_DRAFT' as const,chainId:'8453',authority,target:controller,value:'0',
     calldata,approvalSetDigest,
     authorizationExpiresAt:String(expiry),minimumTimelockDelay:String(delay),
     releaseDigest:deployment.releaseDigest,contractSetDigest:deployment.contractSetDigest,
@@ -224,5 +233,5 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
       legalCustodyVerified:false},
     governance:governancePolicy,legalEvidence,providerEvidence,recoveryEvidence,
     blockHash:runtime.blockHash,blockNumber:runtime.blockNumber,financialExecutionEnabled:false,
-    ...(timelockDraft?{timelock:timelockDraft}:{})};
+    ...(opening?{openingEvidenceDigest:opening.openingEvidenceDigest}:{}),...(timelockDraft?{timelock:timelockDraft}:{})};
 }

@@ -92,14 +92,15 @@ export function baseRotationWallet(observed){
  return buildWallet(c,value);
 }
 
-/** Mainnet calldata only. Pass a deployment returned by the read-only finalized
- * activation verifier. This does not attest gas readiness or broadcast. */
+/** Mainnet calldata only. Pass a deployment whose opening is observed by the
+ * read-only finalized verifier. This does not attest gas readiness or broadcast. */
 export function baseAutonomousWallet(verified){
  const c=configuration(verified.configuration,true);
  if(c.master.toLowerCase()!=='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'||
   verified.runtime?.status!=='VERIFIED_LISTED_RUNTIME_ONLY'||verified.runtime.chainId!=='8453'||
   !/^[a-f0-9]{64}(?![\s\S])/.test(verified.runtime.contractSetDigest)||
-  !/^0x[0-9a-f]{64}(?![\s\S])/.test(verified.approvalSetDigest)||BigInt(verified.approvalSetDigest)===0n)
+  !/^0x[0-9a-f]{64}(?![\s\S])/.test(verified.approvalSetDigest)||BigInt(verified.approvalSetDigest)===0n||
+  !/^0x[0-9a-f]{64}(?![\s\S])/.test(verified.openingEvidenceDigest)||BigInt(verified.openingEvidenceDigest)===0n)
   throw Error('Verified Base launch required');
  const listed=new Map(verified.runtime.contracts.map(contract=>[contract.role,contract.address]));
  for(const [role,value] of [['controller',c.controller],['currency',c.currency],['reserve-vault',c.vault],['master',c.master],['withdrawal-claims',c.claims]])

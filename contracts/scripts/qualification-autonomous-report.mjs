@@ -21,6 +21,7 @@ const inputs = [
   'contracts/scripts/verify-base-deployment-preflight.mjs',
   'contracts/scripts/prepare-base-deployment-authorization.mjs',
   'contracts/scripts/verify-base-deployment-fees.mjs',
+  'contracts/scripts/verify-base-governance-transaction.mjs',
   'contracts/scripts/verify-base-reserve-oracle.mjs',
   'contracts/scripts/observe-base-wallet-recovery.mjs',
   'contracts/scripts/observe-base-wallet-receipt.mjs',

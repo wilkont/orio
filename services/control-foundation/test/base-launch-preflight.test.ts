@@ -17,6 +17,8 @@ import {baseProviderFiles} from '../src/base-launch-providers.ts';
 import {baseRecoveryFiles} from '../src/base-launch-recovery.ts';
 import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
 import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
+import {prepareBaseIssuanceOpeningRequest,readBaseIssuanceReconciliation,verifyBaseIssuanceOpeningAuthorization} from '../src/base-issuance-authorization.ts';
+import {gasDigest} from '../src/gas-policy.ts';
 
 const sha=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
 const now=1_800_000_000_000,time=BigInt(Math.floor(now/1000));
@@ -122,13 +124,83 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
    };
    assert.ok(gasCalls[data]);return gasCalls[data];
   }
-  assert.ok(['0x3c2b3f54','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d','0x78f2605c'].includes(data)||
+  assert.ok(['0x3c2b3f54','0x37935e27','0x1219a4e4','0x18160ddd','0x87313898','0xe7fa9f7d','0x78f2605c'].includes(data)||
    data.startsWith('0x70a08231')||data==='0x26210df7'+word(BigInt(master)));
   return '0x'+word(0n);
  }});
  return {deployment,approvals,gateEvidence,legalDocuments,providerDocuments,recoveryDocuments,runtimeManifest,trustRegistryBytes,expectedTrustDigest:sha(trustRegistryBytes),
   first:reader('first'),second:reader('second'),clock:()=>now};
 }
+
+test('opens only the exact reconciled release through a separately authorized schedule and execution',async()=>{
+ const f=fixture(),committed=await prepareBaseActivation(f);
+ const admission={status:'SIGNED_BASE_LEDGER_INSTALLATION_VERIFIED',configuration:{id:'base-fixture',controller:committed.target},
+  releaseDigest:f.deployment.releaseDigest,contractSetDigest:f.deployment.contractSetDigest,activationDigest:'b'.repeat(64),
+  authorizationId:'c'.repeat(64),cursor:{blockNumber:'1'},issuedAt:now-120000,expiresAt:now+79000,
+  scope:{databaseArn:'arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod',databaseResourceId:'db-QUALIFICATION',
+   databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',databaseName:'orio_base_ledger',
+   databaseLogin:'orio_base_ledger_worker',functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-prod:4',
+   executionRoleArn:'arn:aws:iam::720232346199:role/orio-base-ledger-runtime',codeSha256Base64:Buffer.alloc(32,12).toString('base64')},
+ } as Parameters<typeof prepareBaseIssuanceOpeningRequest>[0]['admission'];
+ const scope=admission.scope;
+ const runningAwsReadback={observedAt:now-1000,identity:{Account:'720232346199'},
+  rds:{DBInstances:[{DBInstanceArn:scope.databaseArn,DbiResourceId:scope.databaseResourceId,Engine:'postgres',DBInstanceStatus:'available',
+   DBName:scope.databaseName,PubliclyAccessible:false,StorageEncrypted:true,IAMDatabaseAuthenticationEnabled:true,
+   Endpoint:{Address:scope.databaseHost,Port:5432},DBSubnetGroup:{VpcId:'vpc-12345678'}}]},
+  function:{FunctionArn:scope.functionVersionArn,CodeSha256:scope.codeSha256Base64,Role:scope.executionRoleArn,State:'Active',LastUpdateStatus:'Successful',
+   VpcConfig:{VpcId:'vpc-12345678',SubnetIds:['subnet-12345678'],SecurityGroupIds:['sg-12345678']},Environment:{Variables:{
+    ORIO_LEDGER_MODE:'BASE_LEDGER_PAUSED',ORIO_DATABASE_HOST:scope.databaseHost,ORIO_DATABASE_NAME:scope.databaseName,
+    ORIO_DATABASE_USER:scope.databaseLogin,ORIO_LEDGER_INSTALL_AUTHORIZATION_ID:admission.authorizationId}}},
+  concurrency:{ReservedConcurrentExecutions:1}};
+ const evidence={status:'HOSTED_BASE_LEDGER_OPENING_RECONCILED',chainId:'8453',projectDeploymentId:admission.configuration.id,
+  releaseDigest:admission.releaseDigest,contractSetDigest:admission.contractSetDigest,approvalSetDigest:committed.approvalSetDigest,
+  commitmentDigest:admission.activationDigest,authorizationId:admission.authorizationId,installationReceiptDigest:'d'.repeat(64),
+  runningAwsReadbackDigest:gasDigest(runningAwsReadback),databaseResourceId:scope.databaseResourceId,writerVersionArn:scope.functionVersionArn,
+  writerCodeSha256Base64:scope.codeSha256Base64,cursor:{blockHash,blockNumber:'2',timestamp:String(time-60n),logIndex:String((1n<<256n)-1n)},
+  reserveDigest:'e'.repeat(64),ledgerHead:{sequence:'0',eventHash:'0'.repeat(64)},verifiedAtMs:now-500,financialExecutionEnabled:false};
+ const reconciliationBytes=Buffer.from(JSON.stringify({evidence,runningAwsReadback}));
+ const approvalInput={admission,approvalSetDigest:committed.approvalSetDigest,reconciliationBytes,trustBytes:f.trustRegistryBytes,
+  expectedTrustDigest:f.expectedTrustDigest,signerId:issuer.id,issuedAt:now-1,expiresAt:now+75000};
+ const unsigned=prepareBaseIssuanceOpeningRequest(approvalInput);
+ const permit={payload:unsigned.payload,signature:sign(null,Buffer.from(unsigned.signingBytesBase64,'base64'),key.privateKey).toString('base64')};
+ const fresh=readBaseIssuanceReconciliation(reconciliationBytes,admission,committed.approvalSetDigest);
+ const auth={...approvalInput,permit,fresh,nowMs:now};
+ assert.equal(verifyBaseIssuanceOpeningAuthorization(auth).openingEvidenceDigest,'0x'+sha(reconciliationBytes));
+ assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,reconciliationBytes:Buffer.concat([reconciliationBytes,Buffer.from('\n')])}),/signed opening payload/i);
+ assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,nowMs:now+75000}),/expired/);
+ assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,permit:{...permit,signature:Buffer.alloc(64).toString('base64')}}),/signature/);
+ assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,fresh:{...fresh,installationReceiptDigest:'f'.repeat(64)}}),/signed installation/);
+ const revoked=Buffer.from(JSON.stringify([{...issuer,revoked:true}]));
+ assert.throws(()=>prepareBaseIssuanceOpeningRequest({...approvalInput,trustBytes:revoked,expectedTrustDigest:sha(revoked)}),/authority/);
+
+ const operationId='0x'+'7'.repeat(64);
+ const read=(underlying:BaseCustodyReader,execution=false):BaseCustodyReader=>({sourceId:underlying.sourceId,async request(method,params){
+  if(method==='eth_call'){
+   const {data}=params[0] as {data:string};
+   if(data==='0x3c2b3f54')return committed.approvalSetDigest;
+   if(data.startsWith('0x8065657f')){
+    assert.ok(data.endsWith(('0174d2af'+committed.approvalSetDigest.slice(2)+sha(reconciliationBytes)+word(time+75n)).padEnd(256,'0')));
+    return operationId;
+   }
+   if(data.startsWith('0xd45c4435'))return '0x'+word(execution?time-60n:0n);
+   if(data.startsWith('0x7958004c'))return '0x'+word(execution?2n:0n);
+  }
+  return underlying.request(method,params);
+ }});
+ const opening={admission,reconciliationBytes,fresh,permit};
+ const scheduled=await prepareBaseActivation({...f,opening,first:read(f.first),second:read(f.second),timelock:{stage:'schedule'}});
+ assert.equal(scheduled.status,'UNSIGNED_ISSUANCE_OPENING_DRAFT');
+ assert.equal(scheduled.openingEvidenceDigest,'0x'+sha(reconciliationBytes));
+ assert.equal(scheduled.timelock?.status,'UNSIGNED_TIMELOCK_SCHEDULE');
+ const executing=await prepareBaseActivation({...f,opening,first:read(f.first,true),second:read(f.second,true),
+  timelock:{stage:'execute',expectedOperationId:operationId}});
+ assert.equal(executing.calldata,scheduled.calldata);
+ assert.equal(executing.timelock?.operationId,operationId);
+ assert.equal(executing.financialExecutionEnabled,false);
+ await assert.rejects(prepareBaseActivation({...f,opening:{...opening,fresh:{...fresh,cursor:{...fresh.cursor,blockNumber:'3'}}},
+  first:read(f.first),second:read(f.second)}),/common finalized launch checkpoint/);
+ await assert.rejects(prepareBaseActivation({...f,opening}),/committed, closed/);
+});
 
 test('prepare exact offline signing requests from complete evidence and the existing accountable owner',()=>{
  const f=fixture(),input={...f,signerId:issuer.id,expiresAt:now+80000};
@@ -268,7 +340,7 @@ test('draft pins the approval set, controller, chain and earliest expiry without
  assert.equal(result.authority,expected.get('launch-authority'));
  assert.equal(result.financialExecutionEnabled,false);
  assert.equal(result.authorizationExpiresAt,String(time+80n));
- assert.equal(result.calldata,'0xf5a8fbfb'+result.approvalSetDigest.slice(2)+word(time+80n));
+ assert.equal(result.calldata,'0x49185194'+result.approvalSetDigest.slice(2)+word(time+80n));
  assert.deepEqual(result.gasTreasury,{paymaster:expected.get('paymaster'),walletFactory:expected.get('wallet-factory'),
   depositWei:'110',minimumDepositWei:'100',revision:'3'});
  assert.deepEqual(await prepareBaseActivation({...f,approvals:f.approvals.reverse()}),result);
@@ -294,6 +366,7 @@ test('preflight denies weaker approval scope, tampering, incomplete bindings and
  await assert.rejects(prepareBaseActivation(fixture({missing:'paymaster'})),/required runtime role/);
  await assert.rejects(prepareBaseActivation(fixture({change:'0x4b178bd3'})),/binding/);
  await assert.rejects(prepareBaseActivation(fixture({change:'0x3c2b3f54'})),/fresh inactive/);
+ await assert.rejects(prepareBaseActivation(fixture({change:'0x37935e27'})),/fresh inactive/);
  await assert.rejects(prepareBaseActivation(fixture({split:'0x18160ddd'})),/reserve providers disagree/);
  await assert.rejects(prepareBaseActivation(fixture({window:60000})),/timelock window/);
  let reads=0;

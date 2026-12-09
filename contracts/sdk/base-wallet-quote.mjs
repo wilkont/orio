@@ -40,8 +40,8 @@ export function prepareBaseWalletAction(verified,account,phase,input){
  const callData=accountAbi.encodeFunctionData('executeBatch',[plan.calls]);
  const callDigest=sha256(callData).slice(2);
  const actionDigest=keccak256(AbiCoder.defaultAbiCoder().encode(
-  ['string','uint256','bytes32','bytes32','address','address','address','address','bytes32','bytes32'],
-  ['ORIO-BASE-WALLET-ACTION/v1',8453,'0x'+verified.runtime.contractSetDigest,verified.approvalSetDigest,sender,entryPoint,
+  ['string','uint256','bytes32','bytes32','bytes32','address','address','address','address','bytes32','bytes32'],
+  ['ORIO-BASE-WALLET-ACTION/v2',8453,'0x'+verified.runtime.contractSetDigest,verified.approvalSetDigest,verified.openingEvidenceDigest,sender,entryPoint,
    paymaster,factory,plan.actionDigest,'0x'+callDigest])).slice(2);
  return {chainId:'8453',phase,action:operationNames[phase],sender,entryPoint,paymaster,factory,actionDigest,callDigest,callData,
   contractSetDigest:verified.runtime.contractSetDigest,approvalSetDigest:verified.approvalSetDigest,

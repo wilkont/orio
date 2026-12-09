@@ -391,14 +391,16 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  rejected(await f.call(controller,'purchase',purchase));
  assert.equal((await f.read(master,'balanceOf',[vault]))[0],0n);
  const record=id('synthetic exact approval set');
+ const opening=id('synthetic verified hosted ledger evidence');
  const expiration=f.time()+120n,argsFor=digest=>[digest,expiration];
- rejected(await f.call(controller,'activateIssuance',argsFor(record),f.outsiderKey));
- rejected(await f.call(controller,'activateIssuance',argsFor(record),f.key));
- rejected(await f.govern(controller,'activateIssuance',[record,f.time()+5n])); // expires at execution
- rejected(await f.govern(controller,'activateIssuance',argsFor(ZeroHash)));
+ rejected(await f.govern(controller,'openIssuance',[record,opening,f.time()+120n]));
+ rejected(await f.call(controller,'commitLaunch',argsFor(record),f.outsiderKey));
+ rejected(await f.call(controller,'commitLaunch',argsFor(record),f.key));
+ rejected(await f.govern(controller,'commitLaunch',[record,f.time()+5n])); // expires at execution
+ rejected(await f.govern(controller,'commitLaunch',argsFor(ZeroHash)));
  ok(await f.call(pythAdapter,'set',[99_000_000,f.time()]));
  ok(await f.call(streamsAdapter,'set',[99_000_000,f.time()]));
- rejected(await f.govern(controller,'activateIssuance',argsFor(record)));
+ rejected(await f.govern(controller,'commitLaunch',argsFor(record)));
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],ZeroHash);
  ok(await f.call(pythAdapter,'set',[100_000_000,f.time()]));
  ok(await f.call(streamsAdapter,'set',[100_000_000,f.time()]));
@@ -408,7 +410,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  ok(await f.govern(f.authority,'revokeRole',[id('CANCELLER_ROLE'),outsider.address]));
  const refreshed=await preflight({stage:'schedule'});
  assert.equal(refreshed.calldata,draft.calldata);
- const generated=[...controller.api.decodeFunctionData('activateIssuance',draft.calldata)];
+ const generated=[...controller.api.decodeFunctionData('commitLaunch',draft.calldata)];
  assert.deepEqual(generated,[draft.approvalSetDigest,BigInt(draft.authorizationExpiresAt)]);
  const proposal=draft.timelock;
  const execute={stage:'execute',expectedOperationId:proposal.operationId};
@@ -456,9 +458,39 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
  const activated=await reviewSignature(executionDraft,'execute');ok(activated);
  await assert.rejects(preflight(execute),/fresh inactive/);
  const activationTime=f.time();
- assert.deepEqual([...f.logs(activated,controller).find(log=>log.name==='IssuanceActivated').args],generated);
- rejected(await f.govern(controller,'activateIssuance',argsFor(id('replacement approval'))));
+ assert.deepEqual([...f.logs(activated,controller).find(log=>log.name==='LaunchCommitted').args],generated);
+ rejected(await f.govern(controller,'commitLaunch',argsFor(id('replacement approval'))));
  assert.equal((await f.read(controller,'launchApprovalDigest'))[0],draft.approvalSetDigest);
+ assert.equal((await f.read(controller,'launchOpeningDigest'))[0],ZeroHash);
+ rejected(await f.call(controller,'purchase',purchase));
+ assert.equal((await f.read(master,'balanceOf',[vault]))[0],0n);
+ const openingArgs=[draft.approvalSetDigest,opening,f.time()+120n];
+ rejected(await f.call(controller,'openIssuance',openingArgs,f.outsiderKey));
+ rejected(await f.call(controller,'openIssuance',openingArgs,f.key));
+ rejected(await f.govern(controller,'openIssuance',[record,opening,f.time()+120n]));
+ rejected(await f.govern(controller,'openIssuance',[draft.approvalSetDigest,ZeroHash,f.time()+120n]));
+ rejected(await f.govern(controller,'openIssuance',[draft.approvalSetDigest,opening,f.time()+5n]));
+ ok(await f.call(pythAdapter,'set',[99_000_000,f.time()]));
+ ok(await f.call(streamsAdapter,'set',[99_000_000,f.time()]));
+ rejected(await f.govern(controller,'openIssuance',[draft.approvalSetDigest,opening,f.time()+120n]));
+ ok(await f.call(pythAdapter,'set',[100_000_000,f.time()]));
+ ok(await f.call(streamsAdapter,'set',[100_000_000,f.time()]));
+ const exactOpening=[draft.approvalSetDigest,opening,f.time()+120n];
+ const openingCalldata=controller.api.encodeFunctionData('openIssuance',exactOpening),openingSalt=id('reviewed opening operation');
+ const openArgs=[getAddress(controller.address),0n,openingCalldata,ZeroHash,openingSalt];
+ const [openingId]=await f.read(f.authority,'hashOperation',openArgs);
+ const openingDraft={...draft,status:'UNSIGNED_ISSUANCE_OPENING_DRAFT',calldata:openingCalldata,openingEvidenceDigest:opening,
+  authorizationExpiresAt:String(exactOpening[2])};
+ const openingTx=(stage)=>({...openingDraft,timelock:{...draft.timelock,operationId:openingId,salt:openingSalt,
+  status:stage==='schedule'?'UNSIGNED_TIMELOCK_SCHEDULE':'UNSIGNED_TIMELOCK_EXECUTION',
+  data:f.authority.api.encodeFunctionData(stage,stage==='schedule'?[...openArgs,5n]:openArgs)}});
+ ok(await reviewSignature(openingTx('schedule'),'schedule'));
+ rejected(await f.call(controller,'purchase',purchase));
+ f.advance(5);
+ const opened=await reviewSignature(openingTx('execute'),'execute');ok(opened);
+ assert.deepEqual([...f.logs(opened,controller).find(log=>log.name==='IssuanceOpened').args],exactOpening);
+ assert.equal((await f.read(controller,'launchOpeningDigest'))[0],opening);
+ rejected(await f.govern(controller,'openIssuance',[draft.approvalSetDigest,id('replacement opening'),f.time()+120n]));
  const bought=await f.call(controller,'purchase',purchase);ok(bought);
  const purchaseTime=f.time();
  const atoms=(await f.read(currency,'balanceOf',[owner.address]))[0];
@@ -488,7 +520,7 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
   records.set(transactionHash,{height,timestamp,receipt:{...identity,status:'0x1',logs}});
   return {transactionHash,logIndex:String(position)};
  };
- const launch=recordReceipt(activated,2,activationTime,'IssuanceActivated(bytes32,uint48)');
+ const launch=recordReceipt(activated,2,activationTime,'LaunchCommitted(bytes32,uint48)');
  const timelockLogIndex=records.get(launch.transactionHash).receipt.logs.findIndex(log=>
   log.topics[0]===id('CallExecuted(bytes32,uint256,address,uint256,bytes)'));
  assert.ok(timelockLogIndex>=0);
@@ -665,7 +697,9 @@ test('Base retains the exact one-atom appreciation through funded full redemptio
   assert.equal(await read(master,'balanceOf',[vault.address]),await reserve()+await company());
   assert.equal(await read(master,'balanceOf',[payouts.address]),await read(payouts,'totalOwed'));
  };
- ok(await f.govern(controller,'activateIssuance',[id('disconnected residual test'),f.time()+300n]));
+ const approval=id('disconnected residual test');
+ ok(await f.govern(controller,'commitLaunch',[approval,f.time()+300n]));
+ ok(await f.govern(controller,'openIssuance',[approval,id('disconnected ledger checkpoint'),f.time()+300n]));
  ok(await f.call(master,'mintFixture',[holder.address,1_010_000_000n]));
  ok(await f.call(master,'approve',[vault.address,1_010_000_000n]));
  ok(await f.call(controller,'purchase',[id('initial residual purchase'),0,1_000_000_000n,1]));
