@@ -5,7 +5,7 @@ import {gasDigest} from './gas-policy.ts';
 import { verifyBaseActivationApprovalSet } from './base-activation-commitment.ts';
 import { verifyBaseRuntimeAndReserve } from './base-reserve-custody.ts';
 import { readBaseLaunchGovernancePolicy,verifyBaseLaunchGovernance } from './base-launch-governance.ts';
-import { chainObject } from './chain-evidence.ts';
+import { chainObject,chainQuantity } from './chain-evidence.ts';
 import { verifyBaseLaunchLegal } from './base-launch-legal.ts';
 import type { BaseLaunchLegalDocuments } from './base-launch-legal.ts';
 import {verifyBaseLaunchProviders} from './base-launch-providers.ts';
@@ -133,8 +133,9 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
   for (const role of operationalRoles) address(role);
   if (address('entry-point')!==baseEntryPoint) throw Error('Manifest must pin Base EntryPoint v0.8');
   const pin={blockHash:runtime.blockHash,requireCanonical:true};
-  const call=async (to:string,data:string,words=1)=>{
-    const [a,b]=await Promise.all([first,second].map(reader=>reader.request('eth_call',[{to,data},pin])));
+  const readers=[first,second];
+  const call=async (to:string,data:string,words=1,at=pin)=>{
+    const [a,b]=await Promise.all(readers.map(reader=>reader.request('eth_call',[{to,data},at])));
     if (typeof a!=='string'||a!==b||!new RegExp(`^0x[0-9a-f]{${64*words}}(?![\\s\\S])`).test(a)) throw Error('Missing or inconsistent finalized activation state');
     return a.slice(2);
   };
@@ -145,14 +146,41 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
     if (await call(oracle,selector)!==slot(address(role))) throw Error(`Oracle binding mismatch: ${role}`);
   // The finalized runtime manifest verifies the adapter bytecode as well as its
   // guard; compare the immutable backing component and feed ID at that block.
-  const adapterRoles=['pyth-source-adapter','streams-source-adapter'] as const;
-  const idGetters=['0x31189334','0x4a643499'] as const; // priceId(), feedId()
+  const chronicle='chronicle' in providerEvidence?providerEvidence.chronicle:undefined;
+  const adapterRoles=[chronicle?'chronicle-source-adapter':'pyth-source-adapter','streams-source-adapter'] as const;
+  const idGetters=[chronicle?'0x4a643499':'0x31189334','0x4a643499'] as const; // priceId(), feedId()
   await Promise.all(providerEvidence.feeds.map(async (source,i)=>{
     const adapter=address(adapterRoles[i]!);
     if(await call(source.guard,'0x741bef1a')!==slot(adapter)||
       await call(adapter,idGetters[i]!)!==source.feedId.slice(2))
       throw Error('Signed price provider evidence differs from the finalized adapter or feed identifier');
   }));
+  if(chronicle){
+    const adapter=address('chronicle-source-adapter'),source=address('chronicle-source');
+    const [backing,codeHash,feedId,precision]=await Promise.all([
+      call(adapter,'0x67e828bf'),call(adapter,'0xfb050844'),call(source,'0x4ca29923'),call(source,'0x313ce567'),
+    ]);
+    if(source!==chronicle.source||backing!==slot(source)||codeHash!==chronicle.sourceCodeHash.slice(2)||
+       feedId!==providerEvidence.feeds[0]!.feedId.slice(2)||precision!==word(BigInt(chronicle.precision)))
+      throw Error('Chronicle backing source differs from the signed provider evidence');
+    const finalized=BigInt(runtime.blockNumber);
+    for(const sample of chronicle.samples){
+      const number=BigInt(sample.blockNumber);
+      if(number>finalized||number===finalized&&sample.blockHash!==runtime.blockHash)
+        throw Error('Chronicle delivery sample is outside the common finalized checkpoint');
+      const at={blockHash:sample.blockHash,requireCanonical:true};
+      const tag='0x'+sample.blockNumber.toString(16);
+      const headers=await Promise.all(readers.map(reader=>reader.request('eth_getBlockByNumber',[tag,false]).then(chainObject)));
+      if(headers.some(header=>chainQuantity(header.number)!==number||header.hash!==sample.blockHash||
+         chainQuantity(header.timestamp)!==BigInt(sample.timestamp)))throw Error('Chronicle delivery sample differs from the canonical checkpoint');
+      const [rounds,reserveResult]=await Promise.all([
+        Promise.all(providerEvidence.feeds.map(feed=>call(feed.guard,'0xfeaf968c',5,at))),call(oracle,'0x57de26a4',2,at),
+      ]);
+      if(reserveResult.slice(0,64)===zero||![zero,word(1n)].includes(reserveResult.slice(64))||
+         rounds.some((round,i)=>round.slice(192,256)!==word(BigInt(sample.updatedAt[i]!))))
+        throw Error('Chronicle delivery sample differs from the finalized guarded rounds');
+    }
+  }
   const paymaster=address('paymaster'),walletFactory=address('wallet-factory');
   const gasBindings=[
     [paymaster,'0xb0d691fe',slot(baseEntryPoint)],

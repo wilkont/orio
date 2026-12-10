@@ -61,6 +61,8 @@ jobs:
         working-directory: services/control-foundation
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-gas-close-qualification.zip --base-gas-close
         working-directory: services/control-foundation
+      - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-gas-close-hosted.zip --base-gas-hosted-close
+        working-directory: services/control-foundation
       - run: >-
           node --input-type=module -e
           "import fs from 'node:fs';import assert from 'node:assert/strict';const built=JSON.parse(fs.readFileSync('/tmp/orio-valuation-journal-qualification.zip.json','utf8'));const plan=JSON.parse(fs.readFileSync('infrastructure/aws/valuation-journal-private-lambda.json','utf8'));assert.equal(built.codeSha256Base64,plan.Resources.JournalVersion.Properties.CodeSha256);"
@@ -106,3 +108,4 @@ jobs:
       - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/python" -m unittest discover -p "test_*.py"'
         working-directory: infrastructure/aws
       - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-ledger-recovery-api.yaml'
+      - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-gas-close-hosted-worker.json'

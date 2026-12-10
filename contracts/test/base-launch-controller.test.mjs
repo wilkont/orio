@@ -14,6 +14,7 @@ import { verifyBaseDeploymentPreflight } from '../scripts/verify-base-deployment
 import { baseDeploymentPermitBytes,prepareAuthorizedBaseDeployment } from '../scripts/prepare-base-deployment-authorization.mjs';
 import { verifyBaseDeploymentFees } from '../scripts/verify-base-deployment-fees.mjs';
 import { verifyBaseReserveOracle } from '../scripts/verify-base-reserve-oracle.mjs';
+import { prepareBaseChroniclePriceDelivery } from '../scripts/prepare-base-chronicle-price-delivery.mjs';
 import { verifyBaseGovernanceTransaction } from '../scripts/verify-base-governance-transaction.mjs';
 import { observeBasePurchaseState,previewBasePurchase } from '../sdk/base-wallet-purchase-state.mjs';
 import { prepareBaseWalletAction,prepareReservedBaseWalletPermit,quoteBaseWalletAction } from '../sdk/base-wallet-quote.mjs';
@@ -116,10 +117,12 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts,[pyth
  return {draft,runtimeManifest,reader,preflight,pm,wallet};
 }
 
-test('inactive deployment and finalized-code-bound factory handoffs deploy at predicted addresses in a disconnected Base VM',async()=>{
+for(const marketData of ['Pyth','Chronicle'])test(`inactive ${marketData} deployment and factory handoffs verify in a disconnected Base VM`,async()=>{
  const f=await createFixture(artifacts,8453,false);
- const fixtureFile='test/ProductionFeedFixture.sol',feedId=id('disconnected Pyth feed');
- const pyth=await f.deploy(fixtureFile,'PythCoreFixture',[feedId]);
+ const chronicle=marketData==='Chronicle';
+ const fixtureFile='test/ProductionFeedFixture.sol',feedId=id(`disconnected ${marketData} feed`);
+ const priceSource=chronicle?await f.deploy(fixtureFile,'ChronicleSourceFixture',[]):await f.deploy(fixtureFile,'PythCoreFixture',[feedId]);
+ if(chronicle)ok(await f.call(priceSource,'setIdentity',[feedId,8]));
  const streams=await f.deploy(fixtureFile,'StreamsVerifierFixture',[]);
  const sequencer=await fakeFeed(f);
  const entry=await f.deploy(entrySource,'EntryPoint',[]);
@@ -129,10 +132,13 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  await f.vm.stateManager.putCode(createAddressFromString(entryPoint),await runtime(entry.address));
  const signer=new Wallet(bytesToHex(f.outsiderKey)).address.toLowerCase();
  const starting=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
+ const sourceCodeHash=keccak256(await runtime(priceSource.address));
  const config={schemaVersion:1,chainId:'8453',releaseDigest:'a'.repeat(64),sender:f.sender,startingNonce:String(starting),
   companyFeeRecipient:'0x'+'2'.repeat(40),entryPointCodeHash:keccak256(await runtime(entryPoint)),admissionSeconds:'60',
   governance:{delaySeconds:'5',proposers:[signer],executors:[signer]},
-  oracle:{sequencer:sequencer.address,recoverySeconds:'3600',pyth:{source:pyth.address,feedId,precision:'8',confidencePpm:'5000'},
+  oracle:{sequencer:sequencer.address,recoverySeconds:'3600',...(chronicle?
+   {chronicle:{source:priceSource.address,sourceCodeHash,feedId,precision:'8'}}:
+   {pyth:{source:priceSource.address,feedId,precision:'8',confidencePpm:'5000'}}),
    streams:{verifier:streams.address,feedId:'0x0003'+'4'.repeat(60),precision:'8'}}};
  const bytes=Buffer.from(JSON.stringify(config)),load=()=>artifacts;
  assert.throws(()=>prepareInactiveBaseDeployment(bytes,'0'.repeat(64),load),/independently supplied SHA-256/);
@@ -167,6 +173,11 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
    return quantity((await f.vm.stateManager.getAccount(createAddressFromString(target)))?.nonce??0n);
   }
   assert.equal(method,'eth_call');
+  if(chronicle&&target===priceSource.address){
+   if(params[0].data===id('wat()').slice(0,10))return drift==='chronicle-feed'?id('other source'):feedId;
+   assert.equal(params[0].data,'0x313ce567');
+   return '0x'+(drift==='chronicle-precision'?'9':'8').padStart(64,'0');
+  }
   assert.equal(target,masterAddress);
   return '0x'+(params[0].data==='0x313ce567'?'6':drift==='paused'?'1':'0').padStart(64,'0');
  }});
@@ -180,6 +191,17 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal(Object.keys(preflight.predictedVacantAddresses).length,13);
  assert.equal(preflight.authorizationVerified,false);
  assert.equal(preflight.productionProvidersQualified,false);
+ if(chronicle){
+  assert.equal(preflight.externalDependencies['chronicle-source'],priceSource.address);
+  assert.equal(plan.steps[1].contract,'ORIOChroniclePriceFeed');
+  const mixed=Buffer.from(JSON.stringify({...config,oracle:{...config.oracle,
+   pyth:{source:priceSource.address,feedId,precision:'8',confidencePpm:'5000'}}}));
+  assert.throws(()=>prepareInactiveBaseDeployment(mixed,sha(mixed),()=>assert.fail('Mixed provider configuration reached compilation')),/Invalid exact/);
+  for(const drift of ['chronicle-feed','chronicle-precision'])
+   await assert.rejects(verifyBaseDeploymentPreflight({...preInput,second:preReader('second',drift)}),/Chronicle source identity/);
+  const wrong=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,chronicleSourceCodeHash:id('wrong bytecode')}}));
+  await assert.rejects(verifyBaseDeploymentPreflight({...preInput,planBytes:wrong,expectedPlanDigest:sha(wrong)}),/Chronicle source identity/);
+ }
  const clock=()=>Number(f.time())*1000;
  const rehearsalBytes=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',originalPlanSha256:sha(planBytes),
   creations:plan.steps.map(step=>({role:step.role,initCodeHash:step.initCodeHash,gasUsed:'10000000'}))}));
@@ -259,9 +281,12 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
   await Promise.all(manifestRoles.map(async ([role,address])=>({role,address,runtimeSha256:sha(await runtime(address))})))}));
  const hex=n=>'0x'+BigInt(n).toString(16);
  let callQueue=Promise.resolve();
- const reader=(sourceId,drift)=>({sourceId,async request(method,params){
+ const reader=(sourceId,drift,laterCheckpoint)=>({sourceId,async request(method,params){
+  const observedBlockHash=laterCheckpoint?.hash??blockHash;
+  const observedBlockNumber=laterCheckpoint?.number??1n;
+  const observedPin={blockHash:observedBlockHash,requireCanonical:true};
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x1',hash:blockHash,timestamp:hex(f.time()+(drift==='expired'?120n:0n))};
+  if(method==='eth_getBlockByNumber')return {number:hex(observedBlockNumber),hash:observedBlockHash,timestamp:hex(f.time()+(drift==='expired'?120n:0n))};
   if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
    const index=transactionHashes.indexOf(params[0]),step=plan.steps[index];
    assert.ok(step);
@@ -274,7 +299,7 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
      maxPriorityFeePerGas:hex(permitData.fees[index].maxPriorityFeePerGasWei)};
   }
   if(method==='eth_getCode'){
-   assert.deepEqual(params[1],pin);
+   assert.deepEqual(params[1],observedPin);
    return bytesToHex(await runtime(params[0]));
   }
   if(method==='eth_getTransactionCount'){
@@ -283,7 +308,7 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
    return hex((await f.vm.stateManager.getAccount(createAddressFromString(params[0])))?.nonce??0n);
   }
   assert.equal(method,'eth_call');
-  assert.deepEqual(params[1],pin);
+  assert.deepEqual(params[1],observedPin);
   if(params[0].data.startsWith('0x275aedd2')){
    assert.equal(params[0].to,'0x420000000000000000000000000000000000000f');
    assert.ok(gasUsed.includes(BigInt('0x'+params[0].data.slice(10))));
@@ -293,7 +318,7 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
   const reading=callQueue.then(async()=>{
    const result=await f.vm.evm.runCall({to:createAddressFromString(params[0].to),caller:createAddressFromString(f.sender),
     data:hexToBytes(params[0].data),isStatic:true,skipNonceIncrement:true,block:createBlock({header:{
-     number:1n,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common})});
+     number:observedBlockNumber,timestamp:f.time(),gasLimit:30_000_000n,baseFeePerGas:7n}},{common:f.vm.common})});
    assert.equal(result.execResult.exceptionError,undefined);
    return bytesToHex(result.execResult.returnValue);
   });
@@ -331,8 +356,10 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal((await f.read(walletFactory,'paymasterCodeHash'))[0],factory.paymasterCodeHash);
  f.advance(5000);
  const now=f.time(),price=100_000_000n;
+ const updatePrice=value=>chronicle?f.call(priceSource,'setObservation',[value,now-10n,true]):
+  f.call(priceSource,'setPrice',[value,10n,-8,now-10n]);
  ok(await f.call(sequencer,'set',[0n,now-4000n]));
- ok(await f.call(pyth,'setPrice',[price,10n,-8,now-10n]));
+ ok(await updatePrice(price));
  const streamsAdapter=deployed.get('streams-source-adapter');
  const payload=AbiCoder.defaultAbiCoder().encode(['bytes32','uint32','uint32','uint192','uint192','uint32','int192','int192','int192'],
   [plan.oracleParameters.streamsFeedId,now-12n,now-11n,0n,0n,now+200n,price,price-1n,price+1n]);
@@ -346,15 +373,36 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal(observation.masterUsd36,String(10n**36n));
  assert.equal(observation.oracleAllowsIssuanceAtCheckpoint,true);
  assert.deepEqual(observation.feeds.map(feed=>feed.ageSeconds),['10','11']);
+ assert.equal(observation.feeds[0].source,chronicle?'CHRONICLE_SCRIBE':'PYTH_CORE');
  assert.equal(observation.currentUpdateCadenceQualified,false);
- const wrongPlanBytes=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,pythFeedId:id('wrong')}}));
+ const wrongPlanBytes=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,
+  [chronicle?'chronicleFeedId':'pythFeedId']:id('wrong')}}));
  await assert.rejects(verifyBaseReserveOracle({...oracleInput,planBytes:wrongPlanBytes,expectedPlanDigest:sha(wrongPlanBytes)}),/binding changed/);
- ok(await f.call(pyth,'setPrice',[99_000_000n,10n,-8,now-10n]));
- assert.equal((await verifyBaseReserveOracle(oracleInput)).oracleAllowsIssuanceAtCheckpoint,false);
- ok(await f.call(pyth,'setPrice',[96_000_000n,10n,-8,now-10n]));
- await assert.rejects(verifyBaseReserveOracle(oracleInput),/differ by more/);
+ if(chronicle){
+  f.advance(30);
+  const observed=f.time();
+  ok(await f.call(priceSource,'setObservation',[price,observed-10n,true]));
+  const nextPayload=AbiCoder.defaultAbiCoder().encode(['bytes32','uint32','uint32','uint192','uint192','uint32','int192','int192','int192'],
+   [plan.oracleParameters.streamsFeedId,observed-12n,observed-11n,0n,0n,observed+200n,price,price-1n,price+1n]);
+  ok(await f.call(streams,'setReport',['0x1235',nextPayload]));
+  ok(await f.call(streamsAdapter,'submit',['0x1235']));
+  const nextCheckpoint={number:2n,hash:id('next finalized fixture block')};
+  const next=await verifyBaseReserveOracle({...oracleInput,first:reader('first',undefined,nextCheckpoint),
+   second:reader('second',undefined,nextCheckpoint),nowSeconds:Number(f.time())});
+  const input={planBytes,expectedPlanDigest:sha(planBytes),manifestBytes:oracleManifest,contractSetDigest:sha(oracleManifest),
+   observations:[observation,next],nowMs:Number(f.time())*1000};
+  const attachment=prepareBaseChroniclePriceDelivery(input);
+  assert.deepEqual(attachment.observations.map(sample=>sample.blockNumber),[1,2]);
+  assert.equal(attachment.sources[0].sourceCodeHash,sourceCodeHash);
+  assert.throws(()=>prepareBaseChroniclePriceDelivery({...input,observations:[next,observation]}));
+  assert.throws(()=>prepareBaseChroniclePriceDelivery({...input,observations:[observation,{...next,contractSetDigest:'0'.repeat(64)}]}),/exact plan/);
+ }
+ ok(await updatePrice(99_000_000n));
+ assert.equal((await verifyBaseReserveOracle({...oracleInput,nowSeconds:Number(f.time())})).oracleAllowsIssuanceAtCheckpoint,false);
+ ok(await updatePrice(96_000_000n));
+ await assert.rejects(verifyBaseReserveOracle({...oracleInput,nowSeconds:Number(f.time())}),/differ by more/);
  ok(await f.call(sequencer,'set',[1n,now-4000n]));
- await assert.rejects(verifyBaseReserveOracle(oracleInput),/Sequencer unavailable/);
+ await assert.rejects(verifyBaseReserveOracle({...oracleInput,nowSeconds:Number(f.time())}),/Sequencer unavailable/);
 });
 
 test('Base-only candidate starts closed, permits one accountable launch, then settles withdrawals without launch authority',async t=>{

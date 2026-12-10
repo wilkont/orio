@@ -22,12 +22,11 @@ const hash=x=>{
 
 /** Verifies the deployed feeds as of the common finalized block, not real-time availability. */
 export async function verifyBaseReserveOracle(input){
- const {p,expected}=readBaseDeploymentScope(input.planBytes,input.expectedPlanDigest);
+ const {p,expected,chronicle,firstAdapterRole,firstSourceRole}=readBaseDeploymentScope(input.planBytes,input.expectedPlanDigest);
  const params=chainObject(p.oracleParameters),external=chainObject(p.externalDependencies);
- const precisionA=quantity(params.pythPrecision,18n),precisionB=quantity(params.streamsPrecision,18n);
+ const precisionA=quantity(chronicle?params.chroniclePrecision:params.pythPrecision,18n),precisionB=quantity(params.streamsPrecision,18n);
  const recovery=quantity(params.sequencerRecoverySeconds,(1n<<48n)-1n,1n);
- const confidence=quantity(params.pythConfidencePpm,1_000_000n,1n);
- const feedIds=[hash(params.pythFeedId),hash(params.streamsFeedId)];
+ const feedIds=[hash(chronicle?params.chronicleFeedId:params.pythFeedId),hash(params.streamsFeedId)];
  if(Object.keys(params).length!==6||Object.keys(external).length!==3||![8n,18n].includes(precisionB)||
   !['0003','1003'].includes(feedIds[1].slice(2,6)))throw Error('Invalid exact oracle plan configuration');
  const {first,second}=input,now=input.nowSeconds??Math.floor(Date.now()/1000);
@@ -41,16 +40,17 @@ export async function verifyBaseReserveOracle(input){
   return a.address;
  };
  const oracle=role('reserve-oracle'),guards=['price-feed-first','price-feed-second'].map(role);
- const adapters=['pyth-source-adapter','streams-source-adapter'].map(role);
- const [pyth,streams,sequencer]=['pyth-source','streams-verifier','sequencer'].map(role);
+ const adapters=[firstAdapterRole,'streams-source-adapter'].map(role);
+ const [firstSource,streams,sequencer]=[firstSourceRole,'streams-verifier','sequencer'].map(role);
  const pin={blockHash:runtime.blockHash,requireCanonical:true};
  const timestamp=BigInt(runtime.blockTimestamp);
  const precise=[precisionA,precisionB];
  const bindings=[
   [oracle,'first()',guards[0]],[oracle,'second()',guards[1]],
-  [adapters[0],'source()',pyth],[adapters[1],'verifier()',streams],
-  [adapters[0],'priceId()',feedIds[0]],[adapters[1],'feedId()',feedIds[1]],
-  [adapters[0],'confidenceLimitPpm()',confidence],
+  [adapters[0],'source()',firstSource],[adapters[1],'verifier()',streams],
+  [adapters[0],chronicle?'feedId()':'priceId()',feedIds[0]],[adapters[1],'feedId()',feedIds[1]],
+  ...(chronicle?[[firstSource,'wat()',feedIds[0]],[firstSource,'decimals()',precisionA]]:
+   [[adapters[0],'confidenceLimitPpm()',quantity(params.pythConfidencePpm,1_000_000n,1n)]]),
   ...guards.flatMap((guard,i)=>[[guard,'priceFeed()',adapters[i]],[guard,'sequencerFeed()',sequencer],
    [guard,'recoverySeconds()',recovery],[guard,'decimals()',precise[i]],[adapters[i],'decimals()',precise[i]],
    [adapters[i],'MAXIMUM_PRICE_AGE()',300n]]),
@@ -63,16 +63,18 @@ export async function verifyBaseReserveOracle(input){
    return Array.from({length:words},(_,i)=>BigInt('0x'+result.slice(2+64*i,66+64*i)));
   };
   const codeHashes=new Map();
-  for(const address of [...guards,...adapters,pyth,streams,sequencer]){
+  for(const address of [...guards,...adapters,firstSource,streams,sequencer]){
    const code=await source.request('eth_getCode',[address,pin]);
    if(typeof code!=='string'||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(code)||
     createHash('sha256').update(Buffer.from(code.slice(2),'hex')).digest('hex')!==expectedCode.get(address))
     throw Error('Incomplete finalized oracle dependency runtime');
    codeHashes.set(address,keccak256(code));
   }
+  if(chronicle&&codeHashes.get(firstSource)!==hash(params.chronicleSourceCodeHash))
+   throw Error('Chronicle source runtime differs from the exact plan');
   const hashes=[
    [oracle,'firstCodeHash()',guards[0]],[oracle,'secondCodeHash()',guards[1]],
-   [adapters[0],'sourceCodeHash()',pyth],[adapters[1],'verifierCodeHash()',streams],
+   [adapters[0],'sourceCodeHash()',firstSource],[adapters[1],'verifierCodeHash()',streams],
    ...guards.flatMap((guard,i)=>[[guard,'priceCodeHash()',adapters[i]],[guard,'sequencerCodeHash()',sequencer]]),
   ];
   for(const [to,sig,want] of [...bindings,...hashes.map(([to,sig,target])=>[to,sig,codeHashes.get(target)])]){
@@ -91,7 +93,7 @@ export async function verifyBaseReserveOracle(input){
    const r=await round(guard),raw=await round(adapters[i]);
    if(raw.some((n,j)=>n!==r[j])||r[1]===0n||r[1]>=1n<<255n||timestamp-r[3]>300n)
     throw Error('Guarded price is stale or differs from its approved adapter');
-   sources.push({source:i===0?'PYTH_CORE':'CHAINLINK_STREAMS',feedId:feedIds[i],round:String(r[0]),
+   sources.push({source:i===0?(chronicle?'CHRONICLE_SCRIBE':'PYTH_CORE'):'CHAINLINK_STREAMS',feedId:feedIds[i],round:String(r[0]),
     updatedAt:String(r[3]),ageSeconds:String(timestamp-r[3]),priceUsd36:String(r[1]*10n**(36n-precise[i]))});
   }
   const prices=sources.map(row=>BigInt(row.priceUsd36)),low=prices[0]<prices[1]?prices[0]:prices[1];

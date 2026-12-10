@@ -10,10 +10,11 @@ const output=resolve(process.argv[2]??'');
 if(!process.argv[2]||!output.endsWith('.zip'))throw new Error('Supply an explicit output ZIP filename');
 const importer=process.argv[3]==='--autonomous-import';
 const gasCloser=process.argv[3]==='--base-gas-close';
+const hostedGasCloser=process.argv[3]==='--base-gas-hosted-close';
 const ledgerInstaller=process.argv[3]==='--base-ledger-install';
 const ledgerWriter=process.argv[3]==='--base-ledger-writer';
-if(process.argv.length>4||(process.argv[3]&&!importer&&!gasCloser&&!ledgerInstaller&&!ledgerWriter))throw new Error('Invalid package selection');
-const entry=ledgerWriter?'base-ledger-writer-lambda-entry':ledgerInstaller?'base-ledger-install-lambda-entry':gasCloser?'base-gas-close-lambda-entry':importer?'autonomous-import-lambda-entry':'valuation-journal-lambda-entry';
+if(process.argv.length>4||(process.argv[3]&&!importer&&!gasCloser&&!hostedGasCloser&&!ledgerInstaller&&!ledgerWriter))throw new Error('Invalid package selection');
+const entry=hostedGasCloser?'base-gas-hosted-close-lambda-entry':ledgerWriter?'base-ledger-writer-lambda-entry':ledgerInstaller?'base-ledger-install-lambda-entry':gasCloser?'base-gas-close-lambda-entry':importer?'autonomous-import-lambda-entry':'valuation-journal-lambda-entry';
 const build=await mkdtemp(join(tmpdir(),'orio-valuation-journal-build-'));
 const sha=b=>createHash('sha256').update(b).digest('hex');
 try{
@@ -33,7 +34,11 @@ try{
  execFileSync(process.execPath,[npmCli,'ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/','--userconfig='+userConfig,'--globalconfig='+globalConfig],{cwd:stage,stdio:'inherit'});
  // Import the actual compiled entry with pinned CA and production-only modules.
  // Rejected routes cannot reach token generation, AWS or the database.
- const env=ledgerWriter?{
+ const env=hostedGasCloser?{
+  AWS_REGION:'us-east-1',AWS_LAMBDA_FUNCTION_NAME:'orio-base-gas-close-prod',AWS_LAMBDA_FUNCTION_VERSION:'1',
+  ORIO_GAS_CLOSE_MODE:'BASE_GAS_CLOSURE_BOUND',ORIO_DATABASE_HOST:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
+  ORIO_DATABASE_NAME:'orio_base_ledger',ORIO_DATABASE_USER:'orio_base_gas_close_worker',
+ }:ledgerWriter?{
   AWS_REGION:'us-east-1',AWS_LAMBDA_FUNCTION_NAME:'orio-base-ledger-prod',AWS_LAMBDA_FUNCTION_VERSION:'1',
   ORIO_LEDGER_MODE:'BASE_LEDGER_PAUSED',ORIO_DATABASE_HOST:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
   ORIO_DATABASE_NAME:'orio_base_ledger',ORIO_DATABASE_USER:'orio_base_ledger_worker',ORIO_LEDGER_INSTALL_AUTHORIZATION_ID:'a'.repeat(64),
@@ -57,9 +62,25 @@ try{
  const zip=`import os,sys,zipfile\nroot,out=sys.argv[1:]\nwith zipfile.ZipFile(out,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:\n for base,dirs,files in os.walk(root):\n  dirs.sort()\n  for name in sorted(files):\n   path=os.path.join(base,name)\n   if os.path.islink(path): raise RuntimeError('Symlink in artifact')\n   info=zipfile.ZipInfo(os.path.relpath(path,root).replace(os.sep,'/'),(2026,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;info.external_attr=0o100644<<16\n   with open(path,'rb') as f:z.writestr(info,f.read())\n`;
  execFileSync(process.platform==='win32'?'python':'python3',['-c',zip,stage,output],{stdio:'inherit'});
  const bytes=await readFile(output);
- const receipt={kind:ledgerWriter?'ORIO_BASE_LEDGER_WRITER_LAMBDA_BUILD':ledgerInstaller?'ORIO_BASE_LEDGER_INSTALL_LAMBDA_BUILD':gasCloser?'ORIO_BASE_GAS_CLOSE_LAMBDA_BUILD':importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',
-  sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,handler:'src/'+entry+'.handler',
-  runtime:'nodejs24.x',databaseAuthority:ledgerWriter?'ONE_BOUND_BASE_SETTLEMENT_DEPLOYMENT':ledgerInstaller?'ONE_BOUND_LEDGER_INSTALL_FUNCTION':gasCloser?'ONE_BOUND_QUALIFICATION_FUNCTION':importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',
+ const inspect=`import hashlib,json,sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+ exact=hashlib.sha256()
+ normalized=hashlib.sha256()
+ names=archive.namelist()
+ if len(names)!=len(set(names)): raise RuntimeError('Duplicate artifact member')
+ for name in sorted(names):
+  payload=archive.read(name)
+  # Only compiled JavaScript can retain source checkout newlines in template strings.
+  comparable=payload.replace(b'\\r\\n',b'\\n') if name.startswith('src/') and name.endswith('.js') else payload
+  for accumulator,data in [(exact,payload),(normalized,comparable)]:
+   accumulator.update(name.encode('utf-8')+b'\\0'+hashlib.sha256(data).digest())
+ print(json.dumps({'memberCount': len(names), 'exactContentSha256': exact.hexdigest(),
+                   'newlineNormalizedContentSha256': normalized.hexdigest()}))
+`;
+ const contents=JSON.parse(execFileSync(process.platform==='win32'?'python':'python3',['-c',inspect,output],{encoding:'utf8'}));
+ const receipt={kind:hostedGasCloser?'ORIO_BASE_GAS_HOSTED_CLOSE_LAMBDA_BUILD':ledgerWriter?'ORIO_BASE_LEDGER_WRITER_LAMBDA_BUILD':ledgerInstaller?'ORIO_BASE_LEDGER_INSTALL_LAMBDA_BUILD':gasCloser?'ORIO_BASE_GAS_CLOSE_LAMBDA_BUILD':importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',
+  sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,...contents,handler:'src/'+entry+'.handler',
+  runtime:'nodejs24.x',databaseAuthority:hostedGasCloser?'ONE_BOUND_HOSTED_GAS_CLOSE_FUNCTION':ledgerWriter?'ONE_BOUND_BASE_SETTLEMENT_DEPLOYMENT':ledgerInstaller?'ONE_BOUND_LEDGER_INSTALL_FUNCTION':gasCloser?'ONE_BOUND_QUALIFICATION_FUNCTION':importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',
   financialExecutionEnabled:false,lockSha256:sha(await readFile(join(stage,'package-lock.json')))};
  await writeFile(output+'.json',JSON.stringify(receipt,null,2)+'\n');console.log(JSON.stringify(receipt));
 }finally{await rm(build,{recursive:true,force:true});}

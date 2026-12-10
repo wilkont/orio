@@ -13,9 +13,10 @@ import { approvalBytes,evaluateRelease,gates } from '../src/release.ts';
 import type { Deployment } from '../src/release.ts';
 import { syntheticLegalBundle } from './fixtures/base-launch-legal.ts';
 import {baseLegalFiles} from '../src/base-launch-legal.ts';
-import {baseProviderFiles} from '../src/base-launch-providers.ts';
+import {baseProviderFilesForOperations} from '../src/base-launch-providers.ts';
 import {baseRecoveryFiles} from '../src/base-launch-recovery.ts';
-import { syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
+import { syntheticChronicleProviderBundle,syntheticChronicleId,syntheticChronicleCodeHash,
+ syntheticProviderBundle,syntheticPythId,syntheticStreamsId } from './fixtures/base-launch-providers.ts';
 import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
 import {prepareBaseIssuanceOpeningRequest,readBaseIssuanceReconciliation,verifyBaseIssuanceOpeningAuthorization} from '../src/base-issuance-authorization.ts';
 import {gasDigest} from '../src/gas-policy.ts';
@@ -23,6 +24,7 @@ import {gasDigest} from '../src/gas-policy.ts';
 const sha=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
 const now=1_800_000_000_000,time=BigInt(Math.floor(now/1000));
 const blockHash='0x'+'a'.repeat(64);
+const earlierBlockHash='0x'+'b'.repeat(64);
 const address=(n:number)=>'0x'+n.toString(16).padStart(40,'0');
 const master='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
@@ -30,6 +32,8 @@ const roles=['controller','launch-authority','master','currency','reserve-vault'
  'settlement-locks','price-feed-first','price-feed-second','entry-point','paymaster','wallet-factory','master-implementation',
  'pyth-source-adapter','streams-source-adapter'];
 const expected=new Map(roles.map((role,i)=>[role,role==='master'?master:role==='entry-point'?entryPoint:address(i+1)]));
+expected.set('chronicle-source-adapter',address(40));
+expected.set('chronicle-source',address(41));
 const word=(n:bigint)=>n.toString(16).padStart(64,'0');
 const key=generateKeyPairSync('ed25519');
 const issuer={id:'test-owner',principalId:'test-owner',roles:[...gates],publicKeyPem:key.publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false};
@@ -44,19 +48,25 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  wrongFactory?:boolean; wrongSigner?:boolean; upgraded?:boolean; issuerPaused?:boolean; blocked?:'reserve-vault'|'withdrawal-claims';
  legal?:Parameters<typeof syntheticLegalBundle>[1];
  provider?:Parameters<typeof syntheticProviderBundle>[3]; wrongProviderGuard?:boolean;
+ chronicle?:boolean; chronicleDrift?:'stale'|'repeat'|'hash';
  recovery?:Parameters<typeof syntheticRecoveryBundle>[2];
  fixtureTime?:number;
  governanceDrift?:'count'|'member'|'admin'|'open'|'delay'|'membership'}={}){
  const now=opts.fixtureTime??1_800_000_000_000;
- const contracts=roles.filter(role=>role!==opts.missing).map(role=>({role,address:
+ const activeRoles=opts.chronicle?roles.filter(role=>role!=='pyth-source-adapter').concat(['chronicle-source-adapter','chronicle-source']):roles;
+ const contracts=activeRoles.filter(role=>role!==opts.missing).map(role=>({role,address:
   role==='entry-point'&&opts.wrongEntryPoint?address(100):expected.get(role),runtimeSha256:sha(Buffer.from('60','hex'))}));
  const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts}));
  const deployment:Deployment={mode:opts.mode??'public-live',chainId:'8453',projectId:'orio-spc-3-prod',
   contractSetDigest:sha(runtimeManifest),releaseDigest:'a'.repeat(64)};
  const gateEvidence=Object.fromEntries(gates.map(g=>[g,Buffer.from('disconnected fixture '+g)]));
  const {legal,legalDocuments}=syntheticLegalBundle(deployment,opts.legal);
- const {providerDocuments,basePriceProviders}=syntheticProviderBundle(deployment,now,
-  [expected.get('price-feed-first')!,opts.wrongProviderGuard?address(45):expected.get('price-feed-second')!],opts.provider);
+ const guards=[expected.get('price-feed-first')!,opts.wrongProviderGuard?address(45):expected.get('price-feed-second')!];
+ const chronicleBlocks=[{blockNumber:1,blockHash:earlierBlockHash,timestamp:Number(time)-120},
+  {blockNumber:2,blockHash,timestamp:Number(time)-60}];
+ const {providerDocuments,basePriceProviders}=opts.chronicle?
+  syntheticChronicleProviderBundle(deployment,now,guards,expected.get('chronicle-source')!,chronicleBlocks,opts.chronicleDrift):
+  syntheticProviderBundle(deployment,now,guards,opts.provider);
  const {recoveryDocuments,baseLedgerRecovery}=syntheticRecoveryBundle(deployment,now,opts.recovery);
  gateEvidence.legal=legal;
  gateEvidence.operations=Buffer.from(JSON.stringify({...((opts.operations??operations()) as object),basePriceProviders,baseLedgerRecovery}));
@@ -73,8 +83,12 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
  ]);
  const reader=(sourceId:string):BaseCustodyReader=>({sourceId,async request(method,params){
   if(method==='eth_chainId')return '0x2105';
-  if(method==='eth_getBlockByNumber')return {number:'0x2',hash:blockHash,timestamp:'0x'+(time-60n).toString(16)};
-  const pin={blockHash,requireCanonical:true};
+  if(method==='eth_getBlockByNumber'){
+   const block=opts.chronicle&&params[0]==='0x1'?chronicleBlocks[0]!:chronicleBlocks[1]!;
+   return {number:'0x'+block.blockNumber.toString(16),hash:block.blockHash,timestamp:'0x'+block.timestamp.toString(16)};
+  }
+  const historical=opts.chronicle&&(params[1] as {blockHash?:string})?.blockHash===earlierBlockHash;
+  const pin={blockHash:historical?earlierBlockHash:blockHash,requireCanonical:true};
   if(method==='eth_getStorageAt'){
    assert.deepEqual(params,[master,circleImplementationSlot,pin]);
    return '0x'+word(BigInt(opts.upgraded?address(99):expected.get('master-implementation')!));
@@ -84,9 +98,24 @@ function fixture(opts:{mode?:Deployment['mode']; window?:number; missing?:string
   const {data,to}=params[0] as {data:string;to:string};
   const role=selectors.get(data);
   if((opts.change===data)||(opts.split===data&&sourceId==='second'))return '0x'+word(9n);
-  if(data==='0x741bef1a')return '0x'+word(BigInt(expected.get(to===expected.get('price-feed-first')?'pyth-source-adapter':'streams-source-adapter')!));
+  if(data==='0x741bef1a')return '0x'+word(BigInt(expected.get(to===expected.get('price-feed-first')?
+   opts.chronicle?'chronicle-source-adapter':'pyth-source-adapter':'streams-source-adapter')!));
   if(data==='0x31189334'&&to===expected.get('pyth-source-adapter'))return syntheticPythId;
   if(data==='0x4a643499'&&to===expected.get('streams-source-adapter'))return syntheticStreamsId;
+  if(opts.chronicle&&to===expected.get('chronicle-source-adapter')){
+   if(data==='0x4a643499')return syntheticChronicleId;
+   if(data==='0x67e828bf')return '0x'+word(BigInt(expected.get('chronicle-source')!));
+   if(data==='0xfb050844')return syntheticChronicleCodeHash;
+  }
+  if(opts.chronicle&&to===expected.get('chronicle-source')){
+   if(data==='0x4ca29923')return syntheticChronicleId;
+   if(data==='0x313ce567')return '0x'+word(18n);
+  }
+  if(opts.chronicle&&data==='0xfeaf968c'){
+   const blockTime=time-(historical?120n:60n);
+   const update=blockTime-(to===guards[0]?10n:20n);
+   return '0x'+word(update)+word(10n**18n)+word(update)+word(update)+word(update);
+  }
   if(role)return '0x'+word(BigInt(expected.get(role)!));
   if(data==='0xf77c4791')return '0x'+word(BigInt(expected.get('controller')!));
   if(data==='0xd2541e44'||data==='0x38d52e0f')return '0x'+word(BigInt(master));
@@ -251,7 +280,8 @@ test('approval CLI prepares and collects private release files offline without o
    'trust-registry.json':f.trustRegistryBytes,'runtime-contracts.json':f.runtimeManifest};
   for(const gate of gates)files[gate+'.manifest']=f.gateEvidence[gate]!;
   for(const [role,name] of Object.entries(baseLegalFiles))files[name]=f.legalDocuments[role as keyof typeof baseLegalFiles];
-  for(const [role,name] of Object.entries(baseProviderFiles))files[name]=f.providerDocuments[role as keyof typeof baseProviderFiles];
+  const providerNames=baseProviderFilesForOperations(f.gateEvidence.operations!) as Record<string,string>;
+  for(const [role,bytes] of Object.entries(f.providerDocuments))files[providerNames[role]!]=bytes;
   for(const [role,name] of Object.entries(baseRecoveryFiles))files[name]=f.recoveryDocuments[role as keyof typeof baseRecoveryFiles];
   await Promise.all(Object.entries(files).map(([file,bytes])=>writeFile(join(dir,file),bytes)));
   const script=fileURLToPath(new URL('../scripts/prepare-base-activation.ts',import.meta.url));
@@ -312,6 +342,25 @@ test('refuses public snapshots, expired entitlement and changed provider attachm
   await assert.rejects(prepareBaseActivation(fixture({change})),/differs from the finalized adapter or feed identifier/);
  await assert.rejects(prepareBaseActivation(fixture({split:'0x4a643499'})),/inconsistent finalized activation state/);
  await assert.rejects(prepareBaseActivation(fixture({missing:'streams-source-adapter'})),/Missing required runtime role/);
+});
+
+test('Chronicle release approval requires signed rights and canonical delivery from both guarded feeds',async()=>{
+ const f=fixture({chronicle:true});
+ const result=await prepareBaseActivation(f);
+ assert.equal(result.financialExecutionEnabled,false);
+ assert.deepEqual(result.providerEvidence.feeds.map(feed=>feed.feedId),[syntheticChronicleId,syntheticStreamsId]);
+ assert.ok('chronicle' in result.providerEvidence);
+ assert.equal(result.providerEvidence.chronicle.samples.length,2);
+ const unreachable={sourceId:'unreachable',async request(){assert.fail('chain read with malformed provider attachments');}};
+ for(const chronicleDrift of ['stale','repeat'] as const){
+  await assert.rejects(prepareBaseActivation({...fixture({chronicle:true,chronicleDrift}),first:unreachable,second:unreachable}),
+   /qualified production price provider/);
+ }
+ await assert.rejects(prepareBaseActivation({...f,providerDocuments:{...f.providerDocuments,
+  chronicleEntitlement:Buffer.from('Different entitlement')},first:unreachable,second:unreachable}),/qualified production price provider/);
+ await assert.rejects(prepareBaseActivation(fixture({chronicle:true,chronicleDrift:'hash'})),/differs from the canonical checkpoint/);
+ await assert.rejects(prepareBaseActivation(fixture({chronicle:true,change:'0xfeaf968c'})),/inconsistent finalized activation state/);
+ await assert.rejects(prepareBaseActivation(fixture({chronicle:true,change:'0x4ca29923'})),/backing source differs/);
 });
 
 test('launch drafts require the pinned native USDC implementation and unrestricted vault and claims',async()=>{
