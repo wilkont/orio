@@ -59,6 +59,7 @@ const inputs = [
   'infrastructure/aws/base-ledger-install-worker.json',
   'infrastructure/aws/base-ledger-writer.json',
   'infrastructure/aws/base-ledger-catch-up-schedule.yaml',
+  'infrastructure/aws/verify-base-ledger-schedule.py',
   'infrastructure/aws/base-ledger-operations-topic.yaml',
   'infrastructure/aws/base-rpc-gateway-certificates.yaml',
   'infrastructure/aws/base-rpc-gateway-registry.yaml',
