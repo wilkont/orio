@@ -54,6 +54,8 @@ For a future separately authorized dispatch with an uncertain response, `observe
 
 Run `node scripts/observe-hosted-base-wallet-dispatch.mjs <proof.json> <proof-sha256> <binding.json> <binding-sha256> <from-block> <through-block> <new-report.json>` from `contracts` with the release-bound Base RPC configuration. Both inputs must match their independently pinned SHA-256 values. Preserve each result with its finalized block range. `WALLET_DISPATCH_UNRESOLVED` means the requested range yielded no corroborated finalized event.
 
+The disconnected Alto and Geth rehearsal also runs this observer on the actual synthetic operation that Alto accepted. It checks the local finalized head, advances the disposable chain if needed, and reads the same node through two test views. The observer must recover the same transaction and EntryPoint debit as the receipt. The December 9 run recovered the finalized operation, observed one reservation debit, rejected the duplicate, and removed the test network. Provider independence and public Base finality remain separate hosted checks. [Geth developer mode](https://geth.ethereum.org/docs/developers/dapp-developer/dev-mode)
+
 The compiled EntryPoint v0.8 rejects a paymaster permit at the exact `validAfter` second. After off-chain signature and call checks, require `head.timestamp > validAfter` and a still-unexpired quote. The disconnected Base test checks the identical signed purchase at the boundary and one second later, then compares the received mint with the quote and the reduction in paymaster deposit with the EntryPoint event. This uses the compiled validation and execution path, but only synthetic fixtures, not Base finality, a hosted bundler or a live customer operation.
 
 ## Failure containment and truthful claims
