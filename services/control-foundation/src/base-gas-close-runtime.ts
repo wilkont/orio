@@ -57,9 +57,9 @@ async function invokeBoundClose(connect:()=>Promise<Pick<PoolClient,'query'|'rel
  try {
   await client.query('BEGIN');
   const state=(await client.query<{database:string;login:string;active:string;tls:boolean;primary:boolean}>(
-   `SELECT current_database() AS database,session_user AS login,current_user AS active,
-    coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
-    NOT pg_is_in_recovery() AS primary`)).rows[0];
+   'SELECT current_database() AS database,session_user AS login,current_user AS active,'+
+   ' coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,'+
+   ' NOT pg_is_in_recovery() AS primary')).rows[0];
   if(state?.database!==scope.database||state.login!==scope.user||state.active!==scope.user||
     (scope===hostedGasCloserScope&&(state.tls!==true||state.primary!==true)))
    throw Error('Unexpected bound gas closer database identity');
