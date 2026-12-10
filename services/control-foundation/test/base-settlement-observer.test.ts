@@ -272,6 +272,8 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  const {withHostedBaseWalletGasEvidence}=await import(new URL('base-wallet-gas-evidence.mjs',sdk).href);
  const {issueHostedWalletGasClosureApproval,stageHostedWalletGasClosure,walletGasClosureApprovalBytes}=
   await import(new URL('base-wallet-gas-closure.mjs',sdk).href);
+ const {createWalletGasApprovalIssuerHandler,createWalletGasApprovalStagerHandler}=
+  await import(new URL('base-wallet-gas-private-runtime.mjs',sdk).href);
  const contractSetDigest=sha(runtimeManifest),bundler={sourceId:'fixture-bundler',endpoint:'https://bundler.example/'};
  const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,bundler);
  const feeCoverageBytes=Buffer.from('Fixture direct Base bundler attestation');
@@ -390,7 +392,7 @@ test('stages only the signed projection from the read-only wallet dispatch looku
    assert.deepEqual(JSON.parse(parameters![0]!),{...projection.closureEvidence.command,approvalDigest,expiresAtMs:String(body.expiresAt)});
    return {rows:[{digest:approvalDigest}]};
   }
-  return {rows:[]};
+  return {rows:[],command:sql};
  }});
  const options={target,trustKey,trustKeySha256:sha(trustKey),connectRead,connectStage,fetchImplementation,clock:()=>now};
  assert.deepEqual(await stageHostedWalletGasClosure({...request,approval},options),
@@ -434,10 +436,11 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  assert.equal(issued.ledgerPosted,false);
  const issuedDigest=sha(Buffer.concat([walletGasClosureApprovalBytes(target,issued.approval),
   Buffer.from(issued.approval.signature,'base64')]));
+ let commitTag='COMMIT';
  const stageIssued=async()=>({release(){},async query(sql:string){
   if(sql.startsWith('SELECT current_database'))return {rows:[identity('orio_base_wallet_gas_stager')]};
   if(sql.includes('stage_hosted_wallet_close'))return {rows:[{digest:issuedDigest}]};
-  return {rows:[]};
+  return {rows:[],command:sql==='COMMIT'?commitTag:sql};
  }});
  const staged=await withHostedBaseWalletGasEvidence(retained.input,{connectRead,archiveClient:retained.archiveClient},
   async(bound:typeof request)=>stageHostedWalletGasClosure({...bound,approval:issued.approval},{...options,connectStage:stageIssued}));
@@ -449,6 +452,34 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  wrongSignature=true;
  await assert.rejects(issueHostedWalletGasClosureApproval(request,issuer),/approval unavailable/);
  assert.deepEqual(kmsCalls.slice(3),['GetPublicKey','Sign']);
+
+ wrongSignature=false;
+ const issuerVersion='arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod:3';
+ const fixed={...options,authority,archiveScope,first:request.recovery.first,second:request.recovery.second,bundler};
+ const evidence={reference:retained.input.reference,binding:request.recovery.binding,fromBlock:'11',throughBlock:'12'};
+ const issueEvent={action:'issue-wallet-gas-approval',evidence};
+ const stageEvent={action:'stage-wallet-gas-approval',evidence,approval:issued.approval};
+ const issuerPorts={connectRead,archiveClient:retained.archiveClient,transport,fetchImplementation,clock:()=>now};
+ const stagePorts={connectRead,connectStage:stageIssued,archiveClient:retained.archiveClient,fetchImplementation,clock:()=>now};
+ const issuerContext={invokedFunctionArn:issuerVersion},stageContext={invokedFunctionArn:target.functionVersionArn};
+ const reject={ok:false,error:'WALLET_GAS_PRIVATE_ACTION_REJECTED'};
+ const pausedIssuer=createWalletGasApprovalIssuerHandler({...fixed,keyArn,versionArn:issuerVersion},issuerPorts);
+ const liveFixtureIssuer=createWalletGasApprovalIssuerHandler({...fixed,keyArn,versionArn:issuerVersion,enabled:true},issuerPorts);
+ const liveFixtureStager=createWalletGasApprovalStagerHandler({...fixed,versionArn:target.functionVersionArn,enabled:true},stagePorts);
+ const beforeKms=kmsCalls.length;
+ assert.deepEqual(await pausedIssuer(issueEvent,issuerContext),reject);
+ assert.deepEqual(await liveFixtureIssuer(issueEvent,{invokedFunctionArn:issuerVersion.replace(':3',':$LATEST')}),reject);
+ assert.deepEqual(await liveFixtureIssuer({...issueEvent,transport:{endpoint:'https://other.example/'}},issuerContext),reject);
+ assert.deepEqual(await liveFixtureIssuer({...issueEvent,evidence:{...evidence,throughBlock:'211'}},issuerContext),reject);
+ assert.deepEqual(await liveFixtureStager(stageEvent,issuerContext),reject);
+ assert.equal(kmsCalls.length,beforeKms);
+ assert.deepEqual(await liveFixtureIssuer(issueEvent,issuerContext),{ok:true,...issued});
+ assert.deepEqual(kmsCalls.slice(beforeKms),['GetPublicKey','Sign']);
+ assert.deepEqual(await liveFixtureStager(stageEvent,stageContext),
+  {ok:true,status:'HOSTED_BASE_WALLET_GAS_COMMAND_STAGED',approvalDigest:issuedDigest,ledgerPosted:false});
+ commitTag='ROLLBACK';
+ assert.deepEqual(await liveFixtureStager(stageEvent,stageContext),reject);
+ assert.deepEqual(kmsCalls.slice(beforeKms),['GetPublicKey','Sign']);
 });
 
 test('production ledger installation pins a finalized historical launch and a distinct current signed scope without writing',async()=>{

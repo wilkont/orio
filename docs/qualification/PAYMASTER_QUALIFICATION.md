@@ -87,4 +87,6 @@ The candidate private issuer derives the wallet closure approval from a fresh ve
 
 An unposted receipt survives an expired approval. A fresh signed approval can renew only the same immutable receipt and fee evidence. Old approvals can read an exact committed result after expiry while new posting requires a current approval. The worker and stager have no direct access to the shared posting function or approval table.
 
+The private issuer and stager have distinct Lambda handler factories. Each defaults to paused and requires its own exact published invocation ARN. Both take a bounded archive reference and finalized block range. The stager also takes the signed approval and confirms the database commit before returning success. The AWS issuer uses the workload identity with the fixed regional KMS endpoint. The stager factory has no signing transport. Packaging and private workload provisioning still require pinned release inputs, provider connections, database roles, and approved AWS access.
+
 Monetary approval continuation: founder economics are approved under ADR 0003. The arithmetic engine and Python cross-checks implement them; actual monetary contract/controller/ledger execution remains an implementation requirement. The candidate report now records the approval and identifies monetary execution, not unapproved economics, as unfinished.

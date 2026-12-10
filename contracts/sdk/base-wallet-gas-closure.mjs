@@ -103,7 +103,7 @@ export async function stageHostedWalletGasClosure(input,{
    JSON.stringify({...command,approvalDigest,expiresAtMs:String(approval.expiresAt)}),
   ]);
   if(rows.length!==1||rows[0]?.digest!==approvalDigest)throw Error('Unexpected hosted wallet gas staging receipt');
-  await client.query('COMMIT');
+  if((await client.query('COMMIT')).command!=='COMMIT')throw Error('Hosted wallet gas staging commit must be reconciled');
   return {status:'HOSTED_BASE_WALLET_GAS_COMMAND_STAGED',approvalDigest,ledgerPosted:false};
  }catch(error){
   try{await client.query('ROLLBACK');}catch{/* An exact, still-authorized retry can confirm an uncertain commit. */}
