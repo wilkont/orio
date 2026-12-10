@@ -18,7 +18,7 @@ HEX = r"[a-f0-9]{64}"
 DIGEST = "sha256:" + HEX
 
 
-def verify_gateway_image(reviewed_bytes, expected_sha, aws=foundation["aws_read"]):
+def load_review(reviewed_bytes, expected_sha):
     require(0 < len(reviewed_bytes) <= 32768 and re.fullmatch(HEX, expected_sha)
             and sha256(reviewed_bytes).hexdigest() == expected_sha, "Review digest differs")
     review = json.loads(reviewed_bytes)
@@ -28,8 +28,11 @@ def verify_gateway_image(reviewed_bytes, expected_sha, aws=foundation["aws_read"
             and review["sourceCommit"].startswith(tag.removesuffix("-linux-amd64"))
             and re.fullmatch(DIGEST, image_digest) and re.fullmatch(DIGEST, config_digest),
             "Review does not pin the expected registry, source tag and OCI image")
+    return review
+
+
+def verify_private_registry(aws):
     require(aws("sts", "get-caller-identity")["Account"] == ACCOUNT, "Unexpected AWS account")
-    common = ("--registry-id", ACCOUNT, "--repository-name", REPOSITORY)
     repos = aws("ecr", "describe-repositories", "--registry-id", ACCOUNT, "--repository-names", REPOSITORY)
     require(not repos.get("nextToken") and len(repos["repositories"]) == 1, "Expected exactly one repository")
     repo = repos["repositories"][0]
@@ -40,6 +43,12 @@ def verify_gateway_image(reviewed_bytes, expected_sha, aws=foundation["aws_read"
             and repo["encryptionConfiguration"] == {"encryptionType": "AES256"},
             "Registry identity or reviewed controls differ")
 
+
+def verify_gateway_image(reviewed_bytes, expected_sha, aws=foundation["aws_read"]):
+    review = load_review(reviewed_bytes, expected_sha)
+    tag, image_digest, config_digest = (review[key] for key in ("proposedTag", "runtimeManifest", "configDigest"))
+    verify_private_registry(aws)
+    common = ("--registry-id", ACCOUNT, "--repository-name", REPOSITORY)
     details = aws("ecr", "describe-images", *common, "--image-ids", f"imageTag={tag}")
     require(not details.get("nextToken") and len(details["imageDetails"]) == 1, "Expected exactly one tagged image")
     image = details["imageDetails"][0]
