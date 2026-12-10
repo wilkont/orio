@@ -7,6 +7,8 @@ import { prepareBaseLedgerSchema } from '../scripts/prepare-base-ledger-schema.t
 import { prepareBaseLedgerAccess } from '../scripts/prepare-base-ledger-access.ts';
 import { prepareHostedBaseGasClosure } from '../scripts/prepare-hosted-base-gas-closure.ts';
 import { prepareHostedBaseTreasuryCredit } from '../scripts/prepare-hosted-base-treasury-credit.ts';
+import { hostedTreasuryPrivilegesSql,probeHostedBaseTreasuryPrivileges } from '../src/base-gas-treasury-hosted.ts';
+import type { PoolClient } from 'pg';
 import { hostedGasStager } from '../src/base-gas-hosted-admission.ts';
 import { initialMonetaryState } from '../src/monetary-engine.ts';
 import { gasAccounts } from '../src/gas-controls.ts';
@@ -111,6 +113,35 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       for(const table of ['orio_gas.base_company_credit_commands','orio_gas.base_company_credit_receipts','orio_ledger.journals'])
         assert.match(query(`SELECT * FROM ${table};`,login,database).stderr,/permission denied/);
     }
+    const probe=async(login:string,operation:'stage'|'post')=>{
+      const calls:string[]=[];
+      return probeHostedBaseTreasuryPrivileges(operation,async()=>({
+        query:(async(sql:string)=>{
+          calls.push(sql);
+          if(sql===hostedTreasuryPrivilegesSql){
+            assert.equal(calls[0],'BEGIN READ ONLY');
+            const response=query(`BEGIN READ ONLY; SELECT row_to_json(a) FROM (${sql}) a; ROLLBACK;`,login,database);
+            assert.equal(response.status,0,response.stderr);
+            return {rows:[JSON.parse(response.stdout.trim())]};
+          }
+          if(sql.startsWith('SELECT current_database'))return {rows:[{database,login,effective:login,tls:true,primary:true}]};
+          assert(['BEGIN READ ONLY','COMMIT','ROLLBACK'].includes(sql));
+          return {command:sql,rows:[]};
+        }) as PoolClient['query'],
+        release(){},
+      }));
+    };
+    assert.equal((await probe(treasuryStager,'stage')).readOnly,true);
+    assert.equal((await probe(treasuryWorker,'post')).readOnly,true);
+    const temporaryDrift=`GRANT SELECT(deposit_wei) ON orio_gas.base_company_credit_commands TO ${treasuryStager};`;
+    assert.equal(query(temporaryDrift,owner,database).status,0);
+    await assert.rejects(probe(treasuryStager,'stage'),/privileges differ/);
+    assert.equal(query(temporaryDrift.replace('GRANT','REVOKE').replace(' TO ',' FROM '),owner,database).status,0);
+    const extraExecute=`GRANT EXECUTE ON FUNCTION orio_gas.apply_bound_base_company_credit() TO ${treasuryStager};`;
+    assert.equal(query(extraExecute,owner,database).status,0);
+    await assert.rejects(probe(treasuryStager,'stage'),/privileges differ/);
+    assert.equal(query(extraExecute.replace('GRANT','REVOKE').replace(' TO ',' FROM '),owner,database).status,0);
+    assert.equal((await probe(treasuryStager,'stage')).readOnly,true);
     const applyTreasury='SELECT orio_gas.apply_bound_base_company_credit();';
     assert.match(query(applyTreasury,treasuryStager,database).stderr,/permission denied/);
     assert.match(query("SELECT orio_gas.stage_hosted_base_company_credit('{}');",treasuryWorker,database).stderr,/permission denied/);

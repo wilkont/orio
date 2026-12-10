@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { HttpsBaseTreasuryReader,parseRpcHeaders } from '../src/chain-rpc.ts';
 import { draftBaseGasTreasuryDeposit,readBaseGasFundingApproval } from '../src/base-gas-treasury-funding.ts';
 import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
-import { recordHostedBaseTreasuryCredit,stageHostedBaseTreasuryCredit } from '../src/base-gas-treasury-hosted.ts';
+import { probeHostedBaseTreasuryPrivileges,recordHostedBaseTreasuryCredit,stageHostedBaseTreasuryCredit } from '../src/base-gas-treasury-hosted.ts';
 import { hostedTreasuryConnection,readHostedTreasuryTarget,readPinnedTreasuryArtifact,treasuryCreditLogin,treasuryStageLogin } from '../src/base-gas-treasury-runtime.ts';
 
 const [bundle,expectedTrustDigest,out,...tail]=process.argv.slice(2);
@@ -16,12 +16,14 @@ const [mode,transactionHash,logIndex,stageFlag,targetDigest]=command;
 const checking=mode==='--verify-receipt';
 const staging=checking&&command.length===5&&stageFlag==='--stage-hosted'&&pinned(targetDigest)&&rotation!==null;
 const posting=mode==='--post-hosted'&&command.length===2&&pinned(transactionHash)&&!rotation;
+const probe=mode==='--probe-hosted'&&command.length===2&&!rotation&&(transactionHash==='stage'||transactionHash==='post')?transactionHash:null;
 let commitAttempted=false;
 if(!bundle||!pinned(expectedTrustDigest)||!out?.endsWith('.json')||
- !(command.length===0||checking&&transactionHash&&logIndex&&(command.length===3||staging)||posting)||
+ !(command.length===0||checking&&transactionHash&&logIndex&&(command.length===3||staging)||posting||probe)||
  rotation&&(rotation.length!==2||!pinned(rotation[1]))){
  console.error('Usage: node scripts/prepare-base-gas-treasury.ts private-bundle trusted-treasury-registry-sha256 new-report.json [--verify-receipt tx-hash log-index [--stage-hosted target-sha256]] [--rotation-opening opening-report-sha256]');
  console.error('Posting: node scripts/prepare-base-gas-treasury.ts private-bundle target-sha256 new-report.json --post-hosted stage-report-sha256');
+ console.error('Permission check: node scripts/prepare-base-gas-treasury.ts private-bundle target-sha256 new-report.json --probe-hosted stage|post');
  process.exitCode=2;
 }else try{
  const read=async(name:string,max=1048576)=>{
@@ -41,7 +43,15 @@ if(!bundle||!pinned(expectedTrustDigest)||!out?.endsWith('.json')||
   }finally{await fd.close();}
  };
  const json=async(name:string)=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await read(name)));
- if(posting){
+ if(probe){
+  const target=readHostedTreasuryTarget(await read('treasury-target.json',16_384),expectedTrustDigest);
+  const connection=hostedTreasuryConnection(target,probe==='stage'?treasuryStageLogin:treasuryCreditLogin,await read('rds-ca.pem'));
+  try{
+   const result=await probeHostedBaseTreasuryPrivileges(probe,connection.connect);
+   await writeFile(out,JSON.stringify({...result,targetSha256:expectedTrustDigest},null,2)+'\n',{flag:'wx',mode:0o600});
+   console.log('Verified the scoped private database login in a read-only session.');
+  }finally{await connection.close();}
+ }else if(posting){
   const target=readHostedTreasuryTarget(await read('treasury-target.json',16_384),expectedTrustDigest);
   const stage=readPinnedTreasuryArtifact(await read('treasury-stage-report.json',16_384),transactionHash) as
    Awaited<ReturnType<typeof stageHostedBaseTreasuryCredit>>&{targetSha256:string};

@@ -12,6 +12,44 @@ export interface HostedBaseTreasuryTarget {
  releaseDigest:string; contractSetDigest:string; firstProvider:string; secondProvider:string;
 }
 
+export const hostedTreasuryPrivilegesSql=`SELECT
+  current_setting('transaction_read_only') = 'on' AS read_only,
+  EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolcanlogin
+    AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)) AS restricted,
+  ARRAY(SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname <> current_user
+    AND pg_has_role(oid, 'MEMBER') ORDER BY rolname) AS memberships,
+  ARRAY(SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE (n.nspname LIKE 'orio\\_%' OR n.nspname = 'public') AND has_schema_privilege(n.oid, 'USAGE')
+      AND has_function_privilege(p.oid, 'EXECUTE') ORDER BY 1) AS functions,
+  EXISTS (SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE (n.nspname LIKE 'orio\\_%' OR n.nspname = 'public') AND
+      CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE,SELECT,UPDATE')
+           WHEN c.relkind IN ('r','v','m','f','p') THEN
+             has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+             OR has_any_column_privilege(c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+           ELSE false END) AS relation_access,
+  (has_database_privilege(current_database(), 'CREATE,TEMPORARY') OR EXISTS (SELECT FROM pg_catalog.pg_namespace
+    WHERE (nspname LIKE 'orio\\_%' OR nspname = 'public') AND has_schema_privilege(oid, 'CREATE'))) AS create_access`;
+
+/** Catalog-only proof for an authenticated, paused installation. Executes no treasury functions. */
+export async function probeHostedBaseTreasuryPrivileges(operation:'stage'|'post',connect:PrivateConnection){
+ const staging=operation==='stage';
+ const login=staging?'orio_base_treasury_stage_worker':'orio_base_treasury_credit_worker';
+ const expectedFunction=staging?'orio_gas.stage_hosted_base_company_credit(p jsonb)':'orio_gas.apply_bound_base_company_credit()';
+ const expectedMemberships=staging?['rds_iam']:['orio_base_treasury_credit','rds_iam'];
+ return inPrivateTreasurySession(connect,login,async client=>{
+  const check=await client.query<{read_only:boolean;restricted:boolean;memberships:string[];functions:string[];
+    relation_access:boolean;create_access:boolean}>(hostedTreasuryPrivilegesSql);
+  const row=check.rows[0];
+  if(check.rows.length!==1||row?.read_only!==true||row.restricted!==true||row.relation_access!==false||
+     row.create_access!==false||row.memberships.join(',')!==expectedMemberships.join(',')||
+     row.functions.length!==1||row.functions[0]!==expectedFunction)throw Error('Hosted Treasury privileges differ from the approved scope');
+  return {status:'HOSTED_BASE_TREASURY_PERMISSIONS_VERIFIED' as const,login,operation,readOnly:true as const,
+    callableFunction:expectedFunction,directRelationAccess:false as const,financialExecutionEnabled:false as const};
+ },true);
+}
+
 /** Verifies finalized evidence before opening a staging connection. No journal posting. */
 export async function stageHostedBaseTreasuryCredit(input:Observation,target:HostedBaseTreasuryTarget,connect:PrivateConnection){
  const {deployment,first,second}=input;
@@ -60,10 +98,10 @@ export async function recordHostedBaseTreasuryCredit(expected:Pick<Awaited<Retur
  });
 }
 
-async function inPrivateTreasurySession<T>(connect:PrivateConnection,expectedLogin:string,action:(client:Client)=>Promise<T>){
+async function inPrivateTreasurySession<T>(connect:PrivateConnection,expectedLogin:string,action:(client:Client)=>Promise<T>,readOnly=false){
  const client=await connect();
  try{
-  await client.query('BEGIN');
+  await client.query(readOnly?'BEGIN READ ONLY':'BEGIN');
   const identity=(await client.query<{database:string;login:string;effective:string;tls:boolean;primary:boolean}>(
    'SELECT current_database() AS database,session_user AS login,current_user AS effective,'+
    ' coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls, NOT pg_is_in_recovery() AS primary')).rows[0];
