@@ -69,12 +69,19 @@ async function invokeBoundClose(connect:()=>Promise<Pick<PoolClient,'query'|'rel
   const result:unknown=(await client.query(sql,[approvalDigest])).rows[0]?.result;
   if(result===null||typeof result!=='object'||Array.isArray(result))throw Error('Missing bound close result');
   const projection=result as Record<string,unknown>;
-  if(Object.keys(projection).sort().join(',')!=='actualNetworkWei,chargeUnits,reasons,refundUnits,remainderDenominator,remainderNumerator,status'||
-    projection.status!=='SETTLED'||!Array.isArray(projection.reasons)||projection.reasons.length!==0)throw Error('Invalid bound closure result');
-  for(const field of ['actualNetworkWei','chargeUnits','refundUnits','remainderNumerator','remainderDenominator']){
+  const companyPaid=scope===hostedGasCloserScope&&projection.status==='COMPANY_PAID_BUNDLE_REVERT';
+  const fields=companyPaid?['actualNetworkWei','chargeUnits','refundUnits']:
+    ['actualNetworkWei','chargeUnits','refundUnits','remainderNumerator','remainderDenominator'];
+  const shape=Object.keys(projection).sort().join(',');
+  if(companyPaid
+   ?shape!=='actualNetworkWei,chargeUnits,customerCharged,refundUnits,status'||projection.customerCharged!==false||projection.chargeUnits!=='0'
+   :shape!=='actualNetworkWei,chargeUnits,reasons,refundUnits,remainderDenominator,remainderNumerator,status'||
+     projection.status!=='SETTLED'||!Array.isArray(projection.reasons)||projection.reasons.length!==0)
+    throw Error('Invalid bound closure result');
+  for(const field of fields){
    const value=projection[field];
    if(typeof value!=='string')throw Error('Invalid bound closure amount');
-   gasUnits(value,['actualNetworkWei','chargeUnits','remainderDenominator'].includes(field));
+   gasUnits(value,field==='actualNetworkWei'||field==='remainderDenominator'||field==='chargeUnits'&&!companyPaid);
   }
   await client.query('COMMIT');
   return gasDigest(result);

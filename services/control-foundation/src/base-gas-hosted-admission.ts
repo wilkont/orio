@@ -1,7 +1,8 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { chainAddress, chainHash, chainIdentifier } from './chain-evidence.ts';
-import { previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
+import { observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
+import type { GasCost } from './gas-policy.ts';
 import { hostedGasCloserScope } from './base-gas-close-runtime.ts';
 
 const account='720232346199';
@@ -13,7 +14,7 @@ const versionArn=new RegExp(`^arn:aws:lambda:us-east-1:${account}:function:${hos
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const validDigest=(value:unknown):value is string=>typeof value==='string'&&digest.test(value)&&value!=='0'.repeat(64);
 const scopeKeys=['releaseDigest','contractSetDigest','databaseResourceId','databaseHost','functionVersionArn','codeSha256','policyDigest',
- 'firstProvider','secondProvider'] as const;
+ 'firstProvider','secondProvider','settlementKind'] as const;
 const keys=[...scopeKeys,'transactionId','operationId','transactionHash','executionRef','quoteDigest',
  'evidenceDigest','signedPayloadDigest','issuedAt','expiresAt'] as const;
 
@@ -24,6 +25,7 @@ type Target=Pick<HostedGasClosureApproval,typeof scopeKeys[number]>;
 export interface HostedGasClosureApproval {
  releaseDigest:string; contractSetDigest:string; databaseResourceId:string; databaseHost:string; functionVersionArn:string; codeSha256:string;
  policyDigest:string; firstProvider:string; secondProvider:string; transactionId:string; operationId:string;
+ settlementKind:'SUCCESS'|'COMPANY_PAID_OUTER_REVERT';
  transactionHash:string; executionRef:string; quoteDigest:string; evidenceDigest:string; signedPayloadDigest:string;
  issuedAt:number; expiresAt:number; signature:string;
 }
@@ -33,7 +35,7 @@ export function hostedGasClosureApprovalBytes(approval:Omit<HostedGasClosureAppr
   hostedGasCloserScope.database,hostedGasCloserScope.user,...keys.map(key=>approval[key])]));
 }
 
-/** Verify a company-funded success against the archived quote, receipt and signed production scope.
+/** Verify a company-funded outcome against the archived quote, receipt and signed production scope.
  * The result is an admission record for a separate transactional stager. No ledger, signer or AWS calls. */
 export async function prepareHostedGasClosureCommand(input:{
  first:Reader;second:Reader;receipt:ReceiptInputs[2];approval:HostedGasClosureApproval;target:Target;
@@ -48,6 +50,7 @@ export async function prepareHostedGasClosureCommand(input:{
     !/^db-[A-Z0-9]{8,64}(?![\s\S])/.test(a.databaseResourceId)||
     !/^orio-base-ledger-prod\.[a-z0-9]+\.us-east-1\.rds\.amazonaws\.com(?![\s\S])/.test(a.databaseHost)||
     !versionArn.test(a.functionVersionArn)||
+    !['SUCCESS','COMPANY_PAID_OUTER_REVERT'].includes(a.settlementKind)||
     ![a.firstProvider,a.secondProvider].every(id=>typeof id==='string'&&provider.test(id))||
     a.firstProvider===a.secondProvider||first.sourceId!==a.firstProvider||second.sourceId!==a.secondProvider||
     ![a.transactionId,a.operationId].every(id=>typeof id==='string'&&reference.test(id))||
@@ -80,8 +83,22 @@ export async function prepareHostedGasClosureCommand(input:{
     throw Error('Hosted gas receipt is outside the approved EntryPoint or paymaster');
   return rows[0];
  });
- const result=await previewFinalizedCompanyBaseGas(first,second,receipt);
- if(result.projection.status!=='PROJECTED'||result.cost.executionRef!==a.executionRef||result.cost.evidenceDigest!==a.evidenceDigest)
+ const result=await (async()=>{
+  if(a.settlementKind==='SUCCESS'){
+   const success=await previewFinalizedCompanyBaseGas(first,second,receipt);
+   if(success.projection.status!=='PROJECTED')throw Error('Hosted gas approval does not match eligible finalized evidence');
+   return success;
+  }
+  const failure=await observeFinalizedCompanyOuterRevert(first,second,{...receipt,expectedPaymasterRuntimeSha256:proofs[1]!.runtimeSha256});
+  if(failure.holdReleaseEvidence!=='NONCE_UNCHANGED_AFTER_EXPIRY')
+    throw Error('Company-paid outer revert requires a finalized unchanged nonce after quote expiry');
+  const cost:GasCost={operationId:receipt.operationId,executionRef:'eip155:8453:userop:'+failure.operationHash.slice(2),
+    evidenceDigest:failure.evidenceDigest,outcome:'REVERT',executionWei:failure.outer.outerExecutionWei,
+    l1DataWei:failure.outer.outerL1Wei,otherNetworkWei:failure.outer.outerOperatorWei};
+  return {cost,finalizedBlockHash:failure.outerBlockHash,treasury:{entryPointDecreaseWei:'0',
+    relayerReimbursementWei:'0',relayerNetworkExpenseWei:failure.actualNetworkWei,relayerNetChangeWei:failure.relayerNetChangeWei}};
+ })();
+ if(result.cost.executionRef!==a.executionRef||result.cost.evidenceDigest!==a.evidenceDigest)
    throw Error('Hosted gas approval does not match eligible finalized evidence');
  const block={blockHash:result.finalizedBlockHash,requireCanonical:true};
  await Promise.all([first,second].map(async reader=>{

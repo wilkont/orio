@@ -84,13 +84,14 @@ test('hosted closer admits only the exact published version and one approval dig
  const request={action:'close-approved-base-gas',approvalDigest:'f'.repeat(64)};
  const statements:string[]=[];
  let tls=true;
+ let projection:Record<string,unknown>=results;
  const client={query:async(sql:string,params?:unknown[])=>{
   statements.push(sql);
   if(sql.includes('current_database'))return {rows:[{database:hostedGasCloserScope.database,
     login:hostedGasCloserScope.user,active:hostedGasCloserScope.user,tls,primary:true}]};
   if(sql.includes('apply_hosted_company_close')){
    assert.deepEqual(params,[request.approvalDigest]);
-   return {rows:[{result:results}]};
+   return {rows:[{result:projection}]};
   }
   return {rows:[]};
  },release() {}} as unknown as Pick<PoolClient,'query'|'release'>;
@@ -107,6 +108,12 @@ test('hosted closer admits only the exact published version and one approval dig
  assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),{ok:true,closureDigest:gasDigest(results),
   financialExecutionEnabledByWorker:false});
  assert.equal(statements.at(-1),'COMMIT');
+ projection={status:'COMPANY_PAID_BUNDLE_REVERT',actualNetworkWei:'1120',chargeUnits:'0',refundUnits:'2340',customerCharged:false};
+ assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),{ok:true,closureDigest:gasDigest(projection),
+  financialExecutionEnabledByWorker:false});
+ projection={...projection,chargeUnits:'1'};
+ assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),rejected);
+ assert.equal(statements.at(-1),'ROLLBACK');
 });
 
 test('hosted gas worker has only versioned code, PostgreSQL access and zero concurrency',async()=>{

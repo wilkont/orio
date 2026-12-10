@@ -51,7 +51,7 @@ test('hosted gas admission binds the exact published release, providers, runtime
  const target={releaseDigest:'1'.repeat(64),contractSetDigest:createHash('sha256').update(runtimeManifest).digest('hex'),
   databaseResourceId:'db-ABCD1234',databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
   functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-prod:5',
-  codeSha256:'2'.repeat(64),policyDigest:'3'.repeat(64),firstProvider:'first',secondProvider:'second'};
+  codeSha256:'2'.repeat(64),policyDigest:'3'.repeat(64),firstProvider:'first',secondProvider:'second',settlementKind:'SUCCESS' as const};
  const now=(time+30)*1000;
  const body={...target,transactionId:approval.quote.transactionId,operationId:approval.operationId,
   transactionHash:approval.operation.transactionHash,executionRef:initial.cost.executionRef,quoteDigest:approval.quote.digest,
@@ -177,6 +177,7 @@ test('late failed enclosing bundle reports company expense and requires a common
     return {number:'0xb',hash:'0x'+'e'.repeat(64),timestamp:'0x'+config.finalizedTime.toString(16)};
    }
    if(method==='eth_getCode'){
+    if(params[0]===approval.operation.entryPointAddress)return '0x6011';
     assert.equal(params[0],approval.operation.paymasterAddress);
     return config.paymasterCode;
    }
@@ -197,6 +198,32 @@ test('late failed enclosing bundle reports company expense and requires a common
  assert.equal(observed.holdReleaseEvidence,'NONCE_UNCHANGED_AFTER_EXPIRY');
  assert.equal(observed.chargeAuthorized,false);
  assert.equal(observed.ledgerPosted,false);
+
+ const key=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(key.publicKey.export({type:'spki',format:'pem'}));
+ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:[
+  {role:'entry-point',address:approval.operation.entryPointAddress,runtimeSha256:hashData('0x6011')},
+  {role:'paymaster',address:approval.operation.paymasterAddress,runtimeSha256:hashData(code)},
+ ]}));
+ const now=Number(expiry+20n)*1000;
+ const target={releaseDigest:'1'.repeat(64),contractSetDigest:createHash('sha256').update(runtimeManifest).digest('hex'),
+  databaseResourceId:'db-ABCD1234',databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
+  functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-prod:5',
+  codeSha256:'2'.repeat(64),policyDigest:'3'.repeat(64),firstProvider:'one',secondProvider:'two',
+  settlementKind:'COMPANY_PAID_OUTER_REVERT' as const};
+ const body={...target,transactionId:approval.quote.transactionId,operationId:approval.operationId,
+  transactionHash:observed.transactionHash,executionRef:'eip155:8453:userop:'+observed.operationHash.slice(2),
+  quoteDigest:approval.quote.digest,evidenceDigest:observed.evidenceDigest,signedPayloadDigest:'4'.repeat(64),
+  issuedAt:now,expiresAt:now+60_000};
+ const request={first:reverted('one'),second:reverted('two'),receipt:quoteScope,target,publicKeyPem,runtimeManifest,
+  expectedTrustSha256:createHash('sha256').update(publicKeyPem).digest('hex'),clock:()=>now,
+  approval:{...body,signature:sign(null,hostedGasClosureApprovalBytes(body),key.privateKey).toString('base64')}};
+ const companyPaid=await prepareHostedGasClosureCommand(request);
+ assert.equal(companyPaid.cost.outcome,'REVERT');
+ assert.equal(companyPaid.treasury.entryPointDecreaseWei,'0');
+ assert.equal(companyPaid.treasury.relayerNetworkExpenseWei,'1120');
+ await assert.rejects(prepareHostedGasClosureCommand({...request,first:reverted('one',{nonce:8n}),second:reverted('two',{nonce:8n})}),
+  /unchanged nonce/);
+ await assert.rejects(prepareHostedGasClosureCommand({...request,target:{...target,settlementKind:'SUCCESS'}}),/Untrusted or expired/);
  const early={spentAt:expiry-1n,finalizedTime:expiry};
  assert.equal((await observeFinalizedCompanyOuterRevert(reverted('one',early),reverted('two',early),quoteScope))
   .holdReleaseEvidence,'REVIEW_REQUIRED');

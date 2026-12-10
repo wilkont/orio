@@ -5,7 +5,7 @@ CREATE TABLE orio_gas.hosted_company_close_evidence(
   native_transaction_hash text NOT NULL UNIQUE CHECK(native_transaction_hash ~ '^0x[a-f0-9]{64}$'),
   evidence_digest text NOT NULL CHECK(evidence_digest ~ '^[a-f0-9]{64}$'),
   relayer text NOT NULL CHECK(relayer ~ '^0x[a-f0-9]{40}$' AND relayer <> '0x'||repeat('0',40)),
-  entry_point_debit_wei numeric(78,0) NOT NULL CHECK(entry_point_debit_wei > 0),
+  entry_point_debit_wei numeric(78,0) NOT NULL CHECK(entry_point_debit_wei >= 0),
   network_expense_wei numeric(78,0) NOT NULL CHECK(network_expense_wei > 0)
 );
 CREATE TABLE orio_gas.hosted_company_close_receipts(
@@ -55,14 +55,15 @@ BEGIN
   IF (SELECT count(*) FROM jsonb_object_keys(cost))<>7
      OR NOT (cost ?& array['operationId','executionRef','evidenceDigest','outcome','executionWei','l1DataWei','otherNetworkWei'])
      OR EXISTS(SELECT FROM jsonb_each(cost) f WHERE jsonb_typeof(f.value)<>'string')
-     OR cost->>'outcome'<>'SUCCESS' OR cost->>'evidenceDigest' !~ '^[a-f0-9]{64}$'
+     OR cost->>'outcome' NOT IN ('SUCCESS','REVERT') OR cost->>'evidenceDigest' !~ '^[a-f0-9]{64}$'
      OR cost->>'executionRef' !~ '^eip155:8453:userop:[a-f0-9]{64}$'
      OR EXISTS(SELECT FROM unnest(array[p->>'entryPointDebitWei',p->>'networkExpenseWei',
            cost->>'executionWei',cost->>'l1DataWei',cost->>'otherNetworkWei']) n WHERE n !~ '^(0|[1-9][0-9]{0,77})$')
     THEN RAISE EXCEPTION 'Invalid hosted gas fee evidence'; END IF;
   debit := (p->>'entryPointDebitWei')::numeric;
   expense := (p->>'networkExpenseWei')::numeric;
-  IF debit<=0 OR expense<=0 OR expense<>(cost->>'executionWei')::numeric+(cost->>'l1DataWei')::numeric+(cost->>'otherNetworkWei')::numeric
+  IF (debit=0) IS DISTINCT FROM (cost->>'outcome'='REVERT')
+     OR expense<=0 OR expense<>(cost->>'executionWei')::numeric+(cost->>'l1DataWei')::numeric+(cost->>'otherNetworkWei')::numeric
     THEN RAISE EXCEPTION 'Hosted treasury evidence does not match Base network expense'; END IF;
 
   SELECT quote INTO stored_quote FROM orio_gas.reservations WHERE transaction_id=p->>'transactionId' FOR UPDATE;
@@ -116,28 +117,75 @@ DECLARE
   command orio_gas.base_close_commands;
   proof orio_gas.hosted_company_close_evidence;
   receipt orio_gas.hosted_company_close_receipts;
+  stored_quote jsonb;
+  previous orio_gas.closures;
+  previous_cost orio_gas.costs;
   result jsonb;
   prior_closure boolean;
+  outer_revert boolean;
   net numeric;
   posting_units text;
   relayer_account text;
   external_ref text;
   transfer_sequence bigint;
+  transaction_digest text;
+  owner_asset_digest text;
+  failure_sequence bigint;
 BEGIN
   SELECT * INTO command FROM orio_gas.base_close_commands
     WHERE login_role=session_user AND approval_digest=p_approval_digest;
   IF NOT FOUND THEN RAISE EXCEPTION 'No current bound Base gas command'; END IF;
-  PERFORM 1 FROM orio_gas.reservations WHERE transaction_id=command.transaction_id FOR UPDATE;
+  SELECT quote INTO STRICT stored_quote FROM orio_gas.reservations WHERE transaction_id=command.transaction_id FOR UPDATE;
 
   SELECT * INTO proof FROM orio_gas.hosted_company_close_evidence WHERE approval_digest=p_approval_digest;
   IF NOT FOUND OR proof.evidence_digest IS DISTINCT FROM command.cost->>'evidenceDigest'
     THEN RAISE EXCEPTION 'No matching hosted Base gas treasury evidence'; END IF;
   net := proof.entry_point_debit_wei - proof.network_expense_wei;
+  outer_revert := command.cost->>'outcome'='REVERT';
+  IF (proof.entry_point_debit_wei=0) IS DISTINCT FROM outer_revert
+    THEN RAISE EXCEPTION 'Hosted Base outcome differs from treasury evidence'; END IF;
   SELECT * INTO receipt FROM orio_gas.hosted_company_close_receipts WHERE approval_digest=p_approval_digest;
   prior_closure := EXISTS(SELECT FROM orio_gas.closures WHERE transaction_id=command.transaction_id);
   IF prior_closure IS DISTINCT FROM (receipt.approval_digest IS NOT NULL)
-     OR (prior_closure AND ((net=0) IS DISTINCT FROM (receipt.treasury_journal_sequence IS NULL)))
+     OR (prior_closure AND ((outer_revert OR net=0) IS DISTINCT FROM (receipt.treasury_journal_sequence IS NULL)))
     THEN RAISE EXCEPTION 'Incomplete hosted Base gas closure'; END IF;
+
+  IF outer_revert THEN
+    result := jsonb_build_object('status','COMPANY_PAID_BUNDLE_REVERT','actualNetworkWei',proof.network_expense_wei::text,
+      'chargeUnits','0','refundUnits',stored_quote->>'maximumPaymentUnits','customerCharged',false);
+    SELECT * INTO previous_cost FROM orio_gas.costs WHERE transaction_id=command.transaction_id
+      AND operation_id=command.cost->>'operationId';
+    IF prior_closure THEN
+      SELECT * INTO STRICT previous FROM orio_gas.closures WHERE transaction_id=command.transaction_id;
+      IF previous.kind IS DISTINCT FROM 'SETTLED' OR previous.policy_digest IS DISTINCT FROM command.policy_digest
+         OR previous.result IS DISTINCT FROM result OR previous_cost.evidence IS DISTINCT FROM command.cost
+         OR previous_cost.expense_sequence IS DISTINCT FROM previous.journal_sequence
+        THEN RAISE EXCEPTION 'Conflicting hosted Base company-paid closure'; END IF;
+      RETURN result;
+    END IF;
+    IF previous_cost.transaction_id IS NOT NULL OR command.expires_at<=clock_timestamp()
+      THEN RAISE EXCEPTION 'Hosted Base company-paid command expired or partially posted'; END IF;
+    transaction_digest := encode(sha256(convert_to(to_jsonb(command.transaction_id)::text,'UTF8')),'hex');
+    owner_asset_digest := encode(sha256(convert_to(replace(jsonb_build_array(
+      stored_quote->>'ownerRef',stored_quote->>'paymentAsset')::text,', ',','),'UTF8')),'hex');
+    relayer_account := 'gas_base_relayer_eth_'||proof.relayer;
+    PERFORM orio_ledger.create_account(relayer_account,'native:8453:ETH','debit',false);
+    PERFORM orio_ledger.create_account('gas_network_expense_8453','native:8453:ETH','debit',false);
+    external_ref := 'gas_company_bundle_revert:'||transaction_digest;
+    failure_sequence := (orio_ledger.post_journal(external_ref,external_ref,'Company-paid Base failure and full gas prepayment refund',
+      jsonb_build_array(
+        jsonb_build_object('accountId','gas_held_'||transaction_digest,'side','debit','units',stored_quote->>'maximumPaymentUnits'),
+        jsonb_build_object('accountId','gas_prepaid_'||owner_asset_digest,'side','credit','units',stored_quote->>'maximumPaymentUnits'),
+        jsonb_build_object('accountId','gas_eth_held_'||transaction_digest,'side','credit','units',stored_quote->>'maximumNetworkWei'),
+        jsonb_build_object('accountId','gas_eth_available_8453','side','debit','units',stored_quote->>'maximumNetworkWei'),
+        jsonb_build_object('accountId','gas_network_expense_8453','side','debit','units',proof.network_expense_wei::text),
+        jsonb_build_object('accountId',relayer_account,'side','credit','units',proof.network_expense_wei::text)
+      ))).sequence;
+    INSERT INTO orio_gas.costs VALUES(command.transaction_id,command.cost->>'operationId',command.cost,failure_sequence);
+    INSERT INTO orio_gas.closures VALUES(command.transaction_id,'SETTLED',result,command.policy_digest,failure_sequence);
+    INSERT INTO orio_gas.hosted_company_close_receipts VALUES(p_approval_digest,NULL);
+    RETURN result;
+  END IF;
 
   result := orio_gas.apply_bound_base_close(p_approval_digest);
   IF result->>'actualNetworkWei' IS DISTINCT FROM proof.network_expense_wei::text

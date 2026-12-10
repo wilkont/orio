@@ -9,7 +9,7 @@ import { prepareHostedBaseGasClosure } from '../scripts/prepare-hosted-base-gas-
 import { hostedGasStager } from '../src/base-gas-hosted-admission.ts';
 import { initialMonetaryState } from '../src/monetary-engine.ts';
 import { gasAccounts } from '../src/gas-controls.ts';
-import type { GasCost } from '../src/gas-policy.ts';
+import { quoteGas, type GasCost } from '../src/gas-policy.ts';
 import { fixture as baseFeeFixture } from './fixtures/base-final-fee.ts';
 
 const image = 'postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1';
@@ -218,6 +218,48 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.equal(units(accounts.ethAvailable),'1440');
     assert.equal(units(accounts.ethHeld),'0');
     assert.equal(units(accounts.prepaid),'1220');
+
+    const failedQuote=quoteGas({...quote,transactionId:'company-paid-outer-revert'},quote.estimatedAt);
+    const failedAccounts=gasAccounts(failedQuote),failedTx=failedQuote.transactionId,failedApproval='2'.repeat(64);
+    const failedPrepared='eip155:8453:reservation:'+'2'.repeat(64),failedOperation='eip155:8453:userop:'+'3'.repeat(64);
+    const failedHold=JSON.stringify([
+      {accountId:failedAccounts.held,side:'credit',units:failedQuote.maximumPaymentUnits},
+      {accountId:'fixture_customer_cash',side:'debit',units:failedQuote.maximumPaymentUnits},
+      {accountId:failedAccounts.ethHeld,side:'debit',units:failedQuote.maximumNetworkWei},
+      {accountId:'fixture_company_capital',side:'credit',units:failedQuote.maximumNetworkWei},
+    ]);
+    const failedReservation=query(`SELECT orio_ledger.create_account('${failedAccounts.held}','${failedQuote.paymentAsset}','credit',false);
+      SELECT orio_ledger.create_account('${failedAccounts.ethHeld}','native:8453:ETH','debit',false);
+      INSERT INTO orio_gas.reservations
+        SELECT '${failedTx}','${JSON.stringify(failedQuote)}'::jsonb,repeat('2',64),j.sequence
+        FROM orio_ledger.post_journal('failure-hold','failure-hold','Synthetic failed Base hold','${failedHold}'::jsonb) j;
+      INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES('${failedTx}','${operationId}','${failedPrepared}');
+      INSERT INTO orio_gas.signing_preparations VALUES('${failedTx}','${operationId}','${failedPrepared}','0x'||repeat('2',64));
+      INSERT INTO orio_gas.execution_bindings VALUES('${failedTx}','${operationId}','${failedOperation}','${signed}');`,owner,database);
+    assert.equal(failedReservation.status,0,failedReservation.stderr);
+    const failedCommand={transactionId:failedTx,quoteDigest:failedQuote.digest,approvalDigest:failedApproval,
+      nativeTransactionHash:'0x'+'2'.repeat(64),entryPointDebitWei:'0',
+      cost:{...cost,outcome:'REVERT',executionRef:failedOperation,evidenceDigest:'3'.repeat(64)} as GasCost};
+    assert.match(admit({...failedCommand,entryPointDebitWei:'1'}).stderr,/does not match Base network expense/);
+    assert.equal(admit(failedCommand).stdout.trim(),failedApproval);
+    const closeFailure=`SELECT orio_gas.apply_hosted_company_close('${failedApproval}');`;
+    assert.match(query(closeFailure,gasWorker,database).stderr,/Insufficient|negative balance/i);
+    assert.equal(query(counts,owner,database).stdout.trim(),'1|1|1|6');
+    const relayerTopUp=query(`SELECT orio_ledger.post_journal('fixture-relayer-top-up','fixture-relayer-top-up','Synthetic company ETH',
+        '[{"accountId":"${companyRelayer}","side":"debit","units":"500"},{"accountId":"fixture_company_capital","side":"credit","units":"500"}]');`,
+      owner,database);
+    assert.equal(relayerTopUp.status,0,relayerTopUp.stderr);
+    const failureReceipt=query(closeFailure,gasWorker,database);
+    assert.equal(failureReceipt.status,0,failureReceipt.stderr);
+    assert.deepEqual(JSON.parse(failureReceipt.stdout),{status:'COMPANY_PAID_BUNDLE_REVERT',actualNetworkWei:'1120',
+      chargeUnits:'0',refundUnits:'2340',customerCharged:false});
+    assert.equal(query(closeFailure,gasWorker,database).stdout,failureReceipt.stdout);
+    assert.equal(query(counts,owner,database).stdout.trim(),'2|2|2|8');
+    assert.equal(units(companyRelayer),'160');
+    assert.equal(units(accounts.ethAvailable),'3780');
+    assert.equal(units(failedAccounts.ethHeld),'0');
+    assert.equal(units(accounts.prepaid),'3560');
+    assert.equal(units(accounts.reimbursement),'1120');
   } finally {
     docker(['rm', '--force', name]);
   }
