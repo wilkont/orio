@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
+import type { PoolClient } from 'pg';
 import { bindCompanyBaseBundleQuote,observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from '../src/base-company-bundle-fees.ts';
 import { chainObject } from '../src/chain-evidence.ts';
 import { quoteGas } from '../src/gas-policy.ts';
 import { address,fixture,packCompanyRevertBundle,source,time } from './fixtures/base-final-fee.ts';
-import { hostedGasClosureApprovalBytes,prepareHostedGasClosureCommand } from '../src/base-gas-hosted-admission.ts';
+import { hostedGasClosureApprovalBytes,hostedGasStager,prepareHostedGasClosureCommand,
+ stageHostedGasClosureCommand } from '../src/base-gas-hosted-admission.ts';
 
 const hashData=(data:string)=>createHash('sha256').update(Buffer.from(data.slice(2),'hex')).digest('hex');
 const word=(value:bigint)=>value.toString(16).padStart(64,'0');
@@ -47,7 +49,8 @@ test('hosted gas admission binds the exact published release, providers, runtime
  const key=generateKeyPairSync('ed25519');
  const publicKeyPem=Buffer.from(key.publicKey.export({type:'spki',format:'pem'}));
  const target={releaseDigest:'1'.repeat(64),contractSetDigest:createHash('sha256').update(runtimeManifest).digest('hex'),
-  databaseResourceId:'db-ABCD1234',functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-prod:5',
+  databaseResourceId:'db-ABCD1234',databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
+  functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-prod:5',
   codeSha256:'2'.repeat(64),policyDigest:'3'.repeat(64),firstProvider:'first',secondProvider:'second'};
  const now=(time+30)*1000;
  const body={...target,transactionId:approval.quote.transactionId,operationId:approval.operationId,
@@ -71,6 +74,7 @@ test('hosted gas admission binds the exact published release, providers, runtime
   {...request,first:peer('wrong')},
   {...request,approval:authorize({...body,issuedAt:now-60_001,expiresAt:now-1})},
   {...request,target:{...target,functionVersionArn:target.functionVersionArn.replace(':5',':6')}},
+  {...request,target:{...target,databaseHost:'orio-base-ledger-prod.unapproved.us-east-1.rds.amazonaws.com'}},
   {...request,target:{...target,policyDigest:'9'.repeat(64)}},
   {...request,runtimeManifest:Buffer.from('{}')},
  ])await assert.rejects(prepareHostedGasClosureCommand(altered),/Untrusted or expired/);
@@ -90,6 +94,35 @@ test('hosted gas admission binds the exact published release, providers, runtime
  assert.equal(verified.ledgerPosted,false);
  assert.equal(verified.nativeTransactionHash,body.transactionHash);
  assert.match(verified.approvalDigest,/^[a-f0-9]{64}$/);
+ const statements:string[]=[];
+ let login=hostedGasStager as string;
+ const client={query:async(sql:string,params?:string[])=>{
+  statements.push(sql);
+  if(sql.includes('current_database'))return {rows:[{database:'orio_base_ledger',login,effective:login,tls:true,primary:true}]};
+  if(sql.includes('stage_hosted_company_close')){
+   assert.equal(params?.length,1);
+   const message=JSON.parse(params![0]!);
+   assert.equal(message.approvalDigest,verified.approvalDigest);
+   assert.deepEqual(message.cost,verified.cost);
+   assert.equal(message.entryPointDebitWei,'1201');
+   assert.equal(message.networkExpenseWei,'1120');
+   assert.equal(message.nativeTransactionHash,approval.operation.transactionHash);
+   return {rows:[{digest:verified.approvalDigest}]};
+  }
+  return {rows:[]};
+ },release(){}} as unknown as Pick<PoolClient,'query'|'release'>;
+ const connect=async()=>client;
+ await assert.rejects(stageHostedGasClosureCommand({...request,connect,approval:authorize({...body,quoteDigest:'9'.repeat(64)})}),
+  /Untrusted or expired/);
+ assert.equal(statements.length,0);
+ login='orio_base_gas_close_worker';
+ await assert.rejects(stageHostedGasClosureCommand({...request,connect}),/Unexpected hosted gas staging session/);
+ assert.equal(statements.at(-1),'ROLLBACK');
+ assert.ok(statements.every(sql=>!sql.includes('stage_hosted_company_close')));
+ login=hostedGasStager;
+ assert.deepEqual(await stageHostedGasClosureCommand({...request,connect}),{
+  status:'HOSTED_BASE_GAS_COMMAND_STAGED',approvalDigest:verified.approvalDigest,ledgerPosted:false});
+ assert.equal(statements.at(-1),'COMMIT');
 });
 
 test('beneficiary, bundle, exact bytes, canonical transaction and a dedicated quote must match independently',async()=>{

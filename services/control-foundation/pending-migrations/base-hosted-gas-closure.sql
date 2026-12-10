@@ -22,6 +22,94 @@ DO $$ DECLARE table_name text; BEGIN
   END LOOP;
 END $$;
 
+-- The private staging workload verifies the signed approval and both providers.
+-- This boundary independently binds that admission to the installed ledger.
+CREATE FUNCTION orio_gas.stage_hosted_company_close(p jsonb) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE
+  command orio_gas.base_close_commands;
+  proof orio_gas.hosted_company_close_evidence;
+  stored_quote jsonb;
+  deadline timestamptz;
+  expense numeric;
+  debit numeric;
+  cost jsonb;
+BEGIN
+  IF session_user <> 'orio_base_gas_stage_worker'
+     OR jsonb_typeof(p) IS DISTINCT FROM 'object'
+     OR NOT (p ?& array['transactionId','quoteDigest','signedPayloadDigest','policyDigest','cost','expiresAt',
+       'approvalDigest','contractSetDigest','firstProvider','secondProvider','nativeTransactionHash','relayer',
+       'entryPointDebitWei','networkExpenseWei'])
+    THEN RAISE EXCEPTION 'Invalid hosted gas admission'; END IF;
+  cost := p->'cost';
+  IF (SELECT count(*) FROM jsonb_object_keys(p))<>14
+     OR EXISTS(SELECT FROM jsonb_each(p) f WHERE f.key<>'cost' AND jsonb_typeof(f.value)<>'string')
+     OR EXISTS(SELECT FROM unnest(array[p->>'quoteDigest',p->>'signedPayloadDigest',p->>'policyDigest',
+           p->>'approvalDigest',p->>'contractSetDigest']) d WHERE d !~ '^[a-f0-9]{64}$' OR d=repeat('0',64))
+     OR p->>'transactionId' !~ '^[A-Za-z0-9:_./-]{1,180}$'
+     OR p->>'expiresAt' !~ '^[1-9][0-9]{12}$'
+     OR p->>'nativeTransactionHash' !~ '^0x[a-f0-9]{64}$'
+     OR p->>'relayer' !~ '^0x[a-f0-9]{40}$'
+     OR jsonb_typeof(cost) IS DISTINCT FROM 'object'
+    THEN RAISE EXCEPTION 'Invalid hosted gas admission'; END IF;
+  IF (SELECT count(*) FROM jsonb_object_keys(cost))<>7
+     OR NOT (cost ?& array['operationId','executionRef','evidenceDigest','outcome','executionWei','l1DataWei','otherNetworkWei'])
+     OR EXISTS(SELECT FROM jsonb_each(cost) f WHERE jsonb_typeof(f.value)<>'string')
+     OR cost->>'outcome'<>'SUCCESS' OR cost->>'evidenceDigest' !~ '^[a-f0-9]{64}$'
+     OR cost->>'executionRef' !~ '^eip155:8453:userop:[a-f0-9]{64}$'
+     OR EXISTS(SELECT FROM unnest(array[p->>'entryPointDebitWei',p->>'networkExpenseWei',
+           cost->>'executionWei',cost->>'l1DataWei',cost->>'otherNetworkWei']) n WHERE n !~ '^(0|[1-9][0-9]{0,77})$')
+    THEN RAISE EXCEPTION 'Invalid hosted gas fee evidence'; END IF;
+  debit := (p->>'entryPointDebitWei')::numeric;
+  expense := (p->>'networkExpenseWei')::numeric;
+  IF debit<=0 OR expense<=0 OR expense<>(cost->>'executionWei')::numeric+(cost->>'l1DataWei')::numeric+(cost->>'otherNetworkWei')::numeric
+    THEN RAISE EXCEPTION 'Hosted treasury evidence does not match Base network expense'; END IF;
+
+  SELECT quote INTO stored_quote FROM orio_gas.reservations WHERE transaction_id=p->>'transactionId' FOR UPDATE;
+  deadline := to_timestamp((p->>'expiresAt')::bigint/1000.0);
+  IF NOT FOUND OR stored_quote->>'chainId' IS DISTINCT FROM '8453' OR stored_quote->>'digest' IS DISTINCT FROM p->>'quoteDigest'
+     OR stored_quote->>'paymentMethod' IS DISTINCT FROM 'PREPAID'
+     OR jsonb_typeof(stored_quote->'operations') IS DISTINCT FROM 'array'
+     OR jsonb_array_length(stored_quote->'operations')<>1
+     OR (stored_quote->'operations'->0->>'operationId') IS DISTINCT FROM cost->>'operationId'
+     OR deadline<=clock_timestamp() OR deadline>clock_timestamp()+interval '15 minutes'
+     OR NOT EXISTS(
+       SELECT FROM orio_gas.execution_bindings b JOIN orio_gas.submissions s USING(transaction_id,operation_id)
+       JOIN orio_gas.signing_preparations prep ON prep.transaction_id=b.transaction_id AND prep.operation_id=b.operation_id
+         AND prep.prepared_ref=s.execution_ref
+       WHERE b.transaction_id=p->>'transactionId' AND b.operation_id=cost->>'operationId'
+         AND b.execution_ref=cost->>'executionRef' AND b.signed_payload_digest=p->>'signedPayloadDigest')
+    THEN RAISE EXCEPTION 'Hosted gas admission differs from the committed authorization'; END IF;
+  IF NOT EXISTS(
+    SELECT FROM orio_autonomous.base_import_bindings b
+    JOIN orio_autonomous.base_install_commands c USING(deployment_id,contract_set_digest,activation_digest)
+    JOIN orio_autonomous.base_install_receipts r USING(authorization_id)
+    JOIN orio_autonomous.base_writer_evidence e USING(authorization_id)
+    WHERE b.login_role='orio_base_ledger_worker' AND b.contract_set_digest=p->>'contractSetDigest'
+      AND r.receipt->>'status'='HOSTED_BASE_LEDGER_INSTALL_RECORDED'
+      AND e.runtime_manifest_sha256=b.contract_set_digest
+      AND e.first_provider=p->>'firstProvider' AND e.second_provider=p->>'secondProvider')
+    THEN RAISE EXCEPTION 'Hosted gas admission differs from the installed Base deployment'; END IF;
+
+  SELECT * INTO command FROM orio_gas.base_close_commands WHERE transaction_id=p->>'transactionId';
+  IF FOUND THEN
+    SELECT * INTO proof FROM orio_gas.hosted_company_close_evidence WHERE approval_digest=command.approval_digest;
+    IF NOT FOUND OR
+       (command.login_role,command.quote_digest,command.signed_payload_digest,command.policy_digest,command.cost,command.expires_at,
+        command.approval_digest,proof.native_transaction_hash,proof.evidence_digest,proof.relayer,proof.entry_point_debit_wei,proof.network_expense_wei)
+       IS DISTINCT FROM ('orio_base_gas_close_worker'::name,p->>'quoteDigest',p->>'signedPayloadDigest',p->>'policyDigest',cost,deadline,
+        p->>'approvalDigest',p->>'nativeTransactionHash',cost->>'evidenceDigest',p->>'relayer',debit,expense)
+      THEN RAISE EXCEPTION 'Conflicting hosted gas admission'; END IF;
+    RETURN command.approval_digest;
+  END IF;
+  INSERT INTO orio_gas.base_close_commands VALUES('orio_base_gas_close_worker',p->>'transactionId',p->>'quoteDigest',
+    p->>'signedPayloadDigest',p->>'policyDigest',cost,deadline,p->>'approvalDigest');
+  INSERT INTO orio_gas.hosted_company_close_evidence VALUES(p->>'approvalDigest',p->>'nativeTransactionHash',
+    cost->>'evidenceDigest',p->>'relayer',debit,expense);
+  RETURN p->>'approvalDigest';
+END $$;
+REVOKE ALL ON FUNCTION orio_gas.stage_hosted_company_close(jsonb) FROM PUBLIC;
+
 CREATE FUNCTION orio_gas.apply_hosted_company_close(p_approval_digest text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE

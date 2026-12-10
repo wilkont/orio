@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { prepareBaseLedgerSchema } from '../scripts/prepare-base-ledger-schema.ts';
 import { prepareBaseLedgerAccess } from '../scripts/prepare-base-ledger-access.ts';
 import { prepareHostedBaseGasClosure } from '../scripts/prepare-hosted-base-gas-closure.ts';
+import { hostedGasStager } from '../src/base-gas-hosted-admission.ts';
 import { initialMonetaryState } from '../src/monetary-engine.ts';
 import { gasAccounts } from '../src/gas-controls.ts';
 import type { GasCost } from '../src/gas-policy.ts';
@@ -83,12 +84,16 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     const gasAccess=query(gasSql,owner,database);
     assert.equal(gasAccess.status,0,gasAccess.stderr);
     const gasWorker='orio_base_gas_close_worker';
-    assert.match(query('SELECT current_user;',gasWorker,database).stderr,/not permitted to log in|authentication failed/);
-    assert.equal(query(`ALTER ROLE ${gasWorker} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
-    for(const statement of ['SELECT * FROM orio_gas.base_close_commands;','SELECT * FROM orio_gas.reservations;',
-      'SELECT * FROM orio_gas.costs;','SELECT * FROM orio_ledger.journals;',
-      'SELECT * FROM orio_gas.hosted_company_close_evidence;','SELECT * FROM orio_gas.hosted_company_close_receipts;'])
-      assert.match(query(statement,gasWorker,database).stderr,/permission denied/);
+    for(const login of [gasWorker,hostedGasStager]){
+      assert.match(query('SELECT current_user;',login,database).stderr,/not permitted to log in|authentication failed/);
+      assert.equal(query(`ALTER ROLE ${login} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+      for(const statement of ['SELECT * FROM orio_gas.base_close_commands;','SELECT * FROM orio_gas.reservations;',
+        'SELECT * FROM orio_gas.costs;','SELECT * FROM orio_ledger.journals;',
+        'SELECT * FROM orio_gas.hosted_company_close_evidence;','SELECT * FROM orio_gas.hosted_company_close_receipts;'])
+        assert.match(query(statement,login,database).stderr,/permission denied/);
+    }
+    assert.match(query("SELECT orio_gas.stage_hosted_company_close('{}');",gasWorker,database).stderr,/permission denied/);
+    assert.match(query("SELECT orio_gas.apply_hosted_company_close(repeat('a',64));",hostedGasStager,database).stderr,/permission denied/);
     assert.match(query("SELECT orio_gas.apply_bound_base_close(repeat('a',64));",gasWorker,database).stderr,/permission denied/);
     assert.match(query("SELECT orio_gas.apply_hosted_company_close(repeat('a',64));",gasWorker,database).stderr,/No current bound/);
     assert.match(query(gasSql,owner,database).stderr,/requires a paused unopened ledger/);
@@ -166,15 +171,24 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
         FROM orio_ledger.post_journal('fixture-hold','fixture-hold','Synthetic Base gas hold','${heldPostings}'::jsonb) j;
       INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES('${tx}','${operationId}','${prepared}');
       INSERT INTO orio_gas.signing_preparations VALUES('${tx}','${operationId}','${prepared}','0x'||repeat('1',64));
-      INSERT INTO orio_gas.execution_bindings VALUES('${tx}','${operationId}','${operation}','${signed}');
-      INSERT INTO orio_gas.base_close_commands VALUES('${gasWorker}','${tx}','${quote.digest}','${signed}',
-        '${policy}','${JSON.stringify(cost)}'::jsonb,clock_timestamp()+interval '5 minutes','${approval}');`,owner,database);
+      INSERT INTO orio_gas.execution_bindings VALUES('${tx}','${operationId}','${operation}','${signed}');`,owner,database);
     assert.equal(synthetic.status,0,synthetic.stderr);
     const close=`SELECT orio_gas.apply_hosted_company_close('${approval}');`;
-    assert.match(query(close,gasWorker,database).stderr,/No matching hosted Base gas treasury evidence/);
-    const proof=query(`INSERT INTO orio_gas.hosted_company_close_evidence
-      VALUES('${approval}','0x'||repeat('1',64),'${evidence}','${relayerAddress}',900,1120);`,owner,database);
-    assert.equal(proof.status,0,proof.stderr);
+    assert.match(query(close,gasWorker,database).stderr,/No current bound Base gas command/);
+    const accepted={transactionId:tx,quoteDigest:quote.digest,signedPayloadDigest:signed,policyDigest:policy,cost,
+      expiresAt:String(Date.now()+60_000),approvalDigest:approval,contractSetDigest:sha256(manifest),
+      firstProvider:'first.example',secondProvider:'second.example',nativeTransactionHash:'0x'+'1'.repeat(64),
+      relayer:relayerAddress,entryPointDebitWei:'900',networkExpenseWei:'1120'};
+    const admit=(patch:Partial<typeof accepted>={})=>query(`SELECT orio_gas.stage_hosted_company_close(
+      '${JSON.stringify({...accepted,...patch})}'::jsonb);`,hostedGasStager,database);
+    assert.match(admit({signedPayloadDigest:'2'.repeat(64)}).stderr,/committed authorization/);
+    assert.match(admit({secondProvider:'unapproved.example'}).stderr,/installed Base deployment/);
+    assert.match(admit({networkExpenseWei:'1121'}).stderr,/does not match Base network expense/);
+    assert.match(admit({relayer:'0x'+'0'.repeat(40)}).stderr,/violates check constraint/);
+    assert.equal(query('SELECT count(*) FROM orio_gas.base_close_commands;',owner,database).stdout.trim(),'0');
+    assert.equal(admit().stdout.trim(),approval);
+    assert.equal(admit().stdout.trim(),approval);
+    assert.match(admit({policyDigest:'5'.repeat(64)}).stderr,/Conflicting hosted gas admission/);
     const unavailable=query(close,gasWorker,database);
     assert.notEqual(unavailable.status,0);
     assert.match(unavailable.stderr,/Insufficient|negative balance/i);

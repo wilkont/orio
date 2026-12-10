@@ -1,16 +1,18 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { chainAddress, chainHash, chainIdentifier } from './chain-evidence.ts';
 import { previewFinalizedCompanyBaseGas } from './base-company-bundle-fees.ts';
 import { hostedGasCloserScope } from './base-gas-close-runtime.ts';
 
 const account='720232346199';
+export const hostedGasStager='orio_base_gas_stage_worker';
 const digest=/^[a-f0-9]{64}(?![\s\S])/;
 const reference=/^[a-zA-Z0-9:_.\/-]{1,180}(?![\s\S])/;
 const provider=/^[a-z0-9](?:[a-z0-9.-]{0,125}[a-z0-9])?(?![\s\S])/;
 const versionArn=new RegExp(`^arn:aws:lambda:us-east-1:${account}:function:${hostedGasCloserScope.functionName}:[1-9][0-9]{0,11}(?![\\s\\S])`);
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const validDigest=(value:unknown):value is string=>typeof value==='string'&&digest.test(value)&&value!=='0'.repeat(64);
-const scopeKeys=['releaseDigest','contractSetDigest','databaseResourceId','functionVersionArn','codeSha256','policyDigest',
+const scopeKeys=['releaseDigest','contractSetDigest','databaseResourceId','databaseHost','functionVersionArn','codeSha256','policyDigest',
  'firstProvider','secondProvider'] as const;
 const keys=[...scopeKeys,'transactionId','operationId','transactionHash','executionRef','quoteDigest',
  'evidenceDigest','signedPayloadDigest','issuedAt','expiresAt'] as const;
@@ -20,7 +22,7 @@ type Reader=ReceiptInputs[0]&{request(method:'eth_getCode',params:unknown[]):Pro
 type Target=Pick<HostedGasClosureApproval,typeof scopeKeys[number]>;
 
 export interface HostedGasClosureApproval {
- releaseDigest:string; contractSetDigest:string; databaseResourceId:string; functionVersionArn:string; codeSha256:string;
+ releaseDigest:string; contractSetDigest:string; databaseResourceId:string; databaseHost:string; functionVersionArn:string; codeSha256:string;
  policyDigest:string; firstProvider:string; secondProvider:string; transactionId:string; operationId:string;
  transactionHash:string; executionRef:string; quoteDigest:string; evidenceDigest:string; signedPayloadDigest:string;
  issuedAt:number; expiresAt:number; signature:string;
@@ -43,7 +45,9 @@ export async function prepareHostedGasClosureCommand(input:{
  if(!a||Object.keys(a).length!==keys.length+1||!keys.every(key=>Object.hasOwn(a,key))||!Object.hasOwn(a,'signature')||
     ![a.releaseDigest,a.contractSetDigest,a.codeSha256,a.policyDigest,a.quoteDigest,a.evidenceDigest,
       a.signedPayloadDigest,input.expectedTrustSha256].every(validDigest)||
-    !/^db-[A-Z0-9]{8,64}(?![\s\S])/.test(a.databaseResourceId)||!versionArn.test(a.functionVersionArn)||
+    !/^db-[A-Z0-9]{8,64}(?![\s\S])/.test(a.databaseResourceId)||
+    !/^orio-base-ledger-prod\.[a-z0-9]+\.us-east-1\.rds\.amazonaws\.com(?![\s\S])/.test(a.databaseHost)||
+    !versionArn.test(a.functionVersionArn)||
     ![a.firstProvider,a.secondProvider].every(id=>typeof id==='string'&&provider.test(id))||
     a.firstProvider===a.secondProvider||first.sourceId!==a.firstProvider||second.sourceId!==a.secondProvider||
     ![a.transactionId,a.operationId].every(id=>typeof id==='string'&&reference.test(id))||
@@ -95,4 +99,36 @@ export async function prepareHostedGasClosureCommand(input:{
   finalizedBlockHash:result.finalizedBlockHash,nativeTransactionHash:a.transactionHash,
   relayer:chainAddress(receipt.relayerAddress),bundleCalldataSha256:receipt.bundleCalldataSha256,
   expiresAt:a.expiresAt,approvalDigest:sha(Buffer.concat([message,signed])),ledgerPosted:false as const};
+}
+
+/** Stage only from fresh, verified inputs. A report supplied by a caller is not staging authority. */
+export async function stageHostedGasClosureCommand(input:Parameters<typeof prepareHostedGasClosureCommand>[0]&{
+ connect:()=>Promise<Pick<PoolClient,'query'|'release'>>
+}){
+ const verified=await prepareHostedGasClosureCommand(input);
+ const client=await input.connect();
+ try{
+  await client.query('BEGIN');
+  const identity=(await client.query<{database:string;login:string;effective:string;tls:boolean;primary:boolean}>(`
+    SELECT current_database() AS database,session_user AS login,current_user AS effective,
+      coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
+      NOT pg_is_in_recovery() AS primary`)).rows[0];
+  if(identity?.database!==hostedGasCloserScope.database||identity.login!==hostedGasStager||identity.effective!==hostedGasStager||
+    identity.tls!==true||identity.primary!==true)throw Error('Unexpected hosted gas staging session');
+  const payload=JSON.stringify({
+   transactionId:verified.transactionId,quoteDigest:verified.quoteDigest,signedPayloadDigest:verified.signedPayloadDigest,
+   policyDigest:verified.target.policyDigest,cost:verified.cost,expiresAt:String(verified.expiresAt),
+   approvalDigest:verified.approvalDigest,contractSetDigest:verified.target.contractSetDigest,
+   firstProvider:verified.target.firstProvider,secondProvider:verified.target.secondProvider,
+   nativeTransactionHash:verified.nativeTransactionHash,relayer:verified.relayer,
+   entryPointDebitWei:verified.treasury.entryPointDecreaseWei,networkExpenseWei:verified.treasury.relayerNetworkExpenseWei,
+  });
+  const result=await client.query<{digest:string}>('SELECT orio_gas.stage_hosted_company_close($1::jsonb) AS digest',[payload]);
+  if(result.rows.length!==1||result.rows[0]?.digest!==verified.approvalDigest)throw Error('Unexpected hosted gas staging receipt');
+  await client.query('COMMIT');
+  return {status:'HOSTED_BASE_GAS_COMMAND_STAGED' as const,approvalDigest:verified.approvalDigest,ledgerPosted:false as const};
+ }catch(error){
+  try{await client.query('ROLLBACK');}catch{/* An exact retry can determine whether staging committed. */}
+  throw error;
+ }finally{client.release();}
 }
