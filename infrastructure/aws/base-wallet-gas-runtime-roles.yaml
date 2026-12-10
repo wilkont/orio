@@ -182,7 +182,10 @@ Resources:
             - Sid: ReadExactProofVersionsThroughPrivateEndpoint
               Effect: Allow
               Action: s3:GetObjectVersion
-              Resource: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+              Resource: !If
+                - SettlementScope
+                - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+                - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json
               Condition:
                 StringEquals: {aws:SourceVpce: !Ref ProofEndpointId}
                 ArnEquals:
@@ -199,7 +202,10 @@ Resources:
               Condition:
                 StringEquals: {kms:ViaService: s3.us-east-1.amazonaws.com}
                 StringLike:
-                  kms:EncryptionContext:aws:s3:arn: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+                  kms:EncryptionContext:aws:s3:arn: !If
+                    - SettlementScope
+                    - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+                    - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json
             - !Ref 'AWS::NoValue'
 Outputs:
   IssuerRoleArn:

@@ -78,11 +78,11 @@ def verify_template(aws, reviewed, selector, identifier):
             'AWS original template differs from local review')
 
 
-def stack_state(aws, stack, state):
+def stack_state(aws, stack, *states):
     response = aws('cloudformation', 'describe-stacks', '--stack-name', stack)
     require(not response.get('NextToken') and len(response.get('Stacks', [])) == 1, 'Unexpected stack readback')
     actual = response['Stacks'][0]
-    require((actual['StackId'], actual['StackName'], actual['StackStatus']) == (stack, STACK_NAME, state)
+    require((actual['StackId'], actual['StackName']) == (stack, STACK_NAME) and actual['StackStatus'] in states
             and not actual.get('ParentId'), 'Stack state or identity differs')
     return actual
 
@@ -121,14 +121,15 @@ def parameter_map(response):
 
 
 def verify_deployed(aws, scope, template, parameters, stack):
-    actual = stack_state(aws, stack, 'CREATE_COMPLETE')
+    completed = ('CREATE_COMPLETE', 'UPDATE_COMPLETE')
+    actual = stack_state(aws, stack, *completed)
     require(parameter_map(actual) == parameters, 'Deployed stack parameters differ')
     verify_template(aws, template, '--stack-name', stack)
     response = aws('cloudformation', 'list-stack-resources', '--stack-name', stack)
     resources = response.get('StackResourceSummaries', [])
     require(not response.get('NextToken') and len(resources) == len(scope['expectedResources'])
             and {r['LogicalResourceId']: r['ResourceType'] for r in resources} == scope['expectedResources']
-            and all(r['ResourceStatus'] == 'CREATE_COMPLETE' for r in resources), 'Deployed stack resources differ')
+            and all(r['ResourceStatus'] in completed for r in resources), 'Deployed stack resources differ')
     physical = {r['LogicalResourceId']: r['PhysicalResourceId'] for r in resources}
     outputs = {item['OutputKey']: item['OutputValue'] for item in actual.get('Outputs', [])}
     require(outputs.keys() == {'IssuerVersionArn', 'StagerVersionArn'}, 'Published outputs differ')
