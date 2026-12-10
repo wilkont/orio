@@ -8,7 +8,7 @@ class WalletAdmissionAccessTests(unittest.TestCase):
     def test_exact_role_separation_and_expiry(self):
         template, errors = decode(str(Path(__file__).with_name("base-wallet-admission-access.yaml")))
         self.assertFalse(errors)
-        self.assertEqual(set(template["Resources"]), {"ProofRetainer", "WalletBinder", "DispatchQualifier"})
+        self.assertEqual(set(template["Resources"]), {"ProofRetainer", "WalletBinder", "DispatchQualifier", "CanaryReader"})
         proof = {"Fn::Sub": "arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/${ProofSha256}.json"}
         cutoff = {"aws:CurrentTime": {"Ref": "AccessExpiresAt"}}
         for logical_name, phase, actions in (
@@ -16,6 +16,7 @@ class WalletAdmissionAccessTests(unittest.TestCase):
             ("WalletBinder", "Bind", {"s3:GetObjectVersion", "kms:Decrypt", "kms:GenerateDataKey",
                                     "rds:DescribeDBInstances", "rds-db:connect"}),
             ("DispatchQualifier", "Dispatch", {"rds:DescribeDBInstances", "rds-db:connect"}),
+            ("CanaryReader", "CanaryRead", {"s3:GetObject", "s3:GetObjectVersion", "kms:Decrypt", "kms:GenerateDataKey"}),
         ):
             with self.subTest(phase=phase):
                 role = template["Resources"][logical_name]
@@ -38,6 +39,17 @@ class WalletAdmissionAccessTests(unittest.TestCase):
                 for grant in grants.values():
                     self.assertEqual(grant["Effect"], "Allow")
                     self.assertEqual(grant["Condition"]["DateLessThan"], cutoff)
+                if phase == "CanaryRead":
+                    self.assertEqual(properties["RoleName"], "orio-base-wallet-canary-reader")
+                    self.assertEqual(grants["s3:GetObject"], grants["s3:GetObjectVersion"])
+                    self.assertEqual(grants["s3:GetObject"]["Condition"], {"DateLessThan": cutoff})
+                    self.assertEqual(grants["kms:Decrypt"], grants["kms:GenerateDataKey"])
+                    self.assertEqual(grants["kms:Decrypt"]["Resource"], {"Ref": "ArchiveKeyArn"})
+                    self.assertEqual(grants["kms:Decrypt"]["Condition"]["StringEquals"], {
+                        "kms:ViaService": "s3.us-east-1.amazonaws.com",
+                        "kms:EncryptionContext:aws:s3:arn": grants["s3:GetObject"]["Resource"],
+                    })
+                    continue
                 if phase == "Dispatch":
                     self.assertEqual(properties["RoleName"], "orio-base-wallet-dispatch-qualifier")
                     self.assertEqual(grants["rds:DescribeDBInstances"]["Resource"],

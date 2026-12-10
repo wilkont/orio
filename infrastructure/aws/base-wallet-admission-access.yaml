@@ -3,7 +3,7 @@ Description: Temporary MFA access for one ORIO wallet admission or dispatch qual
 Parameters:
   Phase:
     Type: String
-    AllowedValues: [retain, bind, dispatch]
+    AllowedValues: [retain, bind, dispatch, canary-read]
   ProofSha256:
     Type: String
     Default: ''
@@ -20,7 +20,7 @@ Parameters:
     AllowedPattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 Rules:
   ProofPhasesRequireADigest:
-    RuleCondition: !Not [!Equals [!Ref Phase, dispatch]]
+    RuleCondition: !Contains [[retain, bind], !Ref Phase]
     Assertions:
       - Assert: !Not [!Equals [!Ref ProofSha256, '']]
         AssertDescription: Retention and binding require the exact proof SHA-256.
@@ -36,7 +36,46 @@ Conditions:
   Retain: !And [!Condition Target, !Equals [!Ref Phase, retain]]
   Bind: !And [!Condition Target, !Equals [!Ref Phase, bind]]
   Dispatch: !And [!Condition Target, !Equals [!Ref Phase, dispatch]]
+  CanaryRead: !And [!Condition Target, !Equals [!Ref Phase, canary-read]]
 Resources:
+  CanaryReader:
+    Type: AWS::IAM::Role
+    Condition: CanaryRead
+    Properties:
+      RoleName: orio-base-wallet-canary-reader
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::720232346199:user/orio/orio-operator
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: 'true'
+              DateLessThan:
+                aws:CurrentTime: !Ref AccessExpiresAt
+      Policies:
+        - PolicyName: RecoverWalletDiagnosticCanaryVersion
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json
+                Condition:
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+              - Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !Ref ArchiveKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: s3.us-east-1.amazonaws.com
+                    kms:EncryptionContext:aws:s3:arn: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
   ProofRetainer:
     Type: AWS::IAM::Role
     Condition: Retain
