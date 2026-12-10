@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Scoped runtime identities for private ORIO wallet gas evidence, approval and staging.
+Parameters:
+  AccessPhase:
+    Type: String
+    AllowedValues: [paused, readback, settlement]
+    Default: paused
+  DatabaseResourceId:
+    Type: String
+    AllowedPattern: 'db-[A-Z0-9]{8,64}'
+  ProofEndpointId:
+    Type: String
+    AllowedPattern: 'vpce-[a-f0-9]{17}'
+  ApprovalEndpointId:
+    Type: String
+    AllowedPattern: 'vpce-[a-f0-9]{17}'
+  ProofArchiveKeyArn:
+    Type: String
+    AllowedPattern: 'arn:aws:kms:us-east-1:720232346199:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+  ApprovalKeyArn:
+    Type: String
+    AllowedPattern: 'arn:aws:kms:us-east-1:720232346199:key/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+Rules:
+  SeparateKeysAndEndpoints:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ProofArchiveKeyArn, !Ref ApprovalKeyArn]]
+        AssertDescription: Proof storage and approval signing require different keys.
+      - Assert: !Not [!Equals [!Ref ProofEndpointId, !Ref ApprovalEndpointId]]
+        AssertDescription: The archive and KMS require separate VPC endpoints.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+  ReadScope: !Not [!Equals [!Ref AccessPhase, paused]]
+  SettlementScope: !Equals [!Ref AccessPhase, settlement]
+Resources:
+  ApprovalIssuerRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      RoleName: orio-base-wallet-gas-approval-prod-runtime
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: WalletGasApprovalIssuer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteIssuerLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-wallet-gas-approval-prod:log-stream:*
+              - Sid: DenySigningAgainstOtherKeys
+                Effect: Deny
+                Action: kms:Sign
+                NotResource: !Ref ApprovalKeyArn
+              - Sid: DenySigningOutsideApprovedEndpoint
+                Effect: Deny
+                Action: kms:Sign
+                Resource: !Ref ApprovalKeyArn
+                Condition:
+                  StringNotEqualsIfExists: {aws:SourceVpce: !Ref ApprovalEndpointId}
+              - Sid: DenySigningOutsideIssuerFunction
+                Effect: Deny
+                Action: kms:Sign
+                Resource: !Ref ApprovalKeyArn
+                Condition:
+                  ArnNotEqualsIfExists:
+                    lambda:SourceFunctionArn: arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod
+              - Sid: DenyUnapprovedSigningAlgorithm
+                Effect: Deny
+                Action: kms:Sign
+                Resource: !Ref ApprovalKeyArn
+                Condition:
+                  StringNotEqualsIfExists: {kms:SigningAlgorithm: ED25519_SHA_512}
+              - Sid: DenyUnapprovedSigningMessageType
+                Effect: Deny
+                Action: kms:Sign
+                Resource: !Ref ApprovalKeyArn
+                Condition:
+                  StringNotEqualsIfExists: {kms:MessageType: RAW}
+              - !If
+                - SettlementScope
+                - Sid: InspectApprovalKeyThroughPrivateEndpoint
+                  Effect: Allow
+                  Action: kms:GetPublicKey
+                  Resource: !Ref ApprovalKeyArn
+                  Condition:
+                    StringEquals: {aws:SourceVpce: !Ref ApprovalEndpointId}
+                    ArnEquals:
+                      lambda:SourceFunctionArn: arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod
+                - !Ref 'AWS::NoValue'
+              - !If
+                - SettlementScope
+                - Sid: SignWalletGasApprovalThroughPrivateEndpoint
+                  Effect: Allow
+                  Action: kms:Sign
+                  Resource: !Ref ApprovalKeyArn
+                  Condition:
+                    StringEquals:
+                      aws:SourceVpce: !Ref ApprovalEndpointId
+                      kms:SigningAlgorithm: ED25519_SHA_512
+                      kms:MessageType: RAW
+                    ArnEquals:
+                      lambda:SourceFunctionArn: arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod
+                - {Sid: DenySigningWhilePaused, Effect: Deny, Action: 'kms:Sign', Resource: '*'}
+  StagerRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      RoleName: orio-base-wallet-gas-stage-prod-runtime
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: WalletGasStager
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteStagerLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-wallet-gas-stage-prod:log-stream:*
+              - {Sid: DenySigningAtAllPhases, Effect: Deny, Action: 'kms:Sign', Resource: '*'}
+              - !If
+                - SettlementScope
+                - Sid: ConnectOnlyAsWalletGasStager
+                  Effect: Allow
+                  Action: rds-db:connect
+                  Resource: !Sub 'arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_wallet_gas_stager'
+                - Sid: DenyStagingOutsideSettlementPhase
+                  Effect: Deny
+                  Action: rds-db:connect
+                  Resource: !Sub 'arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_wallet_gas_stager'
+  WalletGasReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: Target
+    Properties:
+      ManagedPolicyName: orio-base-wallet-gas-runtime-read
+      Roles: [!Ref ApprovalIssuerRole, !Ref StagerRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyControlPlaneAndDelegation
+            Effect: Deny
+            Action: ['iam:*', 'lambda:*', 'rds:*', 'secretsmanager:*', 'sts:AssumeRole*', 'kms:CreateGrant', 'kms:PutKeyPolicy',
+                     's3:PutObject*', 's3:DeleteObject*']
+            Resource: '*'
+          - !If
+            - ReadScope
+            - Sid: AllowLambdaServiceToAttachInterfaces
+              Effect: Allow
+              Action: ['ec2:CreateNetworkInterface', 'ec2:DescribeNetworkInterfaces', 'ec2:DescribeSubnets',
+                       'ec2:DeleteNetworkInterface', 'ec2:AssignPrivateIpAddresses', 'ec2:UnassignPrivateIpAddresses']
+              Resource: '*'
+            - !Ref 'AWS::NoValue'
+          - Sid: DenyNetworkChangesFromFunctionCode
+            Effect: Deny
+            Action: ['ec2:CreateNetworkInterface', 'ec2:DescribeNetworkInterfaces', 'ec2:DescribeSubnets',
+                     'ec2:DeleteNetworkInterface', 'ec2:AssignPrivateIpAddresses', 'ec2:UnassignPrivateIpAddresses']
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                lambda:SourceFunctionArn:
+                  - arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod
+                  - arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-stage-prod
+          - !If
+            - ReadScope
+            - Sid: ConnectOnlyAsReadOnlyWalletDispatch
+              Effect: Allow
+              Action: rds-db:connect
+              Resource: !Sub 'arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_wallet_dispatch_reader'
+            - Sid: DenyRuntimeReadsWhilePaused
+              Effect: Deny
+              Action: ['s3:*', 'kms:GetPublicKey', 'kms:Decrypt', 'kms:GenerateDataKey', 'rds-db:connect']
+              Resource: '*'
+          - !If
+            - ReadScope
+            - Sid: ReadExactProofVersionsThroughPrivateEndpoint
+              Effect: Allow
+              Action: s3:GetObjectVersion
+              Resource: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+              Condition:
+                StringEquals: {aws:SourceVpce: !Ref ProofEndpointId}
+                ArnEquals:
+                  lambda:SourceFunctionArn:
+                    - arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod
+                    - arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-stage-prod
+            - !Ref 'AWS::NoValue'
+          - !If
+            - ReadScope
+            - Sid: ReadEncryptedProofChecksumsOnlyThroughRegionalS3
+              Effect: Allow
+              Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+              Resource: !Ref ProofArchiveKeyArn
+              Condition:
+                StringEquals: {kms:ViaService: s3.us-east-1.amazonaws.com}
+                StringLike:
+                  kms:EncryptionContext:aws:s3:arn: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+            - !Ref 'AWS::NoValue'
+Outputs:
+  IssuerRoleArn:
+    Condition: Target
+    Value: !GetAtt ApprovalIssuerRole.Arn
+  StagerRoleArn:
+    Condition: Target
+    Value: !GetAtt StagerRole.Arn
