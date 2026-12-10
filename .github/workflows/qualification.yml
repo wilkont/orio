@@ -91,6 +91,20 @@ jobs:
           const commands=["sh","bash","npm","npx","yarn","corepack"];
           const paths=["/bin","/usr/bin","/usr/local/bin",...process.env.PATH.split(":")];
           if(process.getuid()!==1000 || process.getgid()!==1000 || paths.some(dir=>commands.some(cmd=>existsSync(dir+"/"+cmd)))) process.exit(1);'
+      - name: Start the packaged RPC gateway and verify health
+        run: |
+          container=$(docker run --detach --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --env ORIO_RPC_UPSTREAM_HOST=rpc.example.org --env ORIO_RPC_UPSTREAM_URL=https://rpc.example.org \
+            orio-base-rpc-gateway:qualification)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          for attempt in {1..10}; do
+            if docker exec "$container" /nodejs/bin/node -e 'fetch("http://127.0.0.1:8080/health").then(r=>r.json()).then(b=>process.exit(b.ok === true ? 0 : 1)).catch(()=>process.exit(1))'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-ledger-install.zip --base-ledger-install
         working-directory: services/control-foundation
       - run: node scripts/build-valuation-journal-lambda.mjs /tmp/orio-base-ledger-writer.zip --base-ledger-writer

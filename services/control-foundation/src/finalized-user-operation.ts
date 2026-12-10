@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { userOperationEventTopic } from './base-entry-point-event.ts';
 import { chainAddress, chainHash, chainIdentifier, chainObject, chainQuantity, finalizedLog, finalizedReceipt, indexedAddress, requireChainSources } from './chain-evidence.ts';
 import type { ChainReader } from './chain-evidence.ts';
 
@@ -6,7 +7,7 @@ export interface ExpectedUserOperation {
   chainId: string; entryPointAddress: string; accountAddress: string; paymasterAddress: string;
   userOperationHash: string; nonce: string; transactionHash: string; logIndex: string;
 }
-export const userOperationEventTopic = '0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f';
+export { userOperationEventTopic } from './base-entry-point-event.ts';
 const eventTopic = userOperationEventTopic;
 const beforeExecutionTopic = '0xbb47ee3e183a558b1a2ff0874b079f3fc5478b7454eacf2bfc5af2ff5878f972';
 async function verifySource(source: ChainReader, expected: ExpectedUserOperation) {
