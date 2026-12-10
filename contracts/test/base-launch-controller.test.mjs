@@ -719,6 +719,36 @@ test('Base-only candidate starts closed, permits one accountable launch, then se
   assert.equal((await f.read(pm,'usedReservations',[material.permit.reservationId]))[0],true);
   rejected(await f.call(ep,'handleOps',[[operation],f.sender]));
  });
+
+ await t.test('company fee delivery cannot spend backing or change its recipient',async()=>{
+  const reserveVault=child(vault,'src/ORIOReserveVault.sol','ORIOReserveVault');
+  const readVault=async(method,args=[])=>(await f.read(reserveVault,method,args))[0];
+  const balance=async(address)=>(await f.read(master,'balanceOf',[address]))[0];
+  const companyFees=await readVault('companyFees',[masterAddress]);
+  const backing=await readVault('reserveUnits');
+  const vaultBalance=await balance(vault);
+  const ownerBalance=await balance(owner.address);
+  const outsiderBalance=await balance(outsider.address);
+  const claimBalance=await balance(payouts.address);
+  const supply=(await f.read(currency,'totalSupply'))[0];
+  assert.ok(companyFees>0n && backing>0n);
+  assert.equal((await readVault('controller')).toLowerCase(),controller.address.toLowerCase());
+
+  rejected(await f.call(reserveVault,'disburse',[[owner.address],[1n],0n],f.key));
+  rejected(await f.call(reserveVault,'withdrawCompany',[masterAddress,outsider.address,1n],f.key));
+  rejected(await f.call(controller,'deliverCompanyFees',[companyFees+1n],f.outsiderKey));
+  assert.equal(await balance(vault),vaultBalance);
+  assert.equal(await readVault('companyFees',[masterAddress]),companyFees);
+
+  ok(await f.call(controller,'deliverCompanyFees',[companyFees],f.outsiderKey));
+  assert.equal(await balance(owner.address),ownerBalance+companyFees);
+  assert.equal(await balance(outsider.address),outsiderBalance);
+  assert.equal(await balance(vault),vaultBalance-companyFees);
+  assert.equal(await balance(payouts.address),claimBalance);
+  assert.equal(await readVault('reserveUnits'),backing);
+  assert.equal(await readVault('companyFees',[masterAddress]),0n);
+  assert.equal((await f.read(currency,'totalSupply'))[0],supply);
+ });
 });
 
 test('Base retains the exact one-atom appreciation through funded full redemption and zero-supply reopening',async()=>{
