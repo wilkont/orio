@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
-import { userOperationEventTopic } from '../../services/control-foundation/src/finalized-user-operation.ts';
+import { userOperationEventTopic,verifyFinalizedUserOperation } from '../../services/control-foundation/src/finalized-user-operation.ts';
 import { HttpsBaseWalletOperationHistoryReader } from '../../services/control-foundation/src/chain-rpc.ts';
 import { observeHostedBaseWalletDispatch,readHostedBaseWalletDispatchAttempt } from '../sdk/base-wallet-dispatch-recovery.mjs';
+import { projectRecoveredWalletGas,previewRecoveredHostedWalletGas } from '../sdk/base-wallet-dispatch-gas.mjs';
+import { fixture as feeFixture,source as feeSource,time as feeTime } from '../../services/control-foundation/test/fixtures/base-final-fee.ts';
 
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const word=value=>BigInt(value).toString(16).padStart(64,'0');
@@ -96,4 +98,40 @@ test('reads only the archive-bound attempt without treating a database row as ch
  await assert.rejects(readHostedBaseWalletDispatchAttempt(input,connect({...row,retryAuthorized:true})),/unexpected wallet dispatch/);
  await assert.rejects(readHostedBaseWalletDispatchAttempt({...input,binding:{...input.binding,archiveVersion:'null'}},
   async()=>assert.fail('A missing archive version reached the database')),/exact retained proof version/);
+});
+
+
+test('projects gas only for the exact recorded attempt and dedicated finalized bundle',async()=>{
+ const fee=feeFixture(),first=feeSource('one'),second=feeSource('two');
+ const receipt=await verifyFinalizedUserOperation(first,second,fee.operation);
+ const attempt={status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef:receipt.executionRef,
+  claimedAtMs:String((feeTime+20)*1000+1),expiresAtMs:String(Date.parse(fee.quote.expiresAt)),retryAuthorized:false};
+ const observation={status:'FINALIZED_WALLET_DISPATCH_OBSERVED',executionRef:receipt.executionRef,receipt,retryAuthorized:false};
+ const feeRoute={bundleOperationCount:1,relayer:fee.relayerAddress,attribution:fee.attribution};
+ const request={...fee,attempt,observation,feeRoute};
+ const projection=await projectRecoveredWalletGas(first,second,request);
+ assert.equal(projection.projection.chargeUnits,'820');
+ assert.equal(projection.projection.refundUnits,'1520');
+ assert.equal(projection.chargeAuthorized,false);
+ assert.equal(projection.ledgerPosted,false);
+ assert.equal(projection.retryAuthorized,false);
+
+ await assert.rejects(projectRecoveredWalletGas(first,second,{...request,
+  attempt:{...attempt,status:'WALLET_DISPATCH_ATTEMPT_NOT_RECORDED'}}),/recorded dispatch/);
+ await assert.rejects(projectRecoveredWalletGas(first,second,{...request,
+  attempt:{...attempt,claimedAtMs:String((feeTime+21)*1000)}}),/recorded dispatch deadline/);
+ await assert.rejects(projectRecoveredWalletGas(first,second,{...request,
+  attempt:{...attempt,claimedAtMs:String((feeTime+19)*1000),expiresAtMs:String((feeTime+20)*1000)}}),/recorded dispatch deadline/);
+ await assert.rejects(projectRecoveredWalletGas(first,second,{...request,
+  observation:{...observation,receipt:{...receipt,entryPointDebitWei:'701'}}}),/Final gas evidence changed/);
+ await assert.rejects(projectRecoveredWalletGas(feeSource('one',{shared:true}),feeSource('two',{shared:true}),request),/Shared bundle/);
+});
+
+test('hosted projection rejects a substituted reservation before reading the chain or database',async()=>{
+ const {quote,feeBasisDigest,walletActionDigest}=feeFixture();
+ await assert.rejects(previewRecoveredHostedWalletGas({recovery:input,bundler:{sourceId:'test',endpoint:'https://test.example/'},
+  reservation:{quote,feeBasisDigest,walletActionDigest,authorizationDigest:'f'.repeat(64)}},{
+  connect:async()=>assert.fail('An unrelated reservation reached the database'),
+  fetchImplementation:async()=>assert.fail('An unrelated reservation reached RPC'),
+ }),/original committed reservation/);
 });
