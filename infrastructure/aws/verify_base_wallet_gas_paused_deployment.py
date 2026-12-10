@@ -50,9 +50,9 @@ def load_scope(path, digest, versions, template_path):
     return scope, template, parameters
 
 
-def verify_private_bucket(aws):
+def verify_private_bucket(aws, bucket=BUCKET):
     def read(operation, *args):
-        return aws('s3api', operation, '--bucket', BUCKET, '--expected-bucket-owner', ACCOUNT, *args)
+        return aws('s3api', operation, '--bucket', bucket, '--expected-bucket-owner', ACCOUNT, *args)
 
     block = read('get-public-access-block').get('PublicAccessBlockConfiguration')
     require(block == dict.fromkeys(('BlockPublicAcls', 'IgnorePublicAcls', 'BlockPublicPolicy', 'RestrictPublicBuckets'), True)
