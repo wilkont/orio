@@ -14,6 +14,7 @@ import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { bindHostedBaseWalletAdmission,prepareHostedBaseWalletAdmission,retainHostedBaseWalletAdmission,
  verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
+import { consumeHostedBaseWalletDispatchAttempt,prepareHostedBaseWalletDispatch } from '../sdk/base-wallet-dispatch-preparation.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
@@ -736,6 +737,41 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(estimate.bundlerAdmissionVerified,false);
  assert.equal(estimate.submitted,false);
  assert.deepEqual(methodHistory,['eth_chainId','eth_supportedEntryPoints','eth_estimateUserOperationGas']);
+ const scopeDigest=gasDigest(['ORIO-BASE-WALLET-DISPATCH-SCOPE/v1','8453',entryPoint,
+  bindings.quoteInput.verified.runtime.contractSetDigest,bundler.sourceId,bundler.endpoint,null]);
+ const dispatch=await prepareHostedBaseWalletDispatch(bindings,hostedBinding.receipt,retained,bundler,scopeDigest,estimateTransport());
+ assert.equal(dispatch.claim.executionRef,hostedBinding.receipt.executionRef);
+ assert.equal(dispatch.claim.reportSha256,retained.sha256);
+ assert.equal(dispatch.claim.signedEnvelopeDigest,ready.signedEnvelopeDigest);
+ assert.match(dispatch.claim.signedRequestDigest,/^[a-f0-9]{64}$/);
+ assert.equal(dispatch.broadcastAuthorized,false);
+ assert(!JSON.stringify(dispatch).includes(operation.signature));
+ await assert.rejects(prepareHostedBaseWalletDispatch(bindings,hostedBinding.receipt,retained,
+  {...bundler,endpoint:'https://other.example/'},scopeDigest),/approved bundler/);
+ await assert.rejects(prepareHostedBaseWalletDispatch(bindings,hostedBinding.receipt,{...retained,versionId:'other'},
+  bundler,scopeDigest),/retained binding/);
+ await assert.rejects(prepareHostedBaseWalletDispatch(bindings,{...hostedBinding.receipt,executionRef:'different'},
+  retained,bundler,scopeDigest),/bound UserOperation/);
+ const dispatchStatements=[];
+ const dispatchRole='orio_base_wallet_dispatch_worker';
+ const dispatchConnection=(commit='COMMIT',login=dispatchRole)=>async()=>({async query(sql,parameters){
+  dispatchStatements.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login,effective:login,tls:true,primary:true}]};
+  if(sql.includes('claim_hosted_base_wallet_dispatch')){
+   assert.deepEqual(JSON.parse(parameters[0]),dispatch.claim);
+   const {executionRef,signedRequestDigest,bundlerScopeDigest,expiresAtMs}=dispatch.claim;
+   return {rows:[{receipt:{status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef,signedRequestDigest,
+    bundlerScopeDigest,expiresAtMs,submitted:false,financialExecutionEnabled:false}}]};
+  }
+  return {command:sql==='COMMIT'?commit:sql};
+ },release(){dispatchStatements.push('release');}});
+ const consumed=await consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection());
+ assert.equal(consumed.receipt.signedRequestDigest,dispatch.claim.signedRequestDigest);
+ assert.equal(consumed.broadcastAuthorized,false);
+ assert.deepEqual(dispatchStatements.slice(-2),['COMMIT','release']);
+ await assert.rejects(consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection('ROLLBACK')),/commit must be reconciled/);
+ await assert.rejects(consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection('COMMIT','orio_base_wallet_admission_worker')),
+  /Unexpected private hosted wallet dispatch session/);
  const pimlico={...bundler,pimlicoFeeTier:'standard'};
  await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport()),/fee observation in the authorized quote/);
  const observation=await observePimlicoBaseWalletFees(pimlico,{clock:()=>Date.parse(f.estimate.estimatedAt),

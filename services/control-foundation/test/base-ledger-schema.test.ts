@@ -285,6 +285,27 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(bindWallet({reportSha256:'4'.repeat(64)}).stderr,/Conflicting hosted wallet/);
     assert.match(bindWallet({archiveVersion:'different-version'}).stderr,/Conflicting hosted wallet/);
     assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;',owner,database).stdout.trim(),'1');
+    const dispatcher='orio_base_wallet_dispatch_worker';
+    assert.match(query('SELECT current_user;',dispatcher,database).stderr,/not permitted to log in|authentication failed/);
+    assert.equal(query(`ALTER ROLE ${dispatcher} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+    assert.match(query('SELECT * FROM orio_gas.hosted_base_wallet_dispatch_claims;',dispatcher,database).stderr,/permission denied/);
+    assert.match(bindWallet({},dispatcher).stderr,/permission denied/);
+    const dispatch={transactionId:tx,operationId,executionRef:operation,signedEnvelopeDigest:signed,
+      admissionDigest:walletCommand.admissionDigest,reportSha256:walletCommand.reportSha256,archiveVersion:walletCommand.archiveVersion,
+      signedRequestDigest:'a'.repeat(64),bundlerScopeDigest:'b'.repeat(64),expiresAtMs:String(Date.parse(quote.expiresAt)-1)};
+    const claimWallet=(patch:Partial<typeof dispatch>={},login=dispatcher)=>query(`SELECT orio_gas.claim_hosted_base_wallet_dispatch(
+      '${JSON.stringify({...dispatch,...patch})}'::jsonb);`,login,database);
+    assert.match(claimWallet({},walletWorker).stderr,/permission denied/);
+    assert.match(claimWallet({archiveVersion:'other-version'}).stderr,/retained operation admission/);
+    assert.match(claimWallet({expiresAtMs:'1'}).stderr,/stale, expired or closed/);
+    const claim=claimWallet();
+    assert.equal(claim.status,0,claim.stderr);
+    assert.deepEqual(JSON.parse(claim.stdout),{status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef:operation,
+      signedRequestDigest:dispatch.signedRequestDigest,bundlerScopeDigest:dispatch.bundlerScopeDigest,
+      expiresAtMs:dispatch.expiresAtMs,submitted:false,financialExecutionEnabled:false});
+    assert.match(claimWallet().stderr,/attempt already consumed/);
+    assert.match(claimWallet({signedRequestDigest:'f'.repeat(64)}).stderr,/attempt already consumed/);
+    assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;',owner,database).stdout.trim(),'1');
     const close=`SELECT orio_gas.apply_hosted_company_close('${approval}');`;
     assert.match(query(close,gasWorker,database).stderr,/No current bound Base gas command/);
     const accepted={transactionId:tx,quoteDigest:quote.digest,signedPayloadDigest:signed,policyDigest:policy,cost,

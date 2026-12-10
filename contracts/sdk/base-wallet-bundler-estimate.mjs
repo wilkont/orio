@@ -9,6 +9,16 @@ const quantity = integer => '0x' + BigInt(integer).toString(16);
 const parts = packed => [quantity(packed.slice(0, 34)), quantity('0x' + packed.slice(34))];
 const fields = ['callGasLimit', 'verificationGasLimit', 'preVerificationGas', 'paymasterVerificationGasLimit', 'paymasterPostOpGasLimit'];
 
+export function baseBundlerWalletFields(operation) {
+  const [verificationGasLimit, callGasLimit] = parts(operation.accountGasLimits);
+  const [maxPriorityFeePerGas, maxFeePerGas] = parts(operation.gasFees);
+  const [paymasterVerificationGasLimit, paymasterPostOpGasLimit] = parts('0x' + operation.paymasterAndData.slice(42, 106));
+  return { sender: operation.sender, nonce: quantity(operation.nonce), callData: operation.callData,
+    callGasLimit, verificationGasLimit, preVerificationGas: quantity(operation.preVerificationGas), maxFeePerGas,
+    maxPriorityFeePerGas, paymaster: operation.paymasterAndData.slice(0, 42), paymasterVerificationGasLimit,
+    paymasterPostOpGasLimit, paymasterData: '0x' + operation.paymasterAndData.slice(106) };
+}
+
 /** Re-estimate a reserved operation through a trusted read-only bundler endpoint. */
 export async function verifyBaseWalletBundlerEstimate(input, bundler, transports = {}) {
   const clock = input.clock ?? Date.now;
@@ -22,13 +32,8 @@ export async function verifyBaseWalletBundlerEstimate(input, bundler, transports
     throw Error('Bundler does not match the authorized quote fee basis');
   const { operation } = request;
   const proof = await verifyBaseWalletReadyForBundlerCheck(request, transports);
-  const [verificationGasLimit, callGasLimit] = parts(operation.accountGasLimits);
-  const [maxPriorityFeePerGas, maxFeePerGas] = parts(operation.gasFees);
-  const [paymasterVerificationGasLimit, paymasterPostOpGasLimit] = parts('0x' + operation.paymasterAndData.slice(42, 106));
-  const estimateInput = { sender: operation.sender, nonce: quantity(operation.nonce), callData: operation.callData,
-    callGasLimit, verificationGasLimit, preVerificationGas: quantity(operation.preVerificationGas), maxFeePerGas,
-    maxPriorityFeePerGas, paymaster: operation.paymasterAndData.slice(0, 42), paymasterVerificationGasLimit,
-    paymasterPostOpGasLimit, paymasterData: '0x' + operation.paymasterAndData.slice(106) };
+  const estimateInput = baseBundlerWalletFields(operation);
+  const {maxFeePerGas,maxPriorityFeePerGas}=estimateInput;
   const requireFreshQuote = () => {
     const now = clock();
     if (!Number.isSafeInteger(now) || now >= Date.parse(request.reservation.quote.expiresAt))
