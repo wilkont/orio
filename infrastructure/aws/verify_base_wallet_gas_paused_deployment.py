@@ -50,7 +50,7 @@ def load_scope(path, digest, versions, template_path):
     return scope, template, parameters
 
 
-def verify_objects(aws, scope, versions):
+def verify_private_bucket(aws):
     def read(operation, *args):
         return aws('s3api', operation, '--bucket', BUCKET, '--expected-bucket-owner', ACCOUNT, *args)
 
@@ -61,13 +61,22 @@ def verify_objects(aws, scope, versions):
     require(read('get-bucket-versioning').get('Status') == 'Enabled'
             and read('get-bucket-ownership-controls').get('OwnershipControls', {}).get('Rules') ==
             [{'ObjectOwnership': 'BucketOwnerEnforced'}], 'Artifact bucket versioning or ownership differs')
+
+
+def verify_objects(aws, scope, versions):
+    verify_private_bucket(aws)
     for component, version in versions.items():
         package = scope['packages'][component]
-        response = read('head-object', '--key', package['objectKey'], '--version-id', version, '--checksum-mode', 'ENABLED')
-        expected = (version, package['sizeBytes'], package['checksumSha256Base64'], 'AES256')
-        require((response.get('VersionId'), response.get('ContentLength'), response.get('ChecksumSHA256'),
-                 response.get('ServerSideEncryption')) == expected and not response.get('DeleteMarker')
-                and response.get('ChecksumType') in (None, 'FULL_OBJECT'), f'{component} S3 object differs')
+        response = aws('s3api', 'head-object', '--bucket', BUCKET, '--expected-bucket-owner', ACCOUNT,
+                       '--key', package['objectKey'], '--version-id', version, '--checksum-mode', 'ENABLED')
+        verify_object_metadata(component, package, version, response)
+
+
+def verify_object_metadata(component, package, version, response):
+    expected = (version, package['sizeBytes'], package['checksumSha256Base64'], 'AES256')
+    require((response.get('VersionId'), response.get('ContentLength'), response.get('ChecksumSHA256'),
+             response.get('ServerSideEncryption')) == expected and not response.get('DeleteMarker')
+            and response.get('ChecksumType') in (None, 'FULL_OBJECT'), f'{component} S3 object differs')
 
 
 def verify_template(aws, reviewed, selector, identifier):
