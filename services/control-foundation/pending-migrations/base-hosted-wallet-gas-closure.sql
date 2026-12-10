@@ -63,16 +63,19 @@ BEGIN
     OR octet_length(p::text)>8192 OR NOT (p ?& array['transactionId','quoteDigest','signedEnvelopeDigest',
      'admissionDigest','reportSha256','archiveVersion','signedRequestDigest','bundlerScopeDigest',
      'contractSetDigest','firstProvider','secondProvider','nativeTransactionHash','observedBlockTimestamp',
-     'policyDigest','approvalDigest','expiresAtMs','cost'])
+     'eventRef','finalizedBlockHash','releaseApprovalSetDigest','policyDigest','approvalDigest','expiresAtMs','cost'])
  THEN RAISE EXCEPTION 'Invalid hosted wallet gas command'; END IF;
  cost:=p->'cost';
- IF (SELECT count(*) FROM jsonb_object_keys(p))<>17
+ IF (SELECT count(*) FROM jsonb_object_keys(p))<>20
     OR EXISTS(SELECT FROM jsonb_each(p) f WHERE f.key<>'cost' AND jsonb_typeof(f.value)<>'string')
     OR EXISTS(SELECT FROM unnest(array[p->>'quoteDigest',p->>'signedEnvelopeDigest',p->>'admissionDigest',
      p->>'reportSha256',p->>'signedRequestDigest',p->>'bundlerScopeDigest',p->>'contractSetDigest',
      p->>'policyDigest',p->>'approvalDigest']) d WHERE d !~ '^[a-f0-9]{64}$' OR d=repeat('0',64))
     OR p->>'transactionId' !~ '^[A-Za-z0-9:_./-]{1,180}$'
     OR p->>'nativeTransactionHash' !~ '^0x[a-f0-9]{64}$' OR p->>'nativeTransactionHash'='0x'||repeat('0',64)
+    OR EXISTS(SELECT FROM unnest(array[p->>'finalizedBlockHash',p->>'releaseApprovalSetDigest']) h
+       WHERE h !~ '^0x[a-f0-9]{64}$' OR h='0x'||repeat('0',64))
+    OR p->>'eventRef' !~ ('^eip155:8453/tx:'||(p->>'nativeTransactionHash')||'/log:(0|[1-9][0-9]{0,77})$')
     OR p->>'observedBlockTimestamp' !~ '^[1-9][0-9]{0,12}$' OR p->>'expiresAtMs' !~ '^[1-9][0-9]{12}$'
     OR jsonb_typeof(cost) IS DISTINCT FROM 'object'
  THEN RAISE EXCEPTION 'Invalid hosted wallet gas command'; END IF;

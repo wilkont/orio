@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readDispatchProof,readHostedBaseWalletDispatchAttempt,observeHostedBaseWalletDispatch }
  from './base-wallet-dispatch-recovery.mjs';
 import { HttpsBaseLedgerWriterReader } from '../../services/control-foundation/src/chain-rpc.ts';
@@ -54,7 +55,7 @@ export async function previewRecoveredHostedWalletGas(input,{connect,fetchImplem
  if(verified.runtime.contractSetDigest!==contractSetDigest||
     verified.runtime.sources[0]!==bound.first.sourceId||verified.runtime.sources[1]!==bound.second.sourceId)
   throw Error('Wallet gas recovery readers differ from the signed release');
- const attempt=await readHostedBaseWalletDispatchAttempt({...bound,expectedContractSetDigest:contractSetDigest},connect);
+ const attempt=await readHostedBaseWalletDispatchAttempt({...bound,expectedContractSetDigest:contractSetDigest},connect,{readOnlyLogin:true});
  if(attempt.status==='WALLET_DISPATCH_ATTEMPT_NOT_RECORDED')
   return {status:'WALLET_GAS_PROJECTION_WAITING_FOR_DISPATCH_EVIDENCE',executionRef,...noPosting};
  if(attempt.bundlerScopeDigest!==bundlerScopeDigest)
@@ -64,5 +65,29 @@ export async function previewRecoveredHostedWalletGas(input,{connect,fetchImplem
   return {status:'WALLET_GAS_PROJECTION_WAITING_FOR_FINALITY',executionRef,...noPosting};
 
  const [first,second]=[bound.first,bound.second].map(config=>new HttpsBaseLedgerWriterReader(config,fetchImplementation));
- return projectRecoveredWalletGas(first,second,{quote,attempt,observation,operationId,feeRoute,feeBasisDigest,walletActionDigest});
+ const result=await projectRecoveredWalletGas(first,second,{quote,attempt,observation,operationId,feeRoute,feeBasisDigest,walletActionDigest});
+ if(result.attribution!=='ENTRYPOINT_INCLUSIVE'||result.cost.outcome!=='SUCCESS'||result.projection.status!=='PROJECTED')
+  return result;
+
+ const runtimePin={blockHash:result.finalizedBlockHash,requireCanonical:true};
+ for(const [role,address] of [['entry-point',observation.receipt.entryPointAddress],['paymaster',observation.receipt.paymasterAddress]]){
+  const contract=verified.runtime.contracts.find(row=>row.role===role);
+  if(contract?.address!==address)throw Error('Wallet gas receipt is outside the signed contract set');
+  await Promise.all([first,second].map(async reader=>{
+   const code=await reader.request('eth_getCode',[address,runtimePin]);
+   if(typeof code!=='string'||!/^0x(?:[a-f0-9]{2}){1,24576}(?![\s\S])/.test(code)||
+      createHash('sha256').update(Buffer.from(code.slice(2),'hex')).digest('hex')!==contract.runtimeSha256)
+    throw Error('Wallet gas receipt runtime differs at the finalized block');
+  }));
+ }
+ return {...result,closureEvidence:{
+  command:{
+   transactionId:facts.transactionId,quoteDigest:facts.quoteDigest,signedEnvelopeDigest:facts.signedEnvelopeDigest,
+   admissionDigest:attempt.admissionDigest,reportSha256:bound.binding.reportSha256,archiveVersion:bound.binding.archiveVersion,
+   signedRequestDigest:attempt.signedRequestDigest,bundlerScopeDigest:attempt.bundlerScopeDigest,contractSetDigest,
+   firstProvider:first.sourceId,secondProvider:second.sourceId,nativeTransactionHash:observation.receipt.transactionHash,
+   eventRef:result.eventRef,finalizedBlockHash:result.finalizedBlockHash,releaseApprovalSetDigest:verified.approvalSetDigest,
+   observedBlockTimestamp:result.outer.blockTimestamp,policyDigest:feeRoute.policyDigest,cost:result.cost,
+  },
+ }};
 }

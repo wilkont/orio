@@ -317,6 +317,13 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       expiresAtMs:dispatch.expiresAtMs,submitted:false,financialExecutionEnabled:false});
     const found=readAttempt();
     assert.equal(found.status,0,found.stderr);
+    const dispatchReader='orio_base_wallet_dispatch_reader';
+    assert.match(query('SELECT current_user;',dispatchReader,database).stderr,/not permitted to log in|authentication failed/);
+    assert.equal(query(`ALTER ROLE ${dispatchReader} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+    assert.equal(readAttempt({},dispatchReader).stdout,found.stdout);
+    assert.match(claimWallet({},dispatchReader).stderr,/permission denied/);
+    assert.match(bindWallet({},dispatchReader).stderr,/permission denied/);
+    assert.match(query('SELECT * FROM orio_gas.hosted_base_wallet_dispatch_claims;',dispatchReader,database).stderr,/permission denied/);
     const {claimedAtMs,...recovered}=JSON.parse(found.stdout);
     assert(BigInt(claimedAtMs)<BigInt(dispatch.expiresAtMs));
     assert.deepEqual(recovered,{status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef:operation,
@@ -497,6 +504,7 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       signedRequestDigest:walletDispatch.signedRequestDigest,bundlerScopeDigest:walletDispatch.bundlerScopeDigest,
       contractSetDigest:walletAdmission.contractSetDigest,firstProvider:walletAdmission.firstProvider,secondProvider:walletAdmission.secondProvider,
       nativeTransactionHash:'0x'+'6'.repeat(64),observedBlockTimestamp:walletAdmission.blockTimestamp,policyDigest:policy,
+      eventRef:'eip155:8453/tx:0x'+'6'.repeat(64)+'/log:2',finalizedBlockHash:'0x'+'8'.repeat(64),releaseApprovalSetDigest:'0x'+'9'.repeat(64),
       approvalDigest:'7'.repeat(64),expiresAtMs:String(Date.now()+60_000),
       cost:{...cost,operationId:walletOp,executionRef:walletExecution,l1DataWei:'0',otherNetworkWei:'0'}};
     const stageWalletClose=(patch:Partial<typeof closure>={},login=walletStager)=>query(
@@ -513,7 +521,9 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(stageWalletClose({cost:{...closure.cost,outcome:'REVERT'}}).stderr,/successful EntryPoint-inclusive evidence/);
     assert.match(stageWalletClose({cost:{...closure.cost,executionWei:'2001'}}).stderr,/exceed the committed authorization/);
     assert.match(stageWalletClose({expiresAtMs:String(Date.now()-1000)}).stderr,/invalid wallet gas closure deadline/i);
-    assert.match(stageWalletClose({nativeTransactionHash:accepted.nativeTransactionHash}).stderr,/hosted_close_native_receipts_pkey/);
+    assert.match(stageWalletClose({nativeTransactionHash:accepted.nativeTransactionHash}).stderr,/invalid hosted wallet gas command/i);
+    assert.match(stageWalletClose({nativeTransactionHash:accepted.nativeTransactionHash,
+      eventRef:'eip155:8453/tx:'+accepted.nativeTransactionHash+'/log:2'}).stderr,/hosted_close_native_receipts_pkey/);
     assert.equal(query(counts,owner,database).stdout.trim(),'3|3|3|11');
     assert.equal(stageWalletClose().stdout.trim(),closure.approvalDigest);
     assert.equal(stageWalletClose().stdout.trim(),closure.approvalDigest);

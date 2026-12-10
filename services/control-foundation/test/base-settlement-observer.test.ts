@@ -20,6 +20,8 @@ import { gasDigest } from '../src/gas-policy.ts';
 import type { BaseCustodyReader,HttpsBaseLedgerWriterReader } from '../src/chain-rpc.ts';
 import { circleImplementationSlot } from '../src/chain-rpc.ts';
 import {syntheticRecoveryBundle} from './fixtures/base-launch-recovery.ts';
+import {fixture as feeFixture} from './fixtures/base-final-fee.ts';
+import {userOperationEventTopic} from '../src/finalized-user-operation.ts';
 
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const hash=(n:number)=>'0x'+n.toString(16).padStart(64,'0');
@@ -262,6 +264,108 @@ test('hosted wallet dispatch binds the approved bundler and readers to the final
  const modified={...input.gateEvidence,operations:Buffer.concat([input.gateEvidence.operations,Buffer.from(' ')])};
  await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,release:{...release,gateEvidence:modified}}),
   /public launch approvals are not valid/);
+});
+
+test('stages only the signed projection from the read-only wallet dispatch lookup and two finalized Base providers',async()=>{
+ const sdk=new URL('../../../contracts/sdk/',import.meta.url);
+ const {previewRecoveredHostedWalletGas}=await import(new URL('base-wallet-dispatch-gas.mjs',sdk).href);
+ const {stageHostedWalletGasClosure,walletGasClosureApprovalBytes}=await import(new URL('base-wallet-gas-closure.mjs',sdk).href);
+ const contractSetDigest=sha(runtimeManifest),bundler={sourceId:'fixture-bundler',endpoint:'https://bundler.example/'};
+ const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,bundler);
+ const feeCoverageBytes=Buffer.from('Fixture direct Base bundler attestation');
+ const feePolicy={bundleOperationCount:1,relayer:address(99),attribution:'ENTRYPOINT_INCLUSIVE',policyDigest:'d'.repeat(64),
+  coverageDigest:sha(feeCoverageBytes)};
+ const {input,observed}=await admittedFixture(911000,hash(24),{bundlerScopeDigest,baseReaders:['first','second'],feePolicy});
+ const release={deployment:input.deployment,approvals:input.approvals,gateEvidence:input.gateEvidence,
+  trustRegistryBytes:input.launchTrustBytes,expectedTrustDigest:input.expectedLaunchTrustDigest};
+ const authority={chain:observed,release,expectedOpeningEvidenceDigest:hash(24),feeCoverageBytes};
+ const {quote,operationId,feeBasisDigest,walletActionDigest}=feeFixture('ENTRYPOINT_INCLUSIVE','0',905000);
+ const tx=hash(87),userOperationHash=hash(88),executionRef='eip155:8453:userop:'+userOperationHash.slice(2);
+ const authorizationDigest='9'.repeat(64),signedEnvelopeDigest='a'.repeat(64),signedRequestDigest='b'.repeat(64);
+ const facts={chainId:'8453',userOperationHash,sender:quote.ownerRef,blockNumber:'11',transactionId:quote.transactionId,
+  operationId,signedEnvelopeDigest,quoteDigest:quote.digest,callDigest:quote.operations[0]!.callDigest,authorizationDigest};
+ const admissionDigest=gasDigest(facts);
+ const proofBytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider:'first',secondProvider:'second',
+  operation:{nonce:'7',paymaster},report:{...facts,digest:admissionDigest,status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',
+   entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false}}));
+ const expectedProofSha256=sha(proofBytes);
+ const request={authority,bundler,reservation:{quote,authorizationDigest,feeBasisDigest,walletActionDigest},
+  recovery:{proofBytes,expectedProofSha256,fromBlock:'11',throughBlock:'12',
+   first:{sourceId:'first',endpoint:'https://first.example/'},second:{sourceId:'second',endpoint:'https://second.example/'},
+   binding:{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',reportSha256:expectedProofSha256,admissionDigest,
+    executionRef,archiveVersion:'fixture-private-version',broadcastAuthorized:false,financialExecutionEnabled:false}}};
+ const event={address:entryPoint,transactionHash:tx,blockHash:hash(12),blockNumber:'0xc',logIndex:'0x2',removed:false,
+  topics:[userOperationEventTopic,userOperationHash,addrWord(quote.ownerRef),addrWord(paymaster)],
+  data:'0x'+[7,1,700,150].map(v=>hash(v).slice(2)).join('')};
+ const prior={...event,logIndex:'0x1',topics:['0xbb47ee3e183a558b1a2ff0874b079f3fc5478b7454eacf2bfc5af2ff5878f972'],data:'0x'};
+ const fetchImplementation:typeof fetch=async(url,init)=>{
+  const {id,method,params}=JSON.parse(String(init?.body));
+  let result;
+  switch(method){
+   case 'eth_chainId': result='0x2105'; break;
+   case 'eth_getBlockByNumber': {
+    const n=params[0]==='finalized'?15:Number(BigInt(params[0]));
+    result={number:quantity(n),hash:hash(n),timestamp:quantity(900+n)};
+    break;
+   }
+   case 'eth_getLogs': result=[event]; break;
+   case 'eth_getTransactionReceipt':
+    assert.deepEqual(params,[tx]);
+    result={transactionHash:tx,blockHash:hash(12),blockNumber:'0xc',type:'0x2',status:'0x1',from:feePolicy.relayer,to:entryPoint,
+     gasUsed:'0xc8',effectiveGasPrice:'0x5',l1Fee:'0x64',logs:[prior,event]};
+    break;
+   case 'eth_getCode':
+    assert.deepEqual(params[1],{blockHash:hash(12),requireCanonical:true});
+    result=String(url).includes('second')&&badHistoricalCode?'0x61':'0x60';
+    break;
+   case 'eth_call': result=hash(20); break;
+   default: assert.fail('Unexpected wallet gas observation method');
+  }
+  return Response.json({jsonrpc:'2.0',result,id});
+ };
+ let badHistoricalCode=false;
+ const identity=(login:string)=>({db:'orio_base_ledger',login,effective:login,tls:true,primary:true});
+ const connectRead=async()=>({release(){},async query(sql:string){
+  if(sql.startsWith('SELECT current_database'))return {rows:[identity('orio_base_wallet_dispatch_reader')]};
+  if(sql.includes('read_hosted_base_wallet_dispatch'))return {rows:[{receipt:{status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef,
+   admissionDigest,signedRequestDigest,bundlerScopeDigest,claimedAtMs:'912001',expiresAtMs:'920000',submissionObserved:false,
+   retryAuthorized:false}}]};
+  assert(['BEGIN READ ONLY','ROLLBACK'].includes(sql));
+  return {rows:[]};
+ }});
+ const projection=await previewRecoveredHostedWalletGas(request,{connect:connectRead,fetchImplementation});
+ assert.equal(projection.projection.chargeUnits,'700');
+ assert.equal(projection.closureEvidence.command.nativeTransactionHash,tx);
+ assert.equal(projection.closureEvidence.command.finalizedBlockHash,hash(12));
+ const target={databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',databaseResourceId:'db-EXAMPLE1',
+  functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-stage-prod:1',codeSha256:'c'.repeat(64)};
+ const keys=generateKeyPairSync('ed25519'),trustKey=Buffer.from(keys.publicKey.export({type:'spki',format:'pem'}));
+ const now=1_800_000_000_000,body={evidenceDigest:gasDigest(projection.closureEvidence),issuedAt:now,expiresAt:now+60_000};
+ const bytes=walletGasClosureApprovalBytes(target,body),signature=sign(null,bytes,keys.privateKey);
+ const approval={...body,signature:signature.toString('base64')};
+ const approvalDigest=sha(Buffer.concat([bytes,signature]));
+ const calls:string[]=[];
+ const connectStage=async()=>({release(){calls.push('RELEASE');},async query(sql:string,parameters?:string[]){
+  calls.push(sql.split(' ',1)[0]!);
+  if(sql.startsWith('SELECT current_database'))return {rows:[identity('orio_base_wallet_gas_stager')]};
+  if(sql.includes('stage_hosted_wallet_close')){
+   assert.deepEqual(JSON.parse(parameters![0]!),{...projection.closureEvidence.command,approvalDigest,expiresAtMs:String(body.expiresAt)});
+   return {rows:[{digest:approvalDigest}]};
+  }
+  return {rows:[]};
+ }});
+ const options={target,trustKey,trustKeySha256:sha(trustKey),connectRead,connectStage,fetchImplementation,clock:()=>now};
+ assert.deepEqual(await stageHostedWalletGasClosure({...request,approval},options),
+  {status:'HOSTED_BASE_WALLET_GAS_COMMAND_STAGED',approvalDigest,ledgerPosted:false});
+ assert.deepEqual(calls,['BEGIN','SELECT','SELECT','COMMIT','RELEASE']);
+ calls.length=0;
+ await assert.rejects(stageHostedWalletGasClosure({...request,approval:{...approval,evidenceDigest:'f'.repeat(64)}},options),/signature/);
+ const wrongBody={...body,evidenceDigest:'e'.repeat(64)};
+ const wrongApproval={...wrongBody,signature:sign(null,walletGasClosureApprovalBytes(target,wrongBody),keys.privateKey).toString('base64')};
+ await assert.rejects(stageHostedWalletGasClosure({...request,approval:wrongApproval},options),/differs from the finalized projection/);
+ badHistoricalCode=true;
+ await assert.rejects(stageHostedWalletGasClosure({...request,approval},options),/runtime differs at the finalized block/);
+ assert.deepEqual(calls,[]);
 });
 
 test('production ledger installation pins a finalized historical launch and a distinct current signed scope without writing',async()=>{

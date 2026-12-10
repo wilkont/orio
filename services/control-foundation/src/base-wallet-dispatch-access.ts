@@ -16,9 +16,10 @@ export const dispatchIdentityQuery=`SELECT current_database() AS db,session_user
  coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
  NOT pg_is_in_recovery() AS primary`;
 
-export function verifyDispatchIdentity(identity: Record<string,unknown>|undefined){
+export function verifyDispatchIdentity(identity: Record<string,unknown>|undefined,
+ expectedLogin:'orio_base_wallet_dispatch_worker'|'orio_base_wallet_dispatch_reader'='orio_base_wallet_dispatch_worker'){
  if(identity?.db!=='orio_base_ledger'||identity.tls!==true||identity.primary!==true||
-    identity.login!=='orio_base_wallet_dispatch_worker'||identity.effective!==identity.login)
+    identity.login!==expectedLogin||identity.effective!==identity.login)
   throw Error('Unexpected private hosted wallet dispatch session');
 }
 
