@@ -15,6 +15,7 @@ import { recordHostedBaseTreasuryCredit,stageHostedBaseTreasuryCredit } from '..
 import type { HostedBaseTreasuryTarget } from '../src/base-gas-treasury-hosted.ts';
 import type { PoolClient } from 'pg';
 import { hostedTreasuryConnection,readHostedTreasuryTarget,readPinnedTreasuryArtifact,treasuryStageLogin,verifyHostedTreasuryDatabase } from '../src/base-gas-treasury-runtime.ts';
+import { verifyPrivateBaseLedgerDatabase } from '../src/base-ledger-private-connection.ts';
 import { ControlLedger } from '../src/ledger.ts';
 import { reconcileLocalBaseGasTreasuryOpening } from '../src/base-gas-treasury-opening.ts';
 import { classifyBaseGasLiquidity,observeLocalBaseGasLiquidity } from '../src/base-gas-treasury-liquidity.ts';
@@ -239,11 +240,16 @@ test('treasury runner requires exact pinned artifacts and the private IAM-enable
   return {DBInstances:[{...db,...changes}]};
  };
  verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup());
- assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},'710096437887')),/Unexpected Treasury AWS account/);
- assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},target.account,'orio-base-treasury-poster')),/Unexpected Treasury AWS role/);
+ verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_admission_worker',lookup({},target.account,'orio-base-wallet-admission-binder'));
+ assert.throws(()=>verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_admission_worker',lookup()),/Unexpected private ledger AWS role/);
+ verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_dispatch_worker',lookup({},target.account,'orio-base-wallet-dispatch-qualifier'));
+ assert.throws(()=>verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_dispatch_worker',
+  lookup({},target.account,'orio-base-wallet-admission-binder')),/Unexpected private ledger AWS role/);
+ assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},'710096437887')),/Unexpected private ledger AWS account/);
+ assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},target.account,'orio-base-treasury-poster')),/Unexpected private ledger AWS role/);
  for(const changes of [{PubliclyAccessible:true},{IAMDatabaseAuthenticationEnabled:false},{DbiResourceId:'db-OTHER100'}])
   assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup(changes)),/Unexpected physical/);
- assert.throws(()=>hostedTreasuryConnection(target,treasuryStageLogin,Buffer.from('untrusted'),{}),/Invalid private Treasury transport/);
+ assert.throws(()=>hostedTreasuryConnection(target,treasuryStageLogin,Buffer.from('untrusted'),{}),/Invalid private ledger transport/);
 });
 
 test('liquidity recommendations are capped and suppressed if held ETH alone explains low availability or outcomes are uncertain',()=>{

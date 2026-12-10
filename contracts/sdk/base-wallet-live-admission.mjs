@@ -1,9 +1,12 @@
+import {createHash} from 'node:crypto';
+import {S3Client} from '@aws-sdk/client-s3';
 import {Interface,keccak256,sha256} from 'ethers';
 import {HttpsReserveReader} from '../../services/control-foundation/src/chain-rpc.ts';
 import {chainHash,chainObject,chainQuantity} from '../../services/control-foundation/src/chain-evidence.ts';
 import {gasDigest} from '../../services/control-foundation/src/gas-policy.ts';
 import {verifySignedBaseWalletOperation} from './base-wallet-signed-operation.mjs';
 import {simulateReservedBaseWalletCalls} from './base-wallet-call-simulation.mjs';
+import {readExactPrivateArchiveVersion,writeExactPrivateArchiveVersion} from './base-company-bundle-archive-store.mjs';
 
 const views=new Interface([
  'function owner() view returns (address)', 'function ownerRevision() view returns (uint256)',
@@ -112,4 +115,93 @@ export async function verifyBaseWalletReadyForBundlerCheck(input,transports={}){
   revision:bound.authorization.paymasterRevision},transports.makeSimulationReader);
  const reader=transports.makeStateReader??(config=>new HttpsReserveReader(config));
  return observeBaseWalletAdmission(bound,simulation,proof,[reader(bound.first),reader(bound.second)]);
+}
+
+const archiveBucket='orio-base-wallet-admission-720232346199-useast1';
+const sha=value=>createHash('sha256').update(value).digest('hex');
+const digestPattern=/^[a-f0-9]{64}(?![\s\S])/;
+const versionPattern=/^[a-zA-Z0-9._~+/=-]{1,1024}(?![\s\S])/;
+const kmsPattern=/^arn:aws:kms:us-east-1:720232346199:key\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/;
+function archiveTarget(reference,scope){
+ if(scope?.bucket!==archiveBucket||typeof scope.encryptionKeyArn!=='string'||!kmsPattern.test(scope.encryptionKeyArn)||
+    typeof reference?.sha256!=='string'||!digestPattern.test(reference.sha256)||
+    !Number.isSafeInteger(reference.bytes)||reference.bytes<1||reference.bytes>16_384)
+  throw Error('Invalid private wallet proof archive scope');
+ return {scope:{bucket:archiveBucket,encryptionKeyArn:scope.encryptionKeyArn},key:'proof/'+reference.sha256+'.json'};
+}
+
+/** Verify the wallet state and build an archive containing no signature or executable operation. */
+export async function prepareHostedBaseWalletAdmission(input,transports={}){
+ const bound={...structuredClone({...input,clock:undefined}),clock:input.clock};
+ const {contractSetDigest,sources}=bound.quoteInput.verified.runtime;
+ const [firstProvider,secondProvider]=[bound.first.sourceId,bound.second.sourceId];
+ if(typeof contractSetDigest!=='string'||!digestPattern.test(contractSetDigest)||
+    !Array.isArray(sources)||sources.length!==2||sources[0]!==firstProvider||sources[1]!==secondProvider)
+   throw Error('Hosted wallet admission requires the release-bound Base readers');
+ const report=await verifyBaseWalletReadyForBundlerCheck(bound,transports);
+ const operation={nonce:bound.operation.nonce,paymaster:bound.operation.paymasterAndData.slice(0,42)};
+ const bytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider,secondProvider,operation,report})+'\n');
+ return {bytes,reference:{sha256:sha(bytes),bytes:bytes.length}};
+}
+
+/** Conditional, single-attempt archival. A caller must reconcile the exact object key after an ambiguous write. */
+export async function retainHostedBaseWalletAdmission(prepared,approvedScope,options={}){
+ const {bytes,reference}=structuredClone(prepared);
+ const archive=archiveTarget(reference,approvedScope);
+ if(!(bytes instanceof Uint8Array)||bytes.length!==reference.bytes||sha(bytes)!==reference.sha256)
+  throw Error('Wallet proof bytes differ from their prepared digest');
+ const client=options.client??new S3Client({region:'us-east-1',maxAttempts:1,ignoreConfiguredEndpointUrls:true});
+ try{return await writeExactPrivateArchiveVersion(client,archive.scope,archive.key,bytes,reference);}
+ finally{if(!options.client)client.destroy();}
+}
+
+/** Trusted private stager. Reads and authenticates the exact retained version
+ * before opening a scoped database connection. No bundler endpoint is used. */
+export async function bindHostedBaseWalletAdmission(reference,approvedScope,connect,options={}){
+ reference=structuredClone(reference);
+ approvedScope=structuredClone(approvedScope);
+ const archive=archiveTarget(reference,approvedScope);
+ if(typeof reference.versionId!=='string'||reference.versionId==='null'||!versionPattern.test(reference.versionId))
+  throw Error('Hosted wallet admission requires a retained proof version');
+ const storage=options.client??new S3Client({region:'us-east-1',maxAttempts:2,ignoreConfiguredEndpointUrls:true});
+ let proofFile;
+ try{proofFile=await readExactPrivateArchiveVersion(storage,archive.scope,archive.key,reference);}
+ finally{if(!options.client)storage.destroy();}
+ let envelope;
+ try{envelope=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(proofFile)));}
+ finally{proofFile.fill(0);}
+ const {schemaVersion,contractSetDigest,firstProvider,secondProvider,report}=envelope;
+ const {status,entryPointValidationVerified,bundlerAdmissionVerified,submitted,...facts}=chainObject(report);
+ const {digest,...hashedFacts}=facts;
+ if(schemaVersion!==1||status!=='BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET'||
+    [entryPointValidationVerified,bundlerAdmissionVerified,submitted].some(value=>value!==false)||
+    facts.chainId!=='8453'||typeof digest!=='string'||digest!==gasDigest(hashedFacts)||
+    contractSetDigest!==approvedScope.contractSetDigest||firstProvider!==approvedScope.firstProvider||
+    secondProvider!==approvedScope.secondProvider||firstProvider===secondProvider)
+  throw Error('Retained wallet proof differs from the approved Base deployment');
+ const reportSha256=reference.sha256,archiveVersion=reference.versionId;
+ const {transactionId,operationId,sender,quoteDigest,authorizationDigest,callDigest,permitDigest,reservationId,
+  userOperationHash,signedEnvelopeDigest,blockTimestamp,requiredPrefundWei}=facts;
+ const command={transactionId,operationId,sender,quoteDigest,authorizationDigest,callDigest,permitDigest,reservationId,
+  userOperationHash,signedEnvelopeDigest,reportSha256,admissionDigest:digest,blockTimestamp,requiredPrefundWei,
+  contractSetDigest,firstProvider,secondProvider,archiveVersion};
+ const client=await connect();
+ try{
+  await client.query('BEGIN');
+  const identity=(await client.query(`SELECT current_database() AS db,session_user AS login,current_user AS effective,
+    coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
+    NOT pg_is_in_recovery() AS primary`)).rows[0];
+  if(identity?.db!=='orio_base_ledger'||identity.tls!==true||identity.primary!==true||
+     identity.login!=='orio_base_wallet_admission_worker'||identity.effective!==identity.login)
+   throw Error('Unexpected private hosted wallet admission session');
+  const {rows}=await client.query('SELECT orio_gas.bind_hosted_base_wallet_admission($1::jsonb) AS receipt',[JSON.stringify(command)]);
+  const expected={status:'HOSTED_BASE_WALLET_BINDING_RECORDED',executionRef:'eip155:8453:userop:'+userOperationHash.slice(2),
+   admissionDigest:digest,reportSha256,archiveVersion,broadcastAuthorized:false,financialExecutionEnabled:false};
+  if(rows.length!==1||gasDigest(rows[0]?.receipt)!==gasDigest(expected))throw Error('Wallet binding receipt differs from the exact report');
+  if((await client.query('COMMIT')).command!=='COMMIT')throw Error('Hosted wallet admission commit must be reconciled');
+  return {receipt:expected};
+ }catch(error){
+  try{await client.query('ROLLBACK');}catch{/* Inspect the immutable binding if commit was ambiguous. */}
+  throw error;
+ }finally{client.release();}
 }

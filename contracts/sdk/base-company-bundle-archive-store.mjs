@@ -62,7 +62,7 @@ function authenticate(approval,trust,scope,now,mode='read'){
  return sha(Buffer.concat([signed,signature]));
 }
 
-async function readVersion(client,scope,key,reference){
+export async function readExactPrivateArchiveVersion(client,scope,key,reference){
  const signal=AbortSignal.timeout(5000);
  const result=await client.send(new GetObjectCommand({Bucket:scope.bucket,ExpectedBucketOwner:account,Key:key,
   VersionId:reference.versionId,ChecksumMode:'ENABLED'}),{abortSignal:signal});
@@ -103,9 +103,9 @@ export async function verifyVersionedCompanyBaseBundleSubmission(input,options={
  const directory=prefix+gasDigest(approval.transactionId)+'/';
  let draftBytes,archiveBytes;
  try{
-  draftBytes=await readVersion(client,scope,directory+'draft.json',approval.draft);
+  draftBytes=await readExactPrivateArchiveVersion(client,scope,directory+'draft.json',approval.draft);
   if(!live(approval,clock()))throw Error('Company archive read authorization expired');
-  archiveBytes=await readVersion(client,scope,directory+'signed.json',approval.submission);
+  archiveBytes=await readExactPrivateArchiveVersion(client,scope,directory+'signed.json',approval.submission);
   const now=clock();
   if(!live(approval,now))throw Error('Company archive read authorization expired');
   const verifiedSubmission=verifySignedCompanyBaseBundleSubmission({
@@ -121,7 +121,7 @@ export async function verifyVersionedCompanyBaseBundleSubmission(input,options={
  }
 }
 
-async function writeVersion(client,scope,key,bytes,reference){
+export async function writeExactPrivateArchiveVersion(client,scope,key,bytes,reference){
  const sha256=checksum(reference);
  const result=await client.send(new PutObjectCommand({Bucket:scope.bucket,Key:key,ExpectedBucketOwner:account,
   Body:bytes,ContentLength:reference.bytes,ContentType:'application/json',IfNoneMatch:'*',
@@ -166,7 +166,7 @@ export async function storeVersionedCompanyBaseBundleArchive(input,options={}){
     return {status:'COMPANY_ARCHIVE_WRITE_RECONCILIATION_REQUIRED',authorizationDigest,completed,uncertainObject:null,...flags};
    }
    try{
-    completed[role]=await writeVersion(client,scope,directory+name,bytes,approval[role]);
+    completed[role]=await writeExactPrivateArchiveVersion(client,scope,directory+name,bytes,approval[role]);
    }catch{
     return {status:'COMPANY_ARCHIVE_WRITE_RECONCILIATION_REQUIRED',authorizationDigest,completed,uncertainObject:role,...flags};
    }

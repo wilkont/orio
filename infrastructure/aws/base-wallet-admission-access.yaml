@@ -1,0 +1,168 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Temporary MFA access for one ORIO wallet admission or dispatch qualification phase
+Parameters:
+  Phase:
+    Type: String
+    AllowedValues: [retain, bind, dispatch]
+  ProofSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '([a-f0-9]{64})?'
+  RetainedVersionId:
+    Type: String
+    Default: ''
+    AllowedPattern: '[a-zA-Z0-9._~+/=-]{0,1024}'
+  ArchiveKeyArn:
+    Type: String
+    AllowedPattern: 'arn:aws:kms:us-east-1:720232346199:key/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+  AccessExpiresAt:
+    Type: String
+    AllowedPattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
+Rules:
+  ProofPhasesRequireADigest:
+    RuleCondition: !Not [!Equals [!Ref Phase, dispatch]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ProofSha256, '']]
+        AssertDescription: Retention and binding require the exact proof SHA-256.
+  BindRequiresARetainedVersion:
+    RuleCondition: !Equals [!Ref Phase, bind]
+    Assertions:
+      - Assert: !Not [!Contains [['', 'null'], !Ref RetainedVersionId]]
+        AssertDescription: Binding requires the verified retained S3 version ID.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+  Retain: !And [!Condition Target, !Equals [!Ref Phase, retain]]
+  Bind: !And [!Condition Target, !Equals [!Ref Phase, bind]]
+  Dispatch: !And [!Condition Target, !Equals [!Ref Phase, dispatch]]
+Resources:
+  ProofRetainer:
+    Type: AWS::IAM::Role
+    Condition: Retain
+    Properties:
+      RoleName: orio-base-wallet-proof-retainer
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::720232346199:user/orio-operator
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: 'true'
+              DateLessThan:
+                aws:CurrentTime: !Ref AccessExpiresAt
+      Policies:
+        - PolicyName: RetainOneWalletProof
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/${ProofSha256}.json'
+                Condition:
+                  StringEquals:
+                    s3:if-none-match: '*'
+                    s3:x-amz-server-side-encryption: aws:kms
+                    s3:x-amz-server-side-encryption-aws-kms-key-id: !Ref ArchiveKeyArn
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+              - Effect: Allow
+                Action: kms:GenerateDataKey
+                Resource: !Ref ArchiveKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: s3.us-east-1.amazonaws.com
+                    kms:EncryptionContext:aws:s3:arn: !Sub 'arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/${ProofSha256}.json'
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+  WalletBinder:
+    Type: AWS::IAM::Role
+    Condition: Bind
+    Properties:
+      RoleName: orio-base-wallet-admission-binder
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::720232346199:user/orio-operator
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: 'true'
+              DateLessThan:
+                aws:CurrentTime: !Ref AccessExpiresAt
+      Policies:
+        - PolicyName: ReadAndBindOneWalletProof
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObjectVersion
+                Resource: !Sub 'arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/${ProofSha256}.json'
+                Condition:
+                  StringEquals:
+                    s3:VersionId: !Ref RetainedVersionId
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref ArchiveKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: s3.us-east-1.amazonaws.com
+                    kms:EncryptionContext:aws:s3:arn: !Sub 'arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/${ProofSha256}.json'
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+              - Effect: Allow
+                Action: rds:DescribeDBInstances
+                Resource: arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod
+                Condition:
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+              - Effect: Allow
+                Action: rds-db:connect
+                Resource: arn:aws:rds-db:us-east-1:720232346199:dbuser:db-55IAG52KASAQVBJG27S3NAKUZM/orio_base_wallet_admission_worker
+                Condition:
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+  DispatchQualifier:
+    Type: AWS::IAM::Role
+    Condition: Dispatch
+    Properties:
+      RoleName: orio-base-wallet-dispatch-qualifier
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::720232346199:user/orio-operator
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: 'true'
+              DateLessThan:
+                aws:CurrentTime: !Ref AccessExpiresAt
+      Policies:
+        - PolicyName: ConnectOnlyAsWalletDispatch
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: rds:DescribeDBInstances
+                Resource: arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod
+                Condition:
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt
+              - Effect: Allow
+                Action: rds-db:connect
+                Resource: arn:aws:rds-db:us-east-1:720232346199:dbuser:db-55IAG52KASAQVBJG27S3NAKUZM/orio_base_wallet_dispatch_worker
+                Condition:
+                  DateLessThan:
+                    aws:CurrentTime: !Ref AccessExpiresAt

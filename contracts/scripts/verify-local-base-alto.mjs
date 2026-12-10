@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash,randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -10,6 +10,8 @@ import { Contract, ContractFactory, Interface, JsonRpcProvider, Wallet, ZeroHash
 import { compileContracts } from './compile.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { baseAccountAuthorizationHash } from '../sdk/base-wallet-signed-operation.mjs';
+import { observeHostedBaseWalletDispatch } from '../sdk/base-wallet-dispatch-recovery.mjs';
+import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 
 const [report, mode, version] = process.argv.slice(2);
 assert(process.argv.length <= 5 && report?.endsWith('.json') && (mode === undefined ||
@@ -125,6 +127,7 @@ try {
   const bridge = runContainer(['node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54',
     'node', '-e', 'setInterval(()=>{},60000)']);
   const chainUrl = await localRelay(bridge, 'http://fixture-chain:8545');
+  let recoveryChainUrl=chainUrl;
   await awaitChain(chainUrl);
   phase = 'deploying the fixture contracts';
   provider = new JsonRpcProvider(chainUrl, 8453, { cacheTimeout: -1, batchMaxCount: 1 });
@@ -172,6 +175,7 @@ try {
     const geth = await startGeth(dump, bridge, executor);
     provider.destroy();
     provider = new JsonRpcProvider(geth.url, 8453, { cacheTimeout: -1, batchMaxCount: 1 });
+    recoveryChainUrl=geth.url;
     privateChain = geth.privateUrl;
     entry = entry.connect(provider);
     paymaster = paymaster.connect(provider);
@@ -304,6 +308,40 @@ try {
       assert.equal(receipt.receipt.transactionHash, charge.transactionHash);
       const replay = await rpc(bundlerUrl, 'eth_sendUserOperation', signedParams);
       assert(replay.error || replay.result === userOperationHash, 'Duplicate returned a different operation hash');
+      assert.equal(await paymaster.getDeposit(), charge.remaining);
+      phase = 'recovering the synthetic wallet operation from finalized history';
+      const recoveredAt=String(BigInt(receipt.receipt.blockNumber));
+      const scanFrom=String(Math.max(1,blockBefore));
+      const fixtureMiner=utility.connect(provider);
+      provider.pollingInterval=150;
+      let finalityAdvanceBlocks=0;
+      for(;finalityAdvanceBlocks<64;finalityAdvanceBlocks++){
+        const finalized=(await rpc(recoveryChainUrl,'eth_getBlockByNumber',['finalized',false])).result;
+        if(finalized&&BigInt(finalized.number)>=BigInt(recoveredAt))break;
+        if(mode==='--isolated-submit')await settle(fixtureMiner.sendTransaction({to:utility.address,value:0n}));
+        else await provider.send('anvil_mine',[1]);
+      }
+      const facts={chainId:'8453',userOperationHash,sender:wallet,blockNumber:scanFrom};
+      const admissionDigest=gasDigest(facts);
+      const proofBytes=Buffer.from(JSON.stringify({schemaVersion:1,firstProvider:'fixture-one',secondProvider:'fixture-two',
+        operation:{nonce:String(operation.nonce),paymaster:paymasterAddress.toLowerCase()},report:{...facts,digest:admissionDigest,
+         status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false}}));
+      const expectedProofSha256=createHash('sha256').update(proofBytes).digest('hex');
+      const lookUp=await observeHostedBaseWalletDispatch({proofBytes,expectedProofSha256,fromBlock:scanFrom,throughBlock:recoveredAt,
+        first:{sourceId:'fixture-one',endpoint:'https://fixture-one.invalid/'},second:{sourceId:'fixture-two',endpoint:'https://fixture-two.invalid/'},
+        binding:{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',reportSha256:expectedProofSha256,admissionDigest,
+         executionRef:'eip155:8453:userop:'+userOperationHash.slice(2),broadcastAuthorized:false,financialExecutionEnabled:false}},
+      {fetch:async(_url,init)=>{
+        assert(['eth_chainId','eth_getBlockByNumber','eth_getLogs','eth_getTransactionReceipt'].includes(JSON.parse(init.body).method));
+        return fetch(recoveryChainUrl,init);
+      }});
+      assert.equal(lookUp.status,'FINALIZED_WALLET_DISPATCH_OBSERVED');
+      assert.equal(lookUp.receipt.transactionHash,charge.transactionHash);
+      assert.equal(lookUp.receipt.entryPointDebitWei,String(charge.actualGasCost));
+      assert.equal(lookUp.retryAuthorized,false);
+      evidence.dispatchRecovery={status:lookUp.status,blockNumber:lookUp.receipt.blockNumber,blockHash:lookUp.receipt.blockHash,
+        transactionHash:lookUp.receipt.transactionHash,entryPointDebitWei:lookUp.receipt.entryPointDebitWei,
+        bothViewsUseOneIsolatedChain:true,finalityAdvanceBlocks,retryAuthorized:false};
       assert.equal(await paymaster.getDeposit(), charge.remaining);
       Object.assign(evidence, { status: 'LOCAL_ALTO_ADMISSION_AND_CHARGE_VERIFIED', reservationSpent: true,
         localReceiptTransactionHash: charge.transactionHash, actualGasCostWei: String(charge.actualGasCost),
