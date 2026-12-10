@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {writeFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
-import {getCreateAddress,keccak256} from 'ethers';
+import {getCreateAddress,id,keccak256} from 'ethers';
 import {boundedFile,readBaseDeploymentScope} from './prepare-base-wallet-factory.mjs';
 import {chainAddress,chainObject,chainQuantity} from '../../services/control-foundation/src/chain-evidence.ts';
 import {baseNativeUsdc,circleImplementationSlot,HttpsBaseReserveCustodyReader,HttpsBaseTreasuryReader,
@@ -17,12 +17,12 @@ const requireAddress=value=>{
 };
 function readScope(input){
  const scope=readBaseDeploymentScope(input.planBytes,input.expectedPlanDigest);
- const {p,sender,nonce,expected}=scope;
+ const {p,sender,nonce,expected,firstSourceRole}=scope;
  const externals=chainObject(p.externalDependencies);
  if(p.master!==baseNativeUsdc||Object.keys(externals).length!==3)
   throw Error('Original handoff did not pin the Base external dependencies');
  const dependencies=new Map([['entry-point',p.entryPoint],['master',baseNativeUsdc],
-  ...['sequencer','pyth-source','streams-verifier'].map(role=>[role,requireAddress(externals[role])])]);
+  ...['sequencer',firstSourceRole,'streams-verifier'].map(role=>[role,requireAddress(externals[role])])]);
  const future=new Map([...expected].filter(([role])=>role!=='entry-point'));
  future.set('wallet-factory',getCreateAddress({from:sender,nonce}).toLowerCase());
  const all=[sender,...future.values(),...dependencies.values()];
@@ -32,7 +32,7 @@ function readScope(input){
 
 /** Compare the reviewed opening state against two read-only Base providers. */
 export async function verifyBaseDeploymentPreflight(input){
- const {p,sender,startingNonce,dependencies,future}=readScope(input);
+ const {p,sender,chronicle,firstSourceRole,startingNonce,dependencies,future}=readScope(input);
  const now=input.nowSeconds??Math.floor(Date.now()/1000);
  const {first,second}=input;
  const runtime=await verifyRuntimeContractEvidence({chainId:'8453',contractSetDigest:input.externalContractSetDigest},
@@ -60,6 +60,19 @@ export async function verifyBaseDeploymentPreflight(input){
    keccak256(entryCode)!==p.entryPointCodeHash)throw Error('EntryPoint runtime differs from original handoff');
   if(usdcPointer!==addressWord(implementation)||decimals!=='0x'+'6'.padStart(64,'0')||paused!==zero)
    throw Error('Native USDC implementation, precision or issuer pause differs from expected opening state');
+  if(chronicle){
+   const to=dependencies.get(firstSourceRole),params=chainObject(p.oracleParameters);
+   const [sourceCode,feedId,precision]=await Promise.all([
+    reader.request('eth_getCode',[to,pin]),reader.request('eth_call',[{to,data:id('wat()').slice(0,10)},pin]),
+    reader.request('eth_call',[{to,data:'0x313ce567'},pin]),
+   ]);
+   if(typeof sourceCode!=='string'||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(sourceCode)||
+    keccak256(sourceCode)!==params.chronicleSourceCodeHash||
+    typeof feedId!=='string'||feedId===zero||!/^0x[0-9a-f]{64}(?![\s\S])/.test(feedId)||feedId!==params.chronicleFeedId||
+    typeof params.chroniclePrecision!=='string'||!/^(0|[1-9]|1[0-8])(?![\s\S])/.test(params.chroniclePrecision)||
+    precision!=='0x'+BigInt(params.chroniclePrecision).toString(16).padStart(64,'0'))
+    throw Error('Chronicle source identity, code or precision differs from the exact handoff');
+  }
   // A zero code response is insufficient: a code-less account with nonzero nonce can also block CREATE.
   for(const address of future.values()){
    const [targetCode,targetNonce]=await Promise.all([reader.request('eth_getCode',[address,pin]),

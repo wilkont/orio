@@ -19,6 +19,7 @@ const inputs = [
   'contracts/scripts/qualification-autonomous-report.mjs', 'contracts/scripts/build-base-gas.mjs', 'contracts/src', 'contracts/sdk',
   'contracts/scripts/prepare-base-inactive-deployment.mjs', 'contracts/scripts/prepare-base-wallet-factory.mjs', 'contracts/scripts/compile.mjs',
   'contracts/scripts/verify-base-deployment-preflight.mjs',
+  'contracts/scripts/observe-base-deployment-dependencies.mjs',
   'contracts/scripts/prepare-base-deployment-authorization.mjs',
   'contracts/scripts/verify-base-deployment-fees.mjs',
   'contracts/scripts/verify-base-governance-transaction.mjs',

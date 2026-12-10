@@ -116,10 +116,12 @@ async function preflightForFixture(f,controller,a,b,currency,vault,payouts,[pyth
  return {draft,runtimeManifest,reader,preflight,pm,wallet};
 }
 
-test('inactive deployment and finalized-code-bound factory handoffs deploy at predicted addresses in a disconnected Base VM',async()=>{
+for(const marketData of ['Pyth','Chronicle'])test(`inactive ${marketData} deployment and factory handoffs verify in a disconnected Base VM`,async()=>{
  const f=await createFixture(artifacts,8453,false);
- const fixtureFile='test/ProductionFeedFixture.sol',feedId=id('disconnected Pyth feed');
- const pyth=await f.deploy(fixtureFile,'PythCoreFixture',[feedId]);
+ const chronicle=marketData==='Chronicle';
+ const fixtureFile='test/ProductionFeedFixture.sol',feedId=id(`disconnected ${marketData} feed`);
+ const priceSource=chronicle?await f.deploy(fixtureFile,'ChronicleSourceFixture',[]):await f.deploy(fixtureFile,'PythCoreFixture',[feedId]);
+ if(chronicle)ok(await f.call(priceSource,'setIdentity',[feedId,8]));
  const streams=await f.deploy(fixtureFile,'StreamsVerifierFixture',[]);
  const sequencer=await fakeFeed(f);
  const entry=await f.deploy(entrySource,'EntryPoint',[]);
@@ -129,10 +131,13 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  await f.vm.stateManager.putCode(createAddressFromString(entryPoint),await runtime(entry.address));
  const signer=new Wallet(bytesToHex(f.outsiderKey)).address.toLowerCase();
  const starting=(await f.vm.stateManager.getAccount(createAddressFromString(f.sender))).nonce;
+ const sourceCodeHash=keccak256(await runtime(priceSource.address));
  const config={schemaVersion:1,chainId:'8453',releaseDigest:'a'.repeat(64),sender:f.sender,startingNonce:String(starting),
   companyFeeRecipient:'0x'+'2'.repeat(40),entryPointCodeHash:keccak256(await runtime(entryPoint)),admissionSeconds:'60',
   governance:{delaySeconds:'5',proposers:[signer],executors:[signer]},
-  oracle:{sequencer:sequencer.address,recoverySeconds:'3600',pyth:{source:pyth.address,feedId,precision:'8',confidencePpm:'5000'},
+  oracle:{sequencer:sequencer.address,recoverySeconds:'3600',...(chronicle?
+   {chronicle:{source:priceSource.address,sourceCodeHash,feedId,precision:'8'}}:
+   {pyth:{source:priceSource.address,feedId,precision:'8',confidencePpm:'5000'}}),
    streams:{verifier:streams.address,feedId:'0x0003'+'4'.repeat(60),precision:'8'}}};
  const bytes=Buffer.from(JSON.stringify(config)),load=()=>artifacts;
  assert.throws(()=>prepareInactiveBaseDeployment(bytes,'0'.repeat(64),load),/independently supplied SHA-256/);
@@ -167,6 +172,11 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
    return quantity((await f.vm.stateManager.getAccount(createAddressFromString(target)))?.nonce??0n);
   }
   assert.equal(method,'eth_call');
+  if(chronicle&&target===priceSource.address){
+   if(params[0].data===id('wat()').slice(0,10))return drift==='chronicle-feed'?id('other source'):feedId;
+   assert.equal(params[0].data,'0x313ce567');
+   return '0x'+(drift==='chronicle-precision'?'9':'8').padStart(64,'0');
+  }
   assert.equal(target,masterAddress);
   return '0x'+(params[0].data==='0x313ce567'?'6':drift==='paused'?'1':'0').padStart(64,'0');
  }});
@@ -180,6 +190,17 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal(Object.keys(preflight.predictedVacantAddresses).length,13);
  assert.equal(preflight.authorizationVerified,false);
  assert.equal(preflight.productionProvidersQualified,false);
+ if(chronicle){
+  assert.equal(preflight.externalDependencies['chronicle-source'],priceSource.address);
+  assert.equal(plan.steps[1].contract,'ORIOChroniclePriceFeed');
+  const mixed=Buffer.from(JSON.stringify({...config,oracle:{...config.oracle,
+   pyth:{source:priceSource.address,feedId,precision:'8',confidencePpm:'5000'}}}));
+  assert.throws(()=>prepareInactiveBaseDeployment(mixed,sha(mixed),()=>assert.fail('Mixed provider configuration reached compilation')),/Invalid exact/);
+  for(const drift of ['chronicle-feed','chronicle-precision'])
+   await assert.rejects(verifyBaseDeploymentPreflight({...preInput,second:preReader('second',drift)}),/Chronicle source identity/);
+  const wrong=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,chronicleSourceCodeHash:id('wrong bytecode')}}));
+  await assert.rejects(verifyBaseDeploymentPreflight({...preInput,planBytes:wrong,expectedPlanDigest:sha(wrong)}),/Chronicle source identity/);
+ }
  const clock=()=>Number(f.time())*1000;
  const rehearsalBytes=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',originalPlanSha256:sha(planBytes),
   creations:plan.steps.map(step=>({role:step.role,initCodeHash:step.initCodeHash,gasUsed:'10000000'}))}));
@@ -331,8 +352,10 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal((await f.read(walletFactory,'paymasterCodeHash'))[0],factory.paymasterCodeHash);
  f.advance(5000);
  const now=f.time(),price=100_000_000n;
+ const updatePrice=value=>chronicle?f.call(priceSource,'setObservation',[value,now-10n,true]):
+  f.call(priceSource,'setPrice',[value,10n,-8,now-10n]);
  ok(await f.call(sequencer,'set',[0n,now-4000n]));
- ok(await f.call(pyth,'setPrice',[price,10n,-8,now-10n]));
+ ok(await updatePrice(price));
  const streamsAdapter=deployed.get('streams-source-adapter');
  const payload=AbiCoder.defaultAbiCoder().encode(['bytes32','uint32','uint32','uint192','uint192','uint32','int192','int192','int192'],
   [plan.oracleParameters.streamsFeedId,now-12n,now-11n,0n,0n,now+200n,price,price-1n,price+1n]);
@@ -346,12 +369,14 @@ test('inactive deployment and finalized-code-bound factory handoffs deploy at pr
  assert.equal(observation.masterUsd36,String(10n**36n));
  assert.equal(observation.oracleAllowsIssuanceAtCheckpoint,true);
  assert.deepEqual(observation.feeds.map(feed=>feed.ageSeconds),['10','11']);
+ assert.equal(observation.feeds[0].source,chronicle?'CHRONICLE_SCRIBE':'PYTH_CORE');
  assert.equal(observation.currentUpdateCadenceQualified,false);
- const wrongPlanBytes=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,pythFeedId:id('wrong')}}));
+ const wrongPlanBytes=Buffer.from(JSON.stringify({...plan,oracleParameters:{...plan.oracleParameters,
+  [chronicle?'chronicleFeedId':'pythFeedId']:id('wrong')}}));
  await assert.rejects(verifyBaseReserveOracle({...oracleInput,planBytes:wrongPlanBytes,expectedPlanDigest:sha(wrongPlanBytes)}),/binding changed/);
- ok(await f.call(pyth,'setPrice',[99_000_000n,10n,-8,now-10n]));
+ ok(await updatePrice(99_000_000n));
  assert.equal((await verifyBaseReserveOracle(oracleInput)).oracleAllowsIssuanceAtCheckpoint,false);
- ok(await f.call(pyth,'setPrice',[96_000_000n,10n,-8,now-10n]));
+ ok(await updatePrice(96_000_000n));
  await assert.rejects(verifyBaseReserveOracle(oracleInput),/differ by more/);
  ok(await f.call(sequencer,'set',[1n,now-4000n]));
  await assert.rejects(verifyBaseReserveOracle(oracleInput),/Sequencer unavailable/);

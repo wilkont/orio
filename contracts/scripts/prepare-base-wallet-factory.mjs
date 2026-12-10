@@ -28,13 +28,17 @@ export function readBaseDeploymentScope(planBytes,expectedPlanDigest){
   p.entryPoint!==entryPoint||!isDigest(p.releaseDigest)||chainHash(p.entryPointCodeHash)!==p.entryPointCodeHash||
   p.entryPointCodeHash===zero||!Array.isArray(steps)||steps.length!==roles.length)
   throw Error('Invalid inactive deployment scope');
+ const chronicle=steps[1]?.role==='chronicle-source-adapter';
+ const firstAdapterRole=chronicle?'chronicle-source-adapter':'pyth-source-adapter';
+ const firstSourceRole=chronicle?'chronicle-source':'pyth-source';
+ if(chronicle&&steps[1].contract!=='ORIOChroniclePriceFeed')throw Error('Invalid Chronicle creation artifact');
  const sender=chainAddress(steps[0].sender),start=steps[0].nonce;
  if(sender==='0x'+'0'.repeat(40)||typeof start!=='string'||!/^(0|[1-9][0-9]{0,19})(?![\s\S])/.test(start)||
   BigInt(start)>=(1n<<64n)-BigInt(roles.length)-1n)throw Error('Invalid factory sender nonce');
  const expected=new Map([['entry-point',entryPoint]]);
  for(const [index,step] of steps.entries()){
   const n=BigInt(start)+BigInt(index);
-  if(step.role!==roles[index]||step.chainId!=='8453'||step.sender!==sender||step.nonce!==String(n)||
+  if(step.role!==(index===1?firstAdapterRole:roles[index])||step.chainId!=='8453'||step.sender!==sender||step.nonce!==String(n)||
    step.to!==null||step.value!=='0'||step.predictedAddress!==creation(sender,n)||
    typeof step.data!=='string'||step.data.length>98_306||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(step.data)||
    keccak256(step.data)!==step.initCodeHash)throw Error('Invalid exact original creation payload');
@@ -50,7 +54,7 @@ export function readBaseDeploymentScope(planBytes,expectedPlanDigest){
  if(deferred.paymaster!==expected.get('paymaster')||deferred.requiresFinalizedPaymasterRuntimeHash!==true||
   !isDigest(deferred.creationSha256)||!isDigest(deferred.runtimeTemplateSha256))
   throw Error('Original handoff did not pin the deferred factory artifact');
- return {p,steps,sender,expected,startingNonce:BigInt(start),nonce:BigInt(start)+BigInt(roles.length)};
+ return {p,steps,sender,expected,chronicle,firstAdapterRole,firstSourceRole,startingNonce:BigInt(start),nonce:BigInt(start)+BigInt(roles.length)};
 }
 
 export function verifyDeploymentTransactionHashes(transactionHashes){

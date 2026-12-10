@@ -36,22 +36,25 @@ function readConfiguration(bytes,expectedDigest){
  const {governance:g,oracle:o}=c;
  if(!exact(g,['delaySeconds','proposers','executors'])||!natural(g.delaySeconds,max48,1n)||!roles(g.proposers)||!roles(g.executors))
   throw failure();
- if(!exact(o,['sequencer','recoverySeconds','pyth','streams'])||!address(o.sequencer)||!natural(o.recoverySeconds,max48,1n)||
-  !exact(o.pyth,['source','feedId','precision','confidencePpm'])||!address(o.pyth.source)||!hash(o.pyth.feedId)||
-  !natural(o.pyth.precision,18n)||!natural(o.pyth.confidencePpm,1_000_000n,1n)||
+ const chronicle=exact(o,['sequencer','recoverySeconds','chronicle','streams']);
+ if((!chronicle&&!exact(o,['sequencer','recoverySeconds','pyth','streams']))||!address(o.sequencer)||!natural(o.recoverySeconds,max48,1n)||
   !exact(o.streams,['verifier','feedId','precision'])||!address(o.streams.verifier)||!hash(o.streams.feedId)||
   !['0003','1003'].includes(o.streams.feedId.slice(2,6))||!['8','18'].includes(o.streams.precision))throw failure();
- const external=[c.sender,c.companyFeeRecipient,master,entryPoint,o.sequencer,o.pyth.source,o.streams.verifier];
+ const price=o[chronicle?'chronicle':'pyth'];
+ if(!exact(price,['source','feedId','precision',chronicle?'sourceCodeHash':'confidencePpm'])||
+  !address(price.source)||!hash(price.feedId)||!natural(price.precision,18n)||
+  (chronicle?!hash(price.sourceCodeHash):!natural(price.confidencePpm,1_000_000n,1n)))throw failure();
+ const external=[c.sender,c.companyFeeRecipient,master,entryPoint,o.sequencer,price.source,o.streams.verifier];
  if(new Set(external).size!==external.length||
    [...g.proposers,...g.executors].some(member=>external.includes(member)))throw failure();
- return {c,forbidden:new Set([...external,...g.proposers,...g.executors])};
+ return {c,chronicle,price,forbidden:new Set([...external,...g.proposers,...g.executors])};
 }
 
 /** Exact nonce/address and compiler handoff, not a complete or authorized transaction. */
 export function prepareInactiveBaseDeployment(bytes,expectedDigest,loadArtifacts=()=>{
  return {...compileAutonomousContracts(),...compileContracts(false,undefined,true)};
 }){
- const {c,forbidden}=readConfiguration(bytes,expectedDigest);
+ const {c,chronicle,price,forbidden}=readConfiguration(bytes,expectedDigest);
  const compiled=loadArtifacts();
  const steps=[];
  const predicted=new Set();
@@ -75,9 +78,11 @@ export function prepareInactiveBaseDeployment(bytes,expectedDigest,loadArtifacts
  };
  const {governance:g,oracle:o}=c;
  const authority=deploy('launch-authority','ORIOBaseLaunchTimelock',[g.delaySeconds,g.proposers,g.executors]);
- const pyth=deploy('pyth-source-adapter','ORIOPythCorePriceFeed',[o.pyth.source,o.pyth.feedId,o.pyth.precision,o.pyth.confidencePpm]);
+ const firstAdapter=chronicle?
+  deploy('chronicle-source-adapter','ORIOChroniclePriceFeed',[price.source,price.sourceCodeHash,price.feedId,price.precision]):
+  deploy('pyth-source-adapter','ORIOPythCorePriceFeed',[price.source,price.feedId,price.precision,price.confidencePpm]);
  const streams=deploy('streams-source-adapter','ORIOChainlinkStreamsPriceFeed',[o.streams.verifier,o.streams.feedId,o.streams.precision]);
- const first=deploy('price-feed-first','ORIOBaseSequencerPriceFeed',[pyth,o.sequencer,o.recoverySeconds]);
+ const first=deploy('price-feed-first','ORIOBaseSequencerPriceFeed',[firstAdapter,o.sequencer,o.recoverySeconds]);
  const second=deploy('price-feed-second','ORIOBaseSequencerPriceFeed',[streams,o.sequencer,o.recoverySeconds]);
  const controller=deploy('controller','ORIOBaseLaunchController',[first,second,c.companyFeeRecipient,c.admissionSeconds,authority]);
  const children=Object.fromEntries(['reserve-oracle','currency','settlement-locks','reserve-vault','withdrawal-claims']
@@ -87,8 +92,9 @@ export function prepareInactiveBaseDeployment(bytes,expectedDigest,loadArtifacts
  if(!factory?.bytecode.object||!factory?.deployedBytecode.object)throw Error('Missing pinned factory compiler output');
  return {status:'UNSIGNED_INACTIVE_BASE_DEPLOYMENT_HANDOFF',schemaVersion:1,chainId:'8453',compiler:solc.version(),
   releaseDigest:c.releaseDigest,configurationSha256:expectedDigest,master,entryPoint,entryPointCodeHash:c.entryPointCodeHash,
-  externalDependencies:{sequencer:o.sequencer,'pyth-source':o.pyth.source,'streams-verifier':o.streams.verifier},
-  oracleParameters:{pythFeedId:o.pyth.feedId,pythPrecision:o.pyth.precision,pythConfidencePpm:o.pyth.confidencePpm,
+  externalDependencies:{sequencer:o.sequencer,[chronicle?'chronicle-source':'pyth-source']:price.source,'streams-verifier':o.streams.verifier},
+  oracleParameters:{...(chronicle?{chronicleFeedId:price.feedId,chroniclePrecision:price.precision,chronicleSourceCodeHash:price.sourceCodeHash}:
+   {pythFeedId:price.feedId,pythPrecision:price.precision,pythConfidencePpm:price.confidencePpm}),
    streamsFeedId:o.streams.feedId,streamsPrecision:o.streams.precision,sequencerRecoverySeconds:o.recoverySeconds},
   governance:{authority,delaySeconds:g.delaySeconds,minimumDelayFloorSeconds:g.delaySeconds,proposers:g.proposers,
    executors:g.executors,cancellers:g.proposers},children,steps,
