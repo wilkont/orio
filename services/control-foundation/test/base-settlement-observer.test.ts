@@ -269,7 +269,8 @@ test('hosted wallet dispatch binds the approved bundler and readers to the final
 test('stages only the signed projection from the read-only wallet dispatch lookup and two finalized Base providers',async()=>{
  const sdk=new URL('../../../contracts/sdk/',import.meta.url);
  const {previewRecoveredHostedWalletGas}=await import(new URL('base-wallet-dispatch-gas.mjs',sdk).href);
- const {stageHostedWalletGasClosure,walletGasClosureApprovalBytes}=await import(new URL('base-wallet-gas-closure.mjs',sdk).href);
+ const {issueHostedWalletGasClosureApproval,stageHostedWalletGasClosure,walletGasClosureApprovalBytes}=
+  await import(new URL('base-wallet-gas-closure.mjs',sdk).href);
  const contractSetDigest=sha(runtimeManifest),bundler={sourceId:'fixture-bundler',endpoint:'https://bundler.example/'};
  const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,bundler);
  const feeCoverageBytes=Buffer.from('Fixture direct Base bundler attestation');
@@ -366,6 +367,48 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  badHistoricalCode=true;
  await assert.rejects(stageHostedWalletGasClosure({...request,approval},options),/runtime differs at the finalized block/);
  assert.deepEqual(calls,[]);
+
+ const keyArn='arn:aws:kms:us-east-1:720232346199:key/01876123-d123-4567-89ab-123456789abc';
+ const keyMetadata={KeyId:keyArn,KeySpec:'ECC_NIST_EDWARDS25519',KeyUsage:'SIGN_VERIFY',SigningAlgorithms:['ED25519_SHA_512'],
+  PublicKey:keys.publicKey.export({format:'der',type:'spki'})};
+ const kmsCalls:string[]=[];
+ let wrongPublicKey=false,wrongSignature=false;
+ const transport={async request(action:string,parameters:{KeyId:string;Message:Buffer;SigningAlgorithm:string;MessageType:string}){
+  assert.equal(parameters.KeyId,keyArn);
+  kmsCalls.push(action);
+  if(action==='GetPublicKey')return {...keyMetadata,PublicKey:wrongPublicKey?Buffer.alloc(44):keyMetadata.PublicKey};
+  assert.equal(action,'Sign');
+  assert.equal(parameters.SigningAlgorithm,'ED25519_SHA_512');
+  assert.equal(parameters.MessageType,'RAW');
+  assert.deepEqual(parameters.Message,walletGasClosureApprovalBytes(target,{...body,expiresAt:now+300_000}));
+  return {KeyId:keyArn,SigningAlgorithm:'ED25519_SHA_512',
+   Signature:wrongSignature?Buffer.alloc(64):sign(null,parameters.Message,keys.privateKey)};
+ }};
+ const issuer={...options,keyArn,transport,approvalIssuanceEnabled:true};
+ await assert.rejects(issueHostedWalletGasClosureApproval(request,{...issuer,approvalIssuanceEnabled:false}),/disabled/);
+ await assert.rejects(issueHostedWalletGasClosureApproval(request,issuer),/runtime differs at the finalized block/);
+ assert.deepEqual(kmsCalls,[]);
+ badHistoricalCode=false;
+ const issued=await issueHostedWalletGasClosureApproval(request,issuer);
+ assert.deepEqual(kmsCalls,['GetPublicKey','Sign']);
+ assert.equal(issued.approval.evidenceDigest,body.evidenceDigest);
+ assert.equal(issued.approval.expiresAt,now+300_000);
+ assert.equal(issued.ledgerPosted,false);
+ const issuedDigest=sha(Buffer.concat([walletGasClosureApprovalBytes(target,issued.approval),
+  Buffer.from(issued.approval.signature,'base64')]));
+ const stageIssued=async()=>({release(){},async query(sql:string){
+  if(sql.startsWith('SELECT current_database'))return {rows:[identity('orio_base_wallet_gas_stager')]};
+  if(sql.includes('stage_hosted_wallet_close'))return {rows:[{digest:issuedDigest}]};
+  return {rows:[]};
+ }});
+ assert.equal((await stageHostedWalletGasClosure({...request,approval:issued.approval},{...options,connectStage:stageIssued})).approvalDigest,issuedDigest);
+ wrongPublicKey=true;
+ await assert.rejects(issueHostedWalletGasClosureApproval(request,issuer),/approval unavailable/);
+ assert.deepEqual(kmsCalls.slice(2),['GetPublicKey']);
+ wrongPublicKey=false;
+ wrongSignature=true;
+ await assert.rejects(issueHostedWalletGasClosureApproval(request,issuer),/approval unavailable/);
+ assert.deepEqual(kmsCalls.slice(3),['GetPublicKey','Sign']);
 });
 
 test('production ledger installation pins a finalized historical launch and a distinct current signed scope without writing',async()=>{

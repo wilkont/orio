@@ -467,6 +467,7 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       assert.match(query('SELECT current_user;',role,database).stderr,/not permitted to log in|authentication failed/);
       assert.equal(query(`ALTER ROLE ${role} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
       for(const statement of ['SELECT * FROM orio_gas.hosted_wallet_close_evidence;',
+        'SELECT * FROM orio_gas.hosted_wallet_close_approvals;',
         'SELECT * FROM orio_gas.hosted_close_native_receipts;',
         'SELECT orio_gas.apply_bound_base_close(NULL);'])
         assert.match(query(statement,role,database).stderr,/permission denied/);
@@ -528,15 +529,33 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.equal(stageWalletClose().stdout.trim(),closure.approvalDigest);
     assert.equal(stageWalletClose().stdout.trim(),closure.approvalDigest);
     assert.match(stageWalletClose({policyDigest:'8'.repeat(64)}).stderr,/Conflicting hosted wallet gas command/);
+    assert.match(stageWalletClose({expiresAtMs:String(Number(closure.expiresAtMs)+1000)}).stderr,/Conflicting hosted wallet gas approval/);
     const closeWallet=`SELECT orio_gas.apply_hosted_wallet_close('${closure.approvalDigest}');`;
     assert.match(query(closeWallet,walletStager,database).stderr,/permission denied/);
-    const walletSettled=query(closeWallet,walletCloser,database);
+    // Simulate downtime past the first posting authorization without modifying the receipt or hold.
+    const expireWallet=query(`BEGIN;
+      ALTER TABLE orio_gas.hosted_wallet_close_approvals DISABLE TRIGGER immutable_wallet_close_approval;
+      UPDATE orio_gas.hosted_wallet_close_approvals SET expires_at=clock_timestamp()-interval '1 second'
+        WHERE approval_digest='${closure.approvalDigest}';
+      ALTER TABLE orio_gas.hosted_wallet_close_approvals ENABLE TRIGGER immutable_wallet_close_approval;
+      COMMIT;`,owner,database);
+    assert.equal(expireWallet.status,0,expireWallet.stderr);
+    assert.match(query(closeWallet,walletCloser,database).stderr,/approval expired before posting/);
+    assert.equal(query(counts,owner,database).stdout.trim(),'3|3|3|11');
+    const renewal={approvalDigest:'a'.repeat(63)+'8',expiresAtMs:String(Date.now()+60_000)};
+    assert.match(stageWalletClose({...renewal,finalizedBlockHash:'0x'+'b'.repeat(64)}).stderr,/Conflicting hosted wallet gas command/);
+    assert.equal(stageWalletClose(renewal).stdout.trim(),renewal.approvalDigest);
+    const closeRenewed=`SELECT orio_gas.apply_hosted_wallet_close('${renewal.approvalDigest}');`;
+    const walletSettled=query(closeRenewed,walletCloser,database);
     assert.equal(walletSettled.status,0,walletSettled.stderr);
     const refund=String(BigInt(walletQuote.maximumPaymentUnits)-1000n);
     const treasuryRelease=BigInt(walletQuote.maximumNetworkWei)-1000n;
     assert.deepEqual(JSON.parse(walletSettled.stdout),{status:'SETTLED',actualNetworkWei:'1000',chargeUnits:'1000',
       refundUnits:refund,remainderNumerator:'0',remainderDenominator:'1',reasons:[]});
     assert.equal(query(closeWallet,walletCloser,database).stdout,walletSettled.stdout);
+    assert.equal(query(closeRenewed,walletCloser,database).stdout,walletSettled.stdout);
+    assert.equal(query(`SELECT (SELECT count(*) FROM orio_gas.hosted_wallet_close_approvals),
+      (SELECT count(*) FROM orio_gas.hosted_wallet_close_evidence);`,owner,database).stdout.trim(),'2|1');
     assert.equal(query(counts,owner,database).stdout.trim(),'4|4|3|13');
     assert.equal(units(companyRelayer),'241');
     assert.equal(units(walletAccounts.ethHeld),'0');

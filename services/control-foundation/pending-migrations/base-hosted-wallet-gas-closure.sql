@@ -23,6 +23,16 @@ CREATE TRIGGER immutable_wallet_close BEFORE UPDATE OR DELETE ON orio_gas.hosted
  FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER immutable_wallet_close_truncate BEFORE TRUNCATE ON orio_gas.hosted_wallet_close_evidence
  FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TABLE orio_gas.hosted_wallet_close_approvals(
+ approval_digest text PRIMARY KEY CHECK(approval_digest ~ '^[a-f0-9]{64}$'),
+ command_digest text NOT NULL REFERENCES orio_gas.hosted_wallet_close_evidence(approval_digest),
+ expires_at timestamptz NOT NULL CHECK(isfinite(expires_at))
+);
+REVOKE ALL ON orio_gas.hosted_wallet_close_approvals FROM PUBLIC;
+CREATE TRIGGER immutable_wallet_close_approval BEFORE UPDATE OR DELETE ON orio_gas.hosted_wallet_close_approvals
+ FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
+CREATE TRIGGER immutable_wallet_close_approvals_truncate BEFORE TRUNCATE ON orio_gas.hosted_wallet_close_approvals
+ FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 
 -- A native receipt is exclusive to one route. A unique index arbitrates even
 -- when two authorized stagers use different reservations or snapshots.
@@ -57,7 +67,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET lock_timeout='2
 DECLARE
  tx text; op text; q jsonb; cost jsonb; deadline timestamptz; observed_ms numeric;
  execution numeric; payment numeric;
- prior_digest text; prior_command jsonb;
+ command_digest text; command jsonb; prior_command jsonb; prior_approval orio_gas.hosted_wallet_close_approvals;
 BEGIN
  IF session_user<>'orio_base_wallet_gas_stager' OR jsonb_typeof(p) IS DISTINCT FROM 'object'
     OR octet_length(p::text)>8192 OR NOT (p ?& array['transactionId','quoteDigest','signedEnvelopeDigest',
@@ -123,35 +133,54 @@ BEGIN
      AND e.first_provider=p->>'firstProvider' AND e.second_provider=p->>'secondProvider'
  ) THEN RAISE EXCEPTION 'Wallet gas closure differs from the installed Base deployment'; END IF;
 
- SELECT c.approval_digest,e.command INTO prior_digest,prior_command
+ command:=p-'approvalDigest'-'expiresAtMs';
+ SELECT c.approval_digest,e.command INTO command_digest,prior_command
  FROM orio_gas.base_close_commands c LEFT JOIN orio_gas.hosted_wallet_close_evidence e USING(approval_digest)
  WHERE c.transaction_id=tx;
  IF FOUND THEN
-   IF prior_command IS DISTINCT FROM p THEN RAISE EXCEPTION 'Conflicting hosted wallet gas command'; END IF;
-   RETURN prior_digest;
+   IF prior_command IS DISTINCT FROM command THEN RAISE EXCEPTION 'Conflicting hosted wallet gas command'; END IF;
+   -- Reuse the immutable receipt claim. Renew only the deadline for the same evidence.
+   SELECT * INTO prior_approval FROM orio_gas.hosted_wallet_close_approvals WHERE approval_digest=p->>'approvalDigest';
+   IF FOUND THEN
+     IF (prior_approval.command_digest,prior_approval.expires_at) IS DISTINCT FROM (command_digest,deadline)
+     THEN RAISE EXCEPTION 'Conflicting hosted wallet gas approval'; END IF;
+     RETURN prior_approval.approval_digest;
+   END IF;
  END IF;
  IF deadline<=clock_timestamp() OR deadline>clock_timestamp()+interval '15 minutes'
  THEN RAISE EXCEPTION 'Invalid wallet gas closure deadline'; END IF;
- execution:=(cost->>'executionWei')::numeric;
- payment:=div(execution*(q#>>'{rate,unitsNumerator}')::numeric,(q#>>'{rate,weiDenominator}')::numeric);
- IF NOT coalesce(execution<=(q->>'maximumNetworkWei')::numeric
-   AND execution<=(q#>>'{operations,0,executionGasLimit}')::numeric*(q#>>'{operations,0,maxFeePerGasWei}')::numeric
-   AND payment BETWEEN 1 AND (q->>'maximumPaymentUnits')::numeric,false)
- THEN RAISE EXCEPTION 'Wallet gas fees exceed the committed authorization or require review'; END IF;
- INSERT INTO orio_gas.base_close_commands VALUES('orio_base_wallet_gas_worker',tx,p->>'quoteDigest',
-   p->>'signedEnvelopeDigest',p->>'policyDigest',cost,deadline,p->>'approvalDigest');
- INSERT INTO orio_gas.hosted_wallet_close_evidence VALUES(p->>'approvalDigest',p->>'nativeTransactionHash',p);
+ IF command_digest IS NULL THEN
+   execution:=(cost->>'executionWei')::numeric;
+   payment:=div(execution*(q#>>'{rate,unitsNumerator}')::numeric,(q#>>'{rate,weiDenominator}')::numeric);
+   IF NOT coalesce(execution<=(q->>'maximumNetworkWei')::numeric
+     AND execution<=(q#>>'{operations,0,executionGasLimit}')::numeric*(q#>>'{operations,0,maxFeePerGasWei}')::numeric
+     AND payment BETWEEN 1 AND (q->>'maximumPaymentUnits')::numeric,false)
+   THEN RAISE EXCEPTION 'Wallet gas fees exceed the committed authorization or require review'; END IF;
+   command_digest:=p->>'approvalDigest';
+   -- The wallet wrapper alone checks the finite, per-approval posting deadline.
+   INSERT INTO orio_gas.base_close_commands VALUES('orio_base_wallet_gas_worker',tx,p->>'quoteDigest',
+     p->>'signedEnvelopeDigest',p->>'policyDigest',cost,'infinity',command_digest);
+   INSERT INTO orio_gas.hosted_wallet_close_evidence VALUES(command_digest,p->>'nativeTransactionHash',command);
+ END IF;
+ INSERT INTO orio_gas.hosted_wallet_close_approvals VALUES(p->>'approvalDigest',command_digest,deadline);
  RETURN p->>'approvalDigest';
 END $$;
 REVOKE ALL ON FUNCTION orio_gas.stage_hosted_wallet_close(jsonb) FROM PUBLIC;
 
 CREATE FUNCTION orio_gas.apply_hosted_wallet_close(p_approval_digest text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET lock_timeout='2s' AS $$
+DECLARE approval orio_gas.hosted_wallet_close_approvals; tx text;
 BEGIN
- IF session_user<>'orio_base_wallet_gas_worker' OR NOT EXISTS(
-   SELECT FROM orio_gas.hosted_wallet_close_evidence WHERE approval_digest=p_approval_digest
- ) THEN RAISE EXCEPTION 'No matching hosted wallet gas command'; END IF;
- RETURN orio_gas.apply_bound_base_close(p_approval_digest);
+ IF session_user<>'orio_base_wallet_gas_worker' THEN RAISE EXCEPTION 'No matching hosted wallet gas command'; END IF;
+ SELECT * INTO approval FROM orio_gas.hosted_wallet_close_approvals WHERE approval_digest=p_approval_digest;
+ IF NOT FOUND THEN RAISE EXCEPTION 'No matching hosted wallet gas command'; END IF;
+ SELECT c.transaction_id INTO STRICT tx
+ FROM orio_gas.base_close_commands c JOIN orio_gas.reservations r USING(transaction_id)
+ WHERE c.approval_digest=approval.command_digest AND c.login_role=session_user FOR UPDATE OF r;
+ IF approval.expires_at<=clock_timestamp()
+    AND NOT EXISTS(SELECT FROM orio_gas.closures WHERE transaction_id=tx)
+ THEN RAISE EXCEPTION 'Wallet gas approval expired before posting'; END IF;
+ RETURN orio_gas.apply_bound_base_close(approval.command_digest);
 END $$;
 REVOKE ALL ON FUNCTION orio_gas.apply_hosted_wallet_close(text) FROM PUBLIC;
 
@@ -161,4 +190,14 @@ GRANT CONNECT ON DATABASE orio_base_ledger TO orio_base_wallet_gas_stager,orio_b
 GRANT USAGE ON SCHEMA orio_gas TO orio_base_wallet_gas_stager,orio_base_wallet_gas_worker;
 GRANT EXECUTE ON FUNCTION orio_gas.stage_hosted_wallet_close(jsonb) TO orio_base_wallet_gas_stager;
 GRANT EXECUTE ON FUNCTION orio_gas.apply_hosted_wallet_close(text) TO orio_base_wallet_gas_worker;
+DO $$ BEGIN
+ IF has_function_privilege('orio_base_wallet_gas_worker','orio_gas.apply_bound_base_close(text)','EXECUTE')
+    OR has_function_privilege('orio_base_wallet_gas_stager','orio_gas.apply_bound_base_close(text)','EXECUTE')
+    OR has_function_privilege('orio_base_wallet_gas_stager','orio_gas.apply_hosted_wallet_close(text)','EXECUTE')
+    OR has_function_privilege('orio_base_wallet_gas_worker','orio_gas.stage_hosted_wallet_close(jsonb)','EXECUTE')
+    OR EXISTS(SELECT FROM unnest(ARRAY['orio_base_wallet_gas_stager','orio_base_wallet_gas_worker']) role_name
+      WHERE has_table_privilege(role_name,'orio_gas.hosted_wallet_close_approvals','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+         OR has_table_privilege(role_name,'orio_gas.base_close_commands','SELECT,INSERT,UPDATE,DELETE,TRUNCATE'))
+ THEN RAISE EXCEPTION 'Hosted wallet gas access exceeds the bound closure'; END IF;
+END $$;
 COMMIT;
