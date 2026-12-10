@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Dedicated symmetric key for the private wallet admission proof archive.
+Parameters:
+  AccessPhase:
+    Type: String
+    Default: paused
+    AllowedValues: [paused, readback, settlement]
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+  ArchiveAccess: !Not [!Equals [!Ref AccessPhase, paused]]
+  SettlementAccess: !Equals [!Ref AccessPhase, settlement]
+Resources:
+  ArchiveKey:
+    Type: AWS::KMS::Key
+    Condition: Target
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Encrypt ORIO proof archive objects through regional S3
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      Enabled: true
+      EnableKeyRotation: true
+      MultiRegion: false
+      BypassPolicyLockoutSafetyCheck: false
+      PendingWindowInDays: 30
+      Tags:
+        - {Key: Project, Value: ORIO-SPC-3}
+        - {Key: Purpose, Value: base-wallet-admission-archive}
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountOwnerAdministration
+            Effect: Allow
+            Principal: {AWS: 'arn:aws:iam::720232346199:root'}
+            Action: [kms:DescribeKey, kms:GetKeyPolicy, kms:PutKeyPolicy, kms:ListResourceTags,
+                     kms:TagResource, kms:UntagResource, kms:CreateAlias, kms:UpdateAlias, kms:DeleteAlias,
+                     kms:DisableKey, kms:EnableKey, kms:GetKeyRotationStatus, kms:EnableKeyRotation, kms:ListGrants]
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: arn:aws:iam::720232346199:root
+          - Sid: DenyDelegationAndDirectEncryption
+            Effect: Deny
+            Principal: '*'
+            Action: [kms:CreateGrant, kms:Encrypt, 'kms:ReEncrypt*', kms:GenerateDataKeyWithoutPlaintext]
+            Resource: '*'
+          - Sid: DenyUseOutsideRegionalS3
+            Effect: Deny
+            Principal: '*'
+            Action: [kms:Decrypt, kms:GenerateDataKey]
+            Resource: '*'
+            Condition:
+              StringNotEqualsIfExists:
+                kms:ViaService: s3.us-east-1.amazonaws.com
+          - !If
+            - ArchiveAccess
+            - Sid: AllowProofRetainerToWriteThroughS3
+              Effect: Allow
+              Principal: {AWS: 'arn:aws:iam::720232346199:root'}
+              Action: kms:GenerateDataKey
+              Resource: '*'
+              Condition:
+                ArnEquals:
+                  aws:PrincipalArn: arn:aws:iam::720232346199:role/orio-base-wallet-proof-retainer
+                StringEquals:
+                  kms:ViaService: s3.us-east-1.amazonaws.com
+                StringLike:
+                  kms:EncryptionContext:aws:s3:arn: !If
+                    - SettlementAccess
+                    - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+                    - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json
+            - Sid: DenyAllArchiveUseWhilePaused
+              Effect: Deny
+              Principal: '*'
+              Action: [kms:Decrypt, kms:GenerateDataKey]
+              Resource: '*'
+          - !If
+            - ArchiveAccess
+            - Sid: AllowPrivateRuntimeToReadThroughS3
+              Effect: Allow
+              Principal: {AWS: 'arn:aws:iam::720232346199:root'}
+              Action: [kms:Decrypt, kms:GenerateDataKey]
+              Resource: '*'
+              Condition:
+                ArnEquals:
+                  aws:PrincipalArn:
+                    - arn:aws:iam::720232346199:role/orio-base-wallet-gas-approval-prod-runtime
+                    - arn:aws:iam::720232346199:role/orio-base-wallet-gas-stage-prod-runtime
+                StringEquals:
+                  kms:ViaService: s3.us-east-1.amazonaws.com
+                StringLike:
+                  kms:EncryptionContext:aws:s3:arn: !If
+                    - SettlementAccess
+                    - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+                    - arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json
+            - !Ref AWS::NoValue
+          - !If
+            - SettlementAccess
+            - Sid: AllowVersionScopedBinderToReadChecksumsThroughS3
+              Effect: Allow
+              Principal: {AWS: 'arn:aws:iam::720232346199:root'}
+              Action: [kms:Decrypt, kms:GenerateDataKey]
+              Resource: '*'
+              Condition:
+                ArnEquals:
+                  aws:PrincipalArn: arn:aws:iam::720232346199:role/orio-base-wallet-admission-binder
+                StringEquals:
+                  kms:ViaService: s3.us-east-1.amazonaws.com
+                StringLike:
+                  kms:EncryptionContext:aws:s3:arn: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+            - !Ref AWS::NoValue
+  ArchiveAlias:
+    Type: AWS::KMS::Alias
+    Condition: Target
+    Properties:
+      AliasName: alias/orio-spc-3/base-wallet-admission-archive
+      TargetKeyId: !Ref ArchiveKey
+Outputs:
+  ArchiveKeyArn:
+    Condition: Target
+    Value: !GetAtt ArchiveKey.Arn

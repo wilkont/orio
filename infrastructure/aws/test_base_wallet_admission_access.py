@@ -13,7 +13,8 @@ class WalletAdmissionAccessTests(unittest.TestCase):
         cutoff = {"aws:CurrentTime": {"Ref": "AccessExpiresAt"}}
         for logical_name, phase, actions in (
             ("ProofRetainer", "Retain", {"s3:PutObject", "kms:GenerateDataKey"}),
-            ("WalletBinder", "Bind", {"s3:GetObjectVersion", "kms:Decrypt", "rds:DescribeDBInstances", "rds-db:connect"}),
+            ("WalletBinder", "Bind", {"s3:GetObjectVersion", "kms:Decrypt", "kms:GenerateDataKey",
+                                    "rds:DescribeDBInstances", "rds-db:connect"}),
             ("DispatchQualifier", "Dispatch", {"rds:DescribeDBInstances", "rds-db:connect"}),
         ):
             with self.subTest(phase=phase):
@@ -24,12 +25,15 @@ class WalletAdmissionAccessTests(unittest.TestCase):
                 self.assertEqual(set(properties), {"RoleName", "MaxSessionDuration", "AssumeRolePolicyDocument", "Policies"})
                 self.assertEqual(properties["MaxSessionDuration"], 3600)
                 trust, = properties["AssumeRolePolicyDocument"]["Statement"]
-                self.assertEqual(trust, {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::720232346199:user/orio-operator"},
+                self.assertEqual(trust, {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::720232346199:user/orio/orio-operator"},
                     "Action": "sts:AssumeRole", "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}, "DateLessThan": cutoff}})
                 policy, = properties["Policies"]
                 statements = policy["PolicyDocument"]["Statement"]
-                grants = {statement["Action"]: statement for statement in statements}
-                self.assertEqual(len(statements), len(actions))
+                granted_pairs = [(action, statement) for statement in statements
+                                 for action in (statement["Action"] if isinstance(statement["Action"], list)
+                                                else [statement["Action"]])]
+                grants = dict(granted_pairs)
+                self.assertEqual(len(granted_pairs), len(actions))
                 self.assertEqual(set(grants), actions)
                 for grant in grants.values():
                     self.assertEqual(grant["Effect"], "Allow")
@@ -47,6 +51,8 @@ class WalletAdmissionAccessTests(unittest.TestCase):
                 self.assertEqual(grants[kms_action]["Resource"], {"Ref": "ArchiveKeyArn"})
                 self.assertEqual(grants[kms_action]["Condition"]["StringEquals"], {
                     "kms:ViaService": "s3.us-east-1.amazonaws.com", "kms:EncryptionContext:aws:s3:arn": proof})
+                if phase == "Bind":
+                    self.assertEqual(grants["kms:GenerateDataKey"], grants[kms_action])
                 if phase == "Retain":
                     self.assertEqual(grants[s3_action]["Condition"]["StringEquals"]["s3:if-none-match"], "*")
                 else:
