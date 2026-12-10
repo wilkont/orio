@@ -9,6 +9,7 @@ import { prepareBaseLedgerAccess } from '../scripts/prepare-base-ledger-access.t
 import { prepareHostedBaseGasClosure } from '../scripts/prepare-hosted-base-gas-closure.ts';
 import { prepareHostedBaseTreasuryCredit } from '../scripts/prepare-hosted-base-treasury-credit.ts';
 import { hostedTreasuryPrivilegesSql,probeHostedBaseTreasuryPrivileges } from '../src/base-gas-treasury-hosted.ts';
+import { dispatchGrantsQuery,dispatchIdentityQuery,inspectHostedBaseWalletDispatchSession } from '../src/base-wallet-dispatch-access.ts';
 import { hostedGasOpeningJournalSql } from '../src/base-ledger-opening.ts';
 import type { PoolClient } from 'pg';
 import { hostedGasStager } from '../src/base-gas-hosted-admission.ts';
@@ -306,6 +307,22 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(claimWallet().stderr,/attempt already consumed/);
     assert.match(claimWallet({signedRequestDigest:'f'.repeat(64)}).stderr,/attempt already consumed/);
     assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;',owner,database).stdout.trim(),'1');
+    const inspectDispatch=()=>inspectHostedBaseWalletDispatchSession(async()=>({
+      query:(async(sql:string)=>{
+        if(sql===dispatchGrantsQuery||sql===dispatchIdentityQuery){
+          const result=query(`BEGIN READ ONLY; SELECT row_to_json(a) FROM (${sql}) a; ROLLBACK;`,dispatcher,database);
+          assert.equal(result.status,0,result.stderr);
+          return {rows:[JSON.parse(result.stdout.trim())]};
+        }
+        assert(['BEGIN READ ONLY','ROLLBACK'].includes(sql));
+        return {command:sql,rows:[]};
+      }) as PoolClient['query'],
+      release(){},
+    }));
+    assert.equal((await inspectDispatch()).claimExecuted,false);
+    assert.equal(query(`GRANT SELECT (operation_id) ON orio_gas.hosted_base_wallet_dispatch_claims TO ${dispatcher};`,owner,database).status,0);
+    await assert.rejects(inspectDispatch(),/unexpected permissions/);
+    assert.equal(query(`REVOKE SELECT (operation_id) ON orio_gas.hosted_base_wallet_dispatch_claims FROM ${dispatcher};`,owner,database).status,0);
     const close=`SELECT orio_gas.apply_hosted_company_close('${approval}');`;
     assert.match(query(close,gasWorker,database).stderr,/No current bound Base gas command/);
     const accepted={transactionId:tx,quoteDigest:quote.digest,signedPayloadDigest:signed,policyDigest:policy,cost,

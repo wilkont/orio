@@ -242,6 +242,9 @@ test('treasury runner requires exact pinned artifacts and the private IAM-enable
  verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup());
  verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_admission_worker',lookup({},target.account,'orio-base-wallet-admission-binder'));
  assert.throws(()=>verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_admission_worker',lookup()),/Unexpected private ledger AWS role/);
+ verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_dispatch_worker',lookup({},target.account,'orio-base-wallet-dispatch-qualifier'));
+ assert.throws(()=>verifyPrivateBaseLedgerDatabase(target,'orio_base_wallet_dispatch_worker',
+  lookup({},target.account,'orio-base-wallet-admission-binder')),/Unexpected private ledger AWS role/);
  assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},'710096437887')),/Unexpected private ledger AWS account/);
  assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},target.account,'orio-base-treasury-poster')),/Unexpected private ledger AWS role/);
  for(const changes of [{PubliclyAccessible:true},{IAMDatabaseAuthenticationEnabled:false},{DbiResourceId:'db-OTHER100'}])

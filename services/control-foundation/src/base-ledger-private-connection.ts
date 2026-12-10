@@ -9,6 +9,7 @@ const roleByLogin={
  orio_base_treasury_stage_worker:'orio-base-treasury-stager',
  orio_base_treasury_credit_worker:'orio-base-treasury-poster',
  orio_base_wallet_admission_worker:'orio-base-wallet-admission-binder',
+ orio_base_wallet_dispatch_worker:'orio-base-wallet-dispatch-qualifier',
 } as const;
 type Login=keyof typeof roleByLogin;
 type Target={databaseHost:string;databaseResourceId:string};

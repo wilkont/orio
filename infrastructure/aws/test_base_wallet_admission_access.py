@@ -8,12 +8,13 @@ class WalletAdmissionAccessTests(unittest.TestCase):
     def test_exact_role_separation_and_expiry(self):
         template, errors = decode(str(Path(__file__).with_name("base-wallet-admission-access.yaml")))
         self.assertFalse(errors)
-        self.assertEqual(set(template["Resources"]), {"ProofRetainer", "WalletBinder"})
+        self.assertEqual(set(template["Resources"]), {"ProofRetainer", "WalletBinder", "DispatchQualifier"})
         proof = {"Fn::Sub": "arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/${ProofSha256}.json"}
         cutoff = {"aws:CurrentTime": {"Ref": "AccessExpiresAt"}}
         for logical_name, phase, actions in (
             ("ProofRetainer", "Retain", {"s3:PutObject", "kms:GenerateDataKey"}),
             ("WalletBinder", "Bind", {"s3:GetObjectVersion", "kms:Decrypt", "rds:DescribeDBInstances", "rds-db:connect"}),
+            ("DispatchQualifier", "Dispatch", {"rds:DescribeDBInstances", "rds-db:connect"}),
         ):
             with self.subTest(phase=phase):
                 role = template["Resources"][logical_name]
@@ -33,6 +34,13 @@ class WalletAdmissionAccessTests(unittest.TestCase):
                 for grant in grants.values():
                     self.assertEqual(grant["Effect"], "Allow")
                     self.assertEqual(grant["Condition"]["DateLessThan"], cutoff)
+                if phase == "Dispatch":
+                    self.assertEqual(properties["RoleName"], "orio-base-wallet-dispatch-qualifier")
+                    self.assertEqual(grants["rds:DescribeDBInstances"]["Resource"],
+                                     "arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod")
+                    self.assertEqual(grants["rds-db:connect"]["Resource"],
+                                     "arn:aws:rds-db:us-east-1:720232346199:dbuser:db-55IAG52KASAQVBJG27S3NAKUZM/orio_base_wallet_dispatch_worker")
+                    continue
                 s3_action, kms_action = (("s3:PutObject", "kms:GenerateDataKey") if phase == "Retain"
                                          else ("s3:GetObjectVersion", "kms:Decrypt"))
                 self.assertEqual(grants[s3_action]["Resource"], proof)

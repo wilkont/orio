@@ -1,10 +1,10 @@
+import { dispatchIdentityQuery,verifyDispatchIdentity } from '../../services/control-foundation/src/base-wallet-dispatch-access.ts';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 import { baseWalletEntryPoint } from '../../services/control-foundation/src/chain-rpc.ts';
 import { verifySignedBaseWalletOperation } from './base-wallet-signed-operation.mjs';
 import { baseBundlerWalletFields,verifyBaseWalletBundlerEstimate } from './base-wallet-bundler-estimate.mjs';
 
 const sha=/^[a-f0-9]{64}(?![\s\S])/;
-
 /** Prepare only the digests of the exact dispatch request and target.
  * The caller supplies its independently verified deployment and retained binding. */
 export async function prepareHostedBaseWalletDispatch(input,bindingInput,archiveInput,bundlerInput,expectedScopeDigest,transports={}){
@@ -43,12 +43,8 @@ export async function consumeHostedBaseWalletDispatchAttempt(prepared,connect){
  const client=await connect();
  try{
   await client.query('BEGIN');
-  const {rows:[identity]}=await client.query(`SELECT current_database() AS db,session_user AS login,current_user AS effective,
-    coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
-    NOT pg_is_in_recovery() AS primary`);
-  if(identity?.db!=='orio_base_ledger'||identity.tls!==true||identity.primary!==true||
-     identity.login!=='orio_base_wallet_dispatch_worker'||identity.effective!==identity.login)
-   throw Error('Unexpected private hosted wallet dispatch session');
+  const {rows:[identity]}=await client.query(dispatchIdentityQuery);
+  verifyDispatchIdentity(identity);
   const {rows}=await client.query('SELECT orio_gas.claim_hosted_base_wallet_dispatch($1::jsonb) AS receipt',[JSON.stringify(claim)]);
   const {executionRef,signedRequestDigest,bundlerScopeDigest,expiresAtMs}=claim;
   const expected={status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef,signedRequestDigest,

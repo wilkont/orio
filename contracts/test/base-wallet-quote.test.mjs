@@ -14,7 +14,8 @@ import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { bindHostedBaseWalletAdmission,prepareHostedBaseWalletAdmission,retainHostedBaseWalletAdmission,
  verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
-import { consumeHostedBaseWalletDispatchAttempt,prepareHostedBaseWalletDispatch } from '../sdk/base-wallet-dispatch-preparation.mjs';
+import { consumeHostedBaseWalletDispatchAttempt,prepareHostedBaseWalletDispatch }
+ from '../sdk/base-wallet-dispatch-preparation.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
@@ -24,7 +25,27 @@ import { companyBundleSigningApprovalBytes } from '../../services/control-founda
 import { fixtureKeyArn,kmsFixtureClient } from './helpers/kms-signing-fixture.mjs';
 import { companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
  verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
+import { inspectHostedBaseWalletDispatchSession } from '../../services/control-foundation/src/base-wallet-dispatch-access.ts';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
+
+test('dispatch access inspection uses a read-only transaction and rejects excess privileges',async()=>{
+ const role='orio_base_wallet_dispatch_worker';
+ const calls=[];
+ const connect=(change={})=>async()=>({async query(sql){
+  calls.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:role,effective:role,tls:true,primary:true}]};
+  if(sql.startsWith('SELECT'))return {rows:[{claim:true,bind:false,create_schema_objects:false,elevated:false,direct_table_access:false,...change}]};
+  return {command:sql};
+ },release(){calls.push('release');}});
+ assert.deepEqual(await inspectHostedBaseWalletDispatchSession(connect()),{status:'HOSTED_BASE_WALLET_DISPATCH_ACCESS_VERIFIED',
+  claimExecuted:false,submitted:false,financialExecutionEnabled:false});
+ assert.equal(calls[0],'BEGIN READ ONLY');
+ assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
+ for(const change of [{claim:false},{bind:true},{direct_table_access:true},{create_schema_objects:true},{elevated:true}]){
+  await assert.rejects(inspectHostedBaseWalletDispatchSession(connect(change)),/unexpected permissions/);
+  assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
+ }
+});
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
