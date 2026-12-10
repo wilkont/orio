@@ -5,7 +5,10 @@ import { hostedGasCloserScope } from '../src/base-gas-close-runtime.ts';
 
 /** Prepare an offline review copy. The installer never connects to a database. */
 export async function prepareHostedBaseGasClosure(){
-  const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
+  const [source,hosted]=await Promise.all([
+    readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8'),
+    readFile(new URL('../pending-migrations/base-hosted-gas-closure.sql',import.meta.url),'utf8'),
+  ]);
   const start='CREATE TABLE orio_gas.base_close_commands(';
   const first=source.indexOf(start);
   const end=source.lastIndexOf('COMMIT;');
@@ -34,14 +37,18 @@ DO $$ BEGIN
  THEN RAISE EXCEPTION 'Hosted Base gas installation requires a paused unopened ledger'; END IF;
 END $$;
 CREATE ROLE orio_base_gas_closer NOLOGIN;
-${shared}CREATE ROLE ${user} NOLOGIN IN ROLE rds_iam, orio_base_gas_closer;
+${shared}${hosted.replaceAll('\r\n','\n')}
+CREATE ROLE ${user} NOLOGIN IN ROLE rds_iam, orio_base_gas_closer;
 GRANT CONNECT ON DATABASE ${database} TO ${user};
 DO $$ BEGIN
  IF has_table_privilege('${user}','orio_gas.base_close_commands','SELECT,INSERT,UPDATE,DELETE')
     OR has_table_privilege('${user}','orio_gas.costs','SELECT,INSERT,UPDATE,DELETE')
+    OR has_table_privilege('${user}','orio_gas.hosted_company_close_evidence','SELECT,INSERT,UPDATE,DELETE')
+    OR has_table_privilege('${user}','orio_gas.hosted_company_close_receipts','SELECT,INSERT,UPDATE,DELETE')
     OR has_table_privilege('${user}','orio_ledger.journals','SELECT,INSERT,UPDATE,DELETE')
     OR has_schema_privilege('${user}','orio_gas','CREATE')
-    OR NOT has_function_privilege('${user}','orio_gas.apply_bound_base_close(text)','EXECUTE')
+    OR has_function_privilege('${user}','orio_gas.apply_bound_base_close(text)','EXECUTE')
+    OR NOT has_function_privilege('${user}','orio_gas.apply_hosted_company_close(text)','EXECUTE')
  THEN RAISE EXCEPTION 'Hosted Base gas worker access exceeds the bound closure'; END IF;
 END $$;
 COMMIT;

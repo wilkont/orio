@@ -63,7 +63,10 @@ async function invokeBoundClose(connect:()=>Promise<Pick<PoolClient,'query'|'rel
   if(state?.database!==scope.database||state.login!==scope.user||state.active!==scope.user||
     (scope===hostedGasCloserScope&&(state.tls!==true||state.primary!==true)))
    throw Error('Unexpected bound gas closer database identity');
-  const result:unknown=(await client.query('SELECT orio_gas.apply_bound_base_close($1) AS result',[approvalDigest])).rows[0]?.result;
+  const sql=scope===hostedGasCloserScope
+   ?'SELECT orio_gas.apply_hosted_company_close($1) AS result'
+   :'SELECT orio_gas.apply_bound_base_close($1) AS result';
+  const result:unknown=(await client.query(sql,[approvalDigest])).rows[0]?.result;
   if(result===null||typeof result!=='object'||Array.isArray(result))throw Error('Missing bound close result');
   const projection=result as Record<string,unknown>;
   if(Object.keys(projection).sort().join(',')!=='actualNetworkWei,chargeUnits,reasons,refundUnits,remainderDenominator,remainderNumerator,status'||

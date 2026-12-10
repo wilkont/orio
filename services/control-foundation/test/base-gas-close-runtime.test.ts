@@ -88,7 +88,7 @@ test('hosted closer admits only the exact published version and one approval dig
   statements.push(sql);
   if(sql.includes('current_database'))return {rows:[{database:hostedGasCloserScope.database,
     login:hostedGasCloserScope.user,active:hostedGasCloserScope.user,tls,primary:true}]};
-  if(sql.includes('apply_bound_base_close')){
+  if(sql.includes('apply_hosted_company_close')){
    assert.deepEqual(params,[request.approvalDigest]);
    return {rows:[{result:results}]};
   }
@@ -102,7 +102,7 @@ test('hosted closer admits only the exact published version and one approval dig
  tls=false;
  assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),rejected);
  assert.equal(statements.at(-1),'ROLLBACK');
- assert.ok(statements.every(sql=>!sql.includes('apply_bound_base_close')));
+ assert.ok(statements.every(sql=>!sql.includes('apply_hosted_company_close')));
  tls=true;
  assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),{ok:true,closureDigest:gasDigest(results),
   financialExecutionEnabledByWorker:false});
