@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import type { PoolClient } from 'pg';
 import { baseGasCloserScope,baseGasCloserConfiguration,baseGasTokenPassword,createBaseGasCloseHandler,
- createHostedGasCloseHandler,hostedGasCloserScope } from '../src/base-gas-close-runtime.ts';
+ createHostedGasCloseHandler,hostedGasCloserScope,createHostedWalletGasCloseHandler,hostedWalletGasCloserScope } from '../src/base-gas-close-runtime.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 
 const scope=baseGasCloserScope,request={action:'close-bound-qualification'};
@@ -132,4 +132,70 @@ test('hosted gas worker has only versioned code, PostgreSQL access and zero conc
  assert.deepEqual(grants.find((line:{Action:unknown})=>line.Action==='rds-db:connect').Resource,
   {'Fn::Sub':'arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_gas_close_worker'});
  assert.ok(grants.find((line:{Sid:string})=>line.Sid==='DenySensitiveControlPlane').Action.includes('kms:Sign'));
+});
+
+test('the wallet worker applies only a wallet-scoped approval on its published version and private primary',async()=>{
+ const scope=hostedWalletGasCloserScope,versionArn='arn:aws:lambda:us-east-1:720232346199:function:'+scope.functionName+':4';
+ const context={invokedFunctionArn:versionArn},request={action:'close-approved-base-wallet-gas',approvalDigest:'a'.repeat(64)};
+ let identity={database:scope.database,login:String(scope.user),active:String(scope.user),tls:true,primary:true};
+ let result:Record<string,unknown>=results;
+ let failedCommit=false;
+ const calls:string[]=[];
+ const client={query:async(sql:string,params?:unknown[])=>{
+  if(sql.includes('current_database')){
+   calls.push('identity');
+   return {rows:[identity]};
+  }
+  calls.push(sql);
+  if(sql==='SELECT orio_gas.apply_hosted_wallet_close($1) AS result'){
+   assert.deepEqual(params,[request.approvalDigest]);
+   return {rows:[{result}]};
+  }
+  if(sql==='COMMIT'&&failedCommit)throw Error('Simulated lost commit acknowledgement');
+  return {rows:[]};
+ },release(){calls.push('RELEASE');}} as unknown as Pick<PoolClient,'query'|'release'>;
+ const handler=createHostedWalletGasCloseHandler(versionArn,async()=>client);
+ assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn.replace(':4',':$LATEST')}),rejected);
+ assert.deepEqual(await handler({...request,action:'close-approved-base-gas'},context),rejected);
+ assert.deepEqual(await handler({action:request.action,approvalDigest:request.approvalDigest,chargeUnits:'1'},context),rejected);
+ assert.deepEqual(calls,[]);
+ identity={...identity,login:hostedGasCloserScope.user,active:hostedGasCloserScope.user};
+ assert.deepEqual(await handler(request,context),rejected);
+ assert.deepEqual(calls,['BEGIN','identity','ROLLBACK','RELEASE']);
+ calls.length=0;
+ identity={...identity,login:scope.user,active:scope.user,primary:false};
+ assert.deepEqual(await handler(request,context),rejected);
+ assert.deepEqual(calls,['BEGIN','identity','ROLLBACK','RELEASE']);
+ identity={...identity,primary:true};
+ result={status:'COMPANY_PAID_BUNDLE_REVERT',actualNetworkWei:'1120',chargeUnits:'0',refundUnits:'2340',customerCharged:false};
+ assert.deepEqual(await handler(request,context),rejected);
+ assert.deepEqual(calls.slice(-2),['ROLLBACK','RELEASE']);
+ result=results;
+ failedCommit=true;
+ assert.deepEqual(await handler(request,context),rejected);
+ assert.deepEqual(calls.slice(-3),['COMMIT','ROLLBACK','RELEASE']);
+ failedCommit=false;
+ assert.deepEqual(await handler(request,context),{ok:true,closureDigest:gasDigest(results),financialExecutionEnabledByWorker:false});
+ assert.deepEqual(calls.slice(-3),['SELECT orio_gas.apply_hosted_wallet_close($1) AS result','COMMIT','RELEASE']);
+});
+
+test('paused wallet worker infrastructure pins the exact version, database identity and private PostgreSQL path',async()=>{
+ const t=JSON.parse(await readFile(new URL('../../../infrastructure/aws/base-wallet-gas-close-hosted-worker.json',import.meta.url),'utf8'));
+ assert.deepEqual(Object.keys(t.Resources).sort(),['DatabaseIngress','Logs','Role','Version','Worker','WorkerGroup']);
+ const props=t.Resources.Worker.Properties,scope=hostedWalletGasCloserScope;
+ assert.equal(props.FunctionName,scope.functionName);
+ assert.equal(props.Handler,'src/base-wallet-gas-hosted-close-lambda-entry.handler');
+ assert.equal(props.ReservedConcurrentExecutions,0);
+ assert.equal(props.Environment.Variables.ORIO_DATABASE_NAME,scope.database);
+ assert.equal(props.Environment.Variables.ORIO_DATABASE_USER,scope.user);
+ assert.equal(props.Environment.Variables.ORIO_GAS_CLOSE_MODE,scope.mode);
+ assert.deepEqual(props.Code.S3ObjectVersion,{Ref:'ArtifactVersion'});
+ assert.deepEqual(t.Resources.Version.Properties.CodeSha256,{Ref:'CodeSha256'});
+ assert.deepEqual(t.Resources.WorkerGroup.Properties.SecurityGroupEgress,[{IpProtocol:'tcp',FromPort:5432,ToPort:5432,
+  DestinationSecurityGroupId:{Ref:'DatabaseGroup'}}]);
+ const grants=t.Resources.Role.Properties.Policies[0].PolicyDocument.Statement as {Action:string|string[];Effect:string;Resource:unknown}[];
+ assert.deepEqual(grants.filter(line=>line.Effect==='Allow'&&line.Action==='rds-db:connect').map(line=>line.Resource),
+  [{'Fn::Sub':'arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_wallet_gas_worker'}]);
+ assert.ok(grants.find(line=>line.Effect==='Deny'&&line.Action.includes('kms:Sign'))?.Action.includes('secretsmanager:*'));
+ assert.equal(JSON.stringify(t).includes('0.0.0.0/0'),false);
 });
