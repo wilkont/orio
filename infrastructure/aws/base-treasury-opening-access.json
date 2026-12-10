@@ -1,0 +1,101 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Temporary MFA-only roles for the first ORIO Base Gas Treasury journal, with no network, database, or signing changes",
+  "Parameters": {
+    "AccessExpiresAt": {
+      "Type": "String",
+      "AllowedPattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+      "Description": "Exact separately authorized UTC expiration for role assumption and database access"
+    }
+  },
+  "Conditions": {
+    "TargetAccountAndRegion": {
+      "Fn::And": [
+        { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, "720232346199"] },
+        { "Fn::Equals": [{ "Ref": "AWS::Region" }, "us-east-1"] }
+      ]
+    }
+  },
+  "Resources": {
+    "TreasuryStager": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "TargetAccountAndRegion",
+      "Properties": {
+        "RoleName": "orio-base-treasury-stager",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": "arn:aws:iam::720232346199:user/orio-operator" },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+              "Bool": { "aws:MultiFactorAuthPresent": "true" },
+              "DateLessThan": { "aws:CurrentTime": { "Ref": "AccessExpiresAt" } }
+            }
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "TreasuryStageOnly",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": "rds:DescribeDBInstances",
+                "Resource": "arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod",
+                "Condition": { "DateLessThan": { "aws:CurrentTime": { "Ref": "AccessExpiresAt" } } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "rds-db:connect",
+                "Resource": "arn:aws:rds-db:us-east-1:720232346199:dbuser:db-55IAG52KASAQVBJG27S3NAKUZM/orio_base_treasury_stage_worker",
+                "Condition": { "DateLessThan": { "aws:CurrentTime": { "Ref": "AccessExpiresAt" } } }
+              }
+            ]
+          }
+        }]
+      }
+    },
+    "TreasuryPoster": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "TargetAccountAndRegion",
+      "Properties": {
+        "RoleName": "orio-base-treasury-poster",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": "arn:aws:iam::720232346199:user/orio-operator" },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+              "Bool": { "aws:MultiFactorAuthPresent": "true" },
+              "DateLessThan": { "aws:CurrentTime": { "Ref": "AccessExpiresAt" } }
+            }
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "TreasuryPostOnly",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": "rds:DescribeDBInstances",
+                "Resource": "arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod",
+                "Condition": { "DateLessThan": { "aws:CurrentTime": { "Ref": "AccessExpiresAt" } } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "rds-db:connect",
+                "Resource": "arn:aws:rds-db:us-east-1:720232346199:dbuser:db-55IAG52KASAQVBJG27S3NAKUZM/orio_base_treasury_credit_worker",
+                "Condition": { "DateLessThan": { "aws:CurrentTime": { "Ref": "AccessExpiresAt" } } }
+              }
+            ]
+          }
+        }]
+      }
+    }
+  }
+}

@@ -18,19 +18,16 @@ export async function reconcileLocalBaseGasTreasuryOpening(client:PoolClient,inp
  const {command:c,observation}=await prepareBaseCompanyGasAccounting(input);
  const paymaster=observation.paymaster,rotation=observation.rotationGasOpening;
  const finalizedCheckpoint=await (async()=>{
-  // The rotation receipt verifier already checked this exact post-deposit
-  // common block and rechecked both its anchors; do not mix checkpoints.
   if(rotation){
    if(rotation.contractSetDigest!==input.deployment.contractSetDigest||rotation.depositWei!==c.depositAfterWei||
       c.depositBeforeWei!=='0'||!rotation.controllerInactive||!rotation.paymasterPaused||
       BigInt(rotation.checkpoint.blockNumber)<BigInt(observation.blockNumber))
     throw Error('Rotation Gas Treasury is not at the bound first-deposit opening');
-   return rotation.checkpoint;
   }
   const runtime=await verifyRuntimeContractEvidence(input.deployment,input.runtimeManifest,input.first,input.second,
    Math.floor((input.clock??Date.now)()/1000));
   if(BigInt(runtime.blockNumber)<BigInt(observation.blockNumber))throw Error('Opening checkpoint precedes its finalized company deposit');
-  const roles=new Map(runtime.contracts.map(r=>[r.role,r.address])),controller=roles.get('controller');
+  const roles=new Map(runtime.contracts.map(r=>[r.role,r.address])),controller=roles.get(rotation?'rotation-controller':'controller');
   if(roles.get('entry-point')!==entry||roles.get('paymaster')!==paymaster||!controller)
    throw Error('Opening observation changed the approved Base Gas Treasury');
   const pin={blockHash:runtime.blockHash,requireCanonical:true};
@@ -42,6 +39,10 @@ export async function reconcileLocalBaseGasTreasuryOpening(client:PoolClient,inp
    ]);
    if(deposit!==word(c.depositAfterWei)||viaPaymaster!==deposit||enabled!==word(0n)||launched!==word(0n))
     throw Error('Finalized company gas deposit is not the paused opening baseline');
+   if(rotation){
+    const [revision,signer]=await Promise.all([call(paymaster,'0x7cc96380'),call(paymaster,'0x011a423c')]);
+    if(revision!==word(0n)||signer!==word(0n))throw Error('Finalized rotation paymaster is already configured');
+   }
   }));
   return {blockNumber:runtime.blockNumber,blockHash:runtime.blockHash};
  })();

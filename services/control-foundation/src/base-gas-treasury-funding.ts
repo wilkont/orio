@@ -105,11 +105,20 @@ async function observe(input:Input,permit:BaseGasFundingPermit,now:number){
  return {runtime,controller,authority,rotation};
 }
 
-async function verifyPausedRotationGasState(input:Input,p:BaseGasFundingPermit,scope:Awaited<ReturnType<typeof observe>>,expectedDeposit:string){
+async function verifyPausedRotationGasState(input:Input,p:BaseGasFundingPermit,scope:Awaited<ReturnType<typeof observe>>,expectedDeposit:string,
+ checkpoint:Pick<Awaited<ReturnType<typeof observe>>['runtime'],'blockNumber'|'blockHash'|'blockTimestamp'>=scope.runtime){
  const {runtime,controller,authority,rotation}=scope;
  if(!rotation)return null;
- const pin={blockHash:runtime.blockHash,requireCanonical:true};
+ const pin={blockHash:checkpoint.blockHash,requireCanonical:true};
+ const fundingRuntimes=runtime.contracts.filter(c=>[controller,authority,p.paymaster,rotation.walletFactory,entry].includes(c.address));
  const checks=await Promise.allSettled([input.first,input.second].map(async reader=>{
+  if(checkpoint.blockHash!==runtime.blockHash){
+   await Promise.all(fundingRuntimes.map(async contract=>{
+    const code=await reader.request('eth_getCode',[contract.address,pin]);
+    if(typeof code!=='string'||code.length>49_154||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(code)||
+       sha(Buffer.from(code.slice(2),'hex'))!==contract.runtimeSha256)throw Error('Funding block runtime differs from the approved deployment');
+   }));
+  }
   const call=async(to:string,data:string)=>{
    const raw=await reader.request('eth_call',[{to,data},pin]);
    if(!is(raw,/^0x[0-9a-f]{64}(?![\s\S])/))throw Error('Incomplete canonical rotation gas response');
@@ -131,7 +140,7 @@ async function verifyPausedRotationGasState(input:Input,p:BaseGasFundingPermit,s
   if(entryDeposit!=='0x'+word(expectedDeposit)||paymasterDeposit!==entryDeposit)
    throw Error('Rotation EntryPoint and paymaster deposits do not match the exact opening amount');
   for(const [height,hash,time] of [[rotation.blockNumber,rotation.blockHash,rotation.timestamp],
-   [runtime.blockNumber,runtime.blockHash,runtime.blockTimestamp]] as const){
+   [checkpoint.blockNumber,checkpoint.blockHash,checkpoint.blockTimestamp]] as const){
    const anchor=chainObject(await reader.request('eth_getBlockByNumber',['0x'+BigInt(height).toString(16),false]));
    if(chainHash(anchor.hash)!==hash||chainQuantity(anchor.number)!==BigInt(height)||chainQuantity(anchor.timestamp)!==BigInt(time))
     throw Error('Rotation funding checkpoint changed');
@@ -144,7 +153,7 @@ async function verifyPausedRotationGasState(input:Input,p:BaseGasFundingPermit,s
   throw Error('Rotation funding binding providers disagree');
  return {openingSha256:rotation.openingSha256,contractSetDigest:runtime.contractSetDigest,
   controller,walletFactory:rotation.walletFactory,entryPoint:entry,depositWei:expectedDeposit,...a.value,
-  checkpoint:{blockNumber:runtime.blockNumber,blockHash:runtime.blockHash},controllerInactive:true,paymasterPaused:true,
+  checkpoint:{blockNumber:checkpoint.blockNumber,blockHash:checkpoint.blockHash},controllerInactive:true,paymasterPaused:true,
   runtimeCodeHashesProvenByManifest:true,constructorGetterHashesObservedOnly:true,hostedLedgerReconciled:false};
 }
 
@@ -226,8 +235,35 @@ export async function verifyBaseGasTreasuryDeposit(input:Input&{transactionHash:
    networkFees:{executionWei:String(used*price),l1Wei:String(l1),operatorWei:String(operator),totalWei:String(networkFee)}};
  }));
  if(!a||!b||JSON.stringify(a)!==JSON.stringify(b))throw Error('Funding outcome providers disagree');
- const rotationGasOpening=await verifyPausedRotationGasState(input,p,scope,String(expected));
+ // The receipt proves funding at inclusion. Later governance configuration must
+ // not invalidate the exact historical deposit or change its accounting digest.
+ const rotationGasOpening=await verifyPausedRotationGasState(input,p,scope,String(expected),{
+  blockNumber:a.blockNumber,blockHash:a.blockHash,blockTimestamp:String(BigInt(a.includedAtMs)/1000n),
+ });
+ let fixedGasOpening;
+ if(!scope.rotation&&p.expectedDepositBeforeWei==='0'){
+  const pin={blockHash:a.blockHash,requireCanonical:true},historicalDeposit='0x'+word(expected);
+  const contracts=runtime.contracts.filter(c=>[scope.controller,scope.authority,p.paymaster,entry].includes(c.address));
+  await Promise.all([input.first,input.second].map(async reader=>{
+   const call=(to:string,data:string)=>reader.request('eth_call',[{to,data},pin]);
+   const [commitment,opening,paymasterEnabled,owner,point,deposit,viaPaymaster]=await Promise.all([
+    call(scope.controller,'0x3c2b3f54'),call(scope.controller,'0x37935e27'),call(p.paymaster,'0xc7dee18f'),
+    call(p.paymaster,'0x8da5cb5b'),call(p.paymaster,'0xb0d691fe'),
+    call(entry,'0x70a08231'+word(p.paymaster)),call(p.paymaster,'0xc399ec88'),
+   ]);
+   if([commitment,opening,paymasterEnabled].some(value=>value!=='0x'+word(0n))||owner!=='0x'+word(scope.authority)||
+      point!=='0x'+word(entry)||deposit!==historicalDeposit||viaPaymaster!==deposit)
+    throw Error('Fixed-master company deposit requires the historical inactive controller and paused paymaster');
+   await Promise.all(contracts.map(async contract=>{
+    const code=await reader.request('eth_getCode',[contract.address,pin]);
+    if(typeof code!=='string'||code.length>49_154||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(code)||
+       sha(Buffer.from(code.slice(2),'hex'))!==contract.runtimeSha256)throw Error('Funding block runtime differs from the approved deployment');
+   }));
+  }));
+  fixedGasOpening={controller:scope.controller,checkpoint:{blockNumber:a.blockNumber,blockHash:a.blockHash},
+   controllerInactive:true as const,paymasterPaused:true as const};
+ }
  return {status:'FINALIZED_BASE_COMPANY_GAS_DEPOSIT_OBSERVED' as const,authorizationId:p.authorizationId,authorizationDigest,
   transactionHash,logIndex:input.logIndex,paymaster:p.paymaster,depositWei:p.depositWei,entryPointDepositWei:String(expected),
-  ...a,...(rotationGasOpening?{rotationGasOpening}:{}),ledgerPosted:false,financialExecutionEnabled:false};
+  ...a,...(rotationGasOpening?{rotationGasOpening}:{}),...(fixedGasOpening?{fixedGasOpening}:{}),ledgerPosted:false,financialExecutionEnabled:false};
 }

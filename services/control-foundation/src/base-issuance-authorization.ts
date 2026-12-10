@@ -9,6 +9,7 @@ type Reconciliation=Awaited<ReturnType<typeof observeHostedBaseLedgerOpening>>;
 type Admission=CaptureInput['admission'];
 const hash=/^[a-f0-9]{64}(?![\s\S])/;
 const chainWord=/^0x[0-9a-f]{64}(?![\s\S])/;
+const chainAddress=/^0x[0-9a-f]{40}(?![\s\S])/;
 const identifier=/^[A-Za-z0-9:_-]{1,100}(?![\s\S])/;
 const decimal=/^(0|[1-9][0-9]{0,77})(?![\s\S])/;
 const empty='0'.repeat(64);
@@ -27,7 +28,8 @@ const immutableFields=['chainId','projectDeploymentId','releaseDigest','contract
 function checkEvidence(value:unknown,admission:Admission,approvalSetDigest:string){
  const evidence=chainObject(value);
  const cursor=chainObject(evidence.cursor),head=chainObject(evidence.ledgerHead);
- if(!exact(evidence,['status',...immutableFields,'runningAwsReadbackDigest','cursor','reserveDigest','ledgerHead','verifiedAtMs','financialExecutionEnabled'])||
+ const gas=chainObject(evidence.gasTreasury);
+ if(!exact(evidence,['status',...immutableFields,'runningAwsReadbackDigest','cursor','reserveDigest','ledgerHead','gasTreasury','verifiedAtMs','financialExecutionEnabled'])||
   evidence.status!=='HOSTED_BASE_LEDGER_OPENING_RECONCILED'||evidence.financialExecutionEnabled!==false||
   evidence.chainId!=='8453'||evidence.projectDeploymentId!==admission.configuration.id||evidence.releaseDigest!==admission.releaseDigest||
   evidence.contractSetDigest!==admission.contractSetDigest||evidence.approvalSetDigest!==approvalSetDigest||
@@ -39,7 +41,13 @@ function checkEvidence(value:unknown,admission:Admission,approvalSetDigest:strin
   !exact(cursor,['blockNumber','blockHash','timestamp','logIndex'])||!matches(cursor.blockNumber,decimal)||
   BigInt(cursor.blockNumber)<BigInt(admission.cursor.blockNumber)||!matches(cursor.blockHash,chainWord)||cursor.blockHash==='0x'+empty||
   !matches(cursor.timestamp,decimal)||BigInt(cursor.timestamp)===0n||BigInt(cursor.timestamp)*1000n>BigInt(evidence.verifiedAtMs)||
-  cursor.logIndex!==completeBlock||!exact(head,['sequence','eventHash'])||!matches(head.sequence,decimal)||!matches(head.eventHash,hash))
+  cursor.logIndex!==completeBlock||!exact(head,['sequence','eventHash'])||!matches(head.sequence,decimal)||!matches(head.eventHash,hash)||
+  !exact(gas,['paymaster','depositWei','authorizationId','fundingEvidenceDigest','journalSequence','journalEventHash'])||
+  !matches(gas.paymaster,chainAddress)||BigInt(gas.paymaster)===0n||!matches(gas.depositWei,decimal)||
+  BigInt(gas.depositWei)===0n||BigInt(gas.depositWei)>BigInt(completeBlock)||
+  ![gas.authorizationId,gas.fundingEvidenceDigest,gas.journalEventHash].every(d=>matches(d,hash)&&d!==empty)||
+  !matches(gas.journalSequence,decimal)||BigInt(gas.journalSequence)===0n||BigInt(gas.journalSequence)>BigInt(head.sequence)||
+  gas.journalSequence===head.sequence&&gas.journalEventHash!==head.eventHash)
   throw Error('Opening reconciliation differs from the approved release and production writer');
  return evidence as unknown as Reconciliation;
 }
@@ -109,7 +117,8 @@ export function verifyBaseIssuanceOpeningAuthorization(input:Omit<RequestInput,'
  if(signature.toString('base64')!==envelope.signature||!verify(null,signingBytes(payload),key,signature))
   throw Error('Invalid issuance opening signature');
  const fresh=checkEvidence(input.fresh,input.admission,payload.approvalSetDigest);
- if(immutableFields.some(field=>fresh[field]!==evidence[field])||fresh.verifiedAtMs<evidence.verifiedAtMs||
+ if(immutableFields.some(field=>fresh[field]!==evidence[field])||gasDigest(fresh.gasTreasury)!==gasDigest(evidence.gasTreasury)||
+    fresh.verifiedAtMs<evidence.verifiedAtMs||
     fresh.verifiedAtMs>nowMs||nowMs-fresh.verifiedAtMs>300_000||BigInt(fresh.cursor.blockNumber)<BigInt(evidence.cursor.blockNumber)||
     BigInt(fresh.ledgerHead.sequence)<BigInt(evidence.ledgerHead.sequence)||
     fresh.ledgerHead.sequence===evidence.ledgerHead.sequence&&fresh.ledgerHead.eventHash!==evidence.ledgerHead.eventHash||

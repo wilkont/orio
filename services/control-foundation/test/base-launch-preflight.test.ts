@@ -186,7 +186,9 @@ test('opens only the exact reconciled release through a separately authorized sc
   commitmentDigest:admission.activationDigest,authorizationId:admission.authorizationId,installationReceiptDigest:'d'.repeat(64),
   runningAwsReadbackDigest:gasDigest(runningAwsReadback),databaseResourceId:scope.databaseResourceId,writerVersionArn:scope.functionVersionArn,
   writerCodeSha256Base64:scope.codeSha256Base64,cursor:{blockHash,blockNumber:'2',timestamp:String(time-60n),logIndex:String((1n<<256n)-1n)},
-  reserveDigest:'e'.repeat(64),ledgerHead:{sequence:'0',eventHash:'0'.repeat(64)},verifiedAtMs:now-500,financialExecutionEnabled:false};
+  reserveDigest:'e'.repeat(64),ledgerHead:{sequence:'1',eventHash:'1'.repeat(64)},gasTreasury:{paymaster:expected.get('paymaster')!,
+   depositWei:'110',authorizationId:'2'.repeat(64),fundingEvidenceDigest:'3'.repeat(64),journalSequence:'1',journalEventHash:'1'.repeat(64)},
+  verifiedAtMs:now-500,financialExecutionEnabled:false};
  const reconciliationBytes=Buffer.from(JSON.stringify({evidence,runningAwsReadback}));
  const approvalInput={admission,approvalSetDigest:committed.approvalSetDigest,reconciliationBytes,trustBytes:f.trustRegistryBytes,
   expectedTrustDigest:f.expectedTrustDigest,signerId:issuer.id,issuedAt:now-1,expiresAt:now+75000};
@@ -199,13 +201,16 @@ test('opens only the exact reconciled release through a separately authorized sc
  assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,nowMs:now+75000}),/expired/);
  assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,permit:{...permit,signature:Buffer.alloc(64).toString('base64')}}),/signature/);
  assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,fresh:{...fresh,installationReceiptDigest:'f'.repeat(64)}}),/signed installation/);
+ assert.throws(()=>verifyBaseIssuanceOpeningAuthorization({...auth,fresh:{...fresh,gasTreasury:{...fresh.gasTreasury,depositWei:'111'}}}),/signed installation/);
  const revoked=Buffer.from(JSON.stringify([{...issuer,revoked:true}]));
  assert.throws(()=>prepareBaseIssuanceOpeningRequest({...approvalInput,trustBytes:revoked,expectedTrustDigest:sha(revoked)}),/authority/);
 
  const operationId='0x'+'7'.repeat(64);
- const read=(underlying:BaseCustodyReader,execution=false):BaseCustodyReader=>({sourceId:underlying.sourceId,async request(method,params){
+ const read=(underlying:BaseCustodyReader,execution=false,fundingOverride?:bigint):BaseCustodyReader=>({sourceId:underlying.sourceId,async request(method,params){
   if(method==='eth_call'){
    const {data}=params[0] as {data:string};
+   if(fundingOverride!==undefined&&(data==='0xc399ec88'||data==='0x70a08231'+word(BigInt(expected.get('paymaster')!))))
+    return '0x'+word(fundingOverride);
    if(data==='0x3c2b3f54')return committed.approvalSetDigest;
    if(data.startsWith('0x8065657f')){
     assert.ok(data.endsWith(('0174d2af'+committed.approvalSetDigest.slice(2)+sha(reconciliationBytes)+word(time+75n)).padEnd(256,'0')));
@@ -228,6 +233,8 @@ test('opens only the exact reconciled release through a separately authorized sc
  assert.equal(executing.financialExecutionEnabled,false);
  await assert.rejects(prepareBaseActivation({...f,opening:{...opening,fresh:{...fresh,cursor:{...fresh.cursor,blockNumber:'3'}}},
   first:read(f.first),second:read(f.second)}),/common finalized launch checkpoint/);
+ await assert.rejects(prepareBaseActivation({...f,opening,first:read(f.first,false,111n),second:read(f.second,false,111n)}),
+  /journal differs from the finalized live deposit/);
  await assert.rejects(prepareBaseActivation({...f,opening}),/committed, closed/);
 });
 

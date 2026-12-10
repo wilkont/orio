@@ -211,6 +211,9 @@ export async function prepareBaseActivation(input:BaseActivationAttachments&{
   if(opening&&(!input.opening||input.opening.admission.configuration.controller!==controller||
     input.opening.fresh.cursor.blockNumber!==runtime.blockNumber||input.opening.fresh.cursor.blockHash!==runtime.blockHash))
     throw Error('Opening reconciliation is not at the common finalized launch checkpoint');
+  if(input.opening&&(input.opening.fresh.gasTreasury.paymaster!==paymaster||
+     input.opening.fresh.gasTreasury.depositWei!==BigInt('0x'+entryPointDeposit).toString()))
+    throw Error('Opening Gas Treasury journal differs from the finalized live deposit');
   const price=BigInt(reserve.valuation.masterUsd36);
   if (!reserve.valuation.oracleAllowsIssuance||price<995n*10n**33n||price>1005n*10n**33n)
     throw Error('Oracle did not allow issuance at the checkpoint');

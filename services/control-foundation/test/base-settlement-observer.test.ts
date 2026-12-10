@@ -30,6 +30,7 @@ const deployment:AutonomousDeployment={id:'base-production-candidate',chainId:'8
  master:'0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',masterDecimals:6};
 const authority=address(6);
 const oracle=address(61),implementation=address(62);
+const paymaster=address(63),entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const activation={transactionHash:hash(20),logIndex:'2',approvalSetDigest:hash(22),operationId:hash(23),
  timelockLogIndex:'3',authorizationExpiresAt:'950'};
 const receipt={action:'payout' as const,transactionHash:hash(21),logIndex:'4'};
@@ -39,11 +40,11 @@ const bindings=new Map([['0x3c2b3f54',activation.approvalSetDigest],['0x4b178bd3
 const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:
  Object.entries({'controller':deployment.controller,'currency':deployment.currency,'reserve-vault':deployment.vault,
  'withdrawal-claims':deployment.claims,'master':deployment.master,'launch-authority':authority,'reserve-oracle':oracle,
- 'master-implementation':implementation}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
+ 'master-implementation':implementation,paymaster,'entry-point':entryPoint}).map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))}));
 
 function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number;differentUnits?:boolean;wrongCommitment?:boolean;
  badOperation?:boolean;badExecutionData?:boolean;wrongExpiry?:boolean;incomplete?:boolean;approvalSetDigest?:string;
- openingEvidenceDigest?:string;differentOpening?:boolean}={}){
+ openingEvidenceDigest?:string;differentOpening?:boolean;differentGasDeposit?:boolean}={}){
  const expiry=opts.expiry??950,expiryWord=hash(expiry);
  const approved=opts.approvalSetDigest??activation.approvalSetDigest;
  const reader=(sourceId:string):BaseSettlementReader&BaseCustodyReader=>({sourceId,async request(method,params){
@@ -60,6 +61,7 @@ function fixture(opts:{expiry?:number;payoutBlock?:number;payoutLogIndex?:number
   if(method==='eth_call'){
    assert.deepEqual(params[1],{blockHash:hash(15),requireCanonical:true});
    const call=params[0] as {to:string;data:string};
+   if(call.to===entryPoint||call.to===paymaster)return hash(opts.differentGasDeposit&&sourceId==='second'?101:100);
    if(call.to===authority){
     assert.equal(call.data,'0x7958004c'+activation.operationId.slice(2));
     return hash(opts.incomplete?2:3);
@@ -339,7 +341,13 @@ test('opening captures only the exact running writer and zero-liability ledger a
   activation_archive_sha256:admission.activationArchiveSha256,runtime_manifest_sha256:admission.contractSetDigest,
   first_provider:p.providers[0],second_provider:p.providers[1]};
  const scope={...input,admission,initialReadbackDigest,runningAwsReadback:awsFixture(p,1)};
- const audit=(changes:{tls?:boolean;frame?:Partial<typeof frame>;hash?:string;clean?:boolean;ledgerHash?:string}={})=>{
+ const payload={schemaVersion:1,idempotencyKey:'company-treasury:test',externalRef:'fixture-deposit',postings:[]};
+ const request_text=JSON.stringify(payload),request_hash=sha(Buffer.from(request_text)),accounts_text='[]';
+ const header={sequence:'1',previousHash:'0'.repeat(64),requestHash:request_hash,accountsHash:sha(Buffer.from(accounts_text))};
+ const header_text=JSON.stringify(header),event_hash=sha(Buffer.from(header_text));
+ const journal={sequence:'1',payload,idempotency_key:payload.idempotencyKey,external_ref:payload.externalRef,header,
+  event_hash,request_text,request_hash,header_text,accounts_text,account_snapshot:[]};
+ const audit=(changes:{tls?:boolean;frame?:Partial<typeof frame>;hash?:string;clean?:boolean;ledgerHash?:string;noGas?:boolean}={})=>{
   const statements:string[]=[];
   const query=async(sql:string)=>{
    statements.push(sql);
@@ -348,7 +356,11 @@ test('opening captures only the exact running writer and zero-liability ledger a
    if(sql.includes("proof->>'blockHash' AS hash"))return {rows:[{hash:changes.hash??hash(15)}]};
    if(sql.includes('AS closed'))return {rows:[{closed:changes.clean??true}]};
    if(sql.includes("current_setting('transaction_read_only')"))return {rows:[{read_only:'on',isolation:'repeatable read'}]};
-   if(sql.includes('FROM orio_ledger.chain_head'))return {rows:[{sequence:'0',event_hash:changes.ledgerHash??'0'.repeat(64)}]};
+   if(sql.includes('base_company_credit_commands'))return {rows:changes.noGas?[]:[{authorization_id:'a'.repeat(64),
+    evidence_digest:'b'.repeat(64),deposit_wei:'100',journal_sequence:'1',event_hash}]};
+   if(sql.includes('FROM orio_ledger.journals'))return {rows:[journal]};
+   if(sql.includes('FROM orio_ledger.outbox'))return {rows:[{journal_sequence:'1'}]};
+   if(sql.includes('FROM orio_ledger.chain_head'))return {rows:[{sequence:'1',event_hash:changes.ledgerHash??event_hash}]};
    return {rows:[]};
   };
   const connect=async()=>({query,release:()=>statements.push('RELEASE')} as unknown as PoolClient);
@@ -357,7 +369,8 @@ test('opening captures only the exact running writer and zero-liability ledger a
  const valid=audit();
  const result=await observeHostedBaseLedgerOpening({...scope,connect:valid.connect});
  assert.deepEqual(result.cursor,{blockNumber:'15',blockHash:hash(15),timestamp:'915',logIndex:endOfBlock});
- assert.equal(result.ledgerHead.sequence,'0');
+ assert.equal(result.ledgerHead.sequence,'1');
+ assert.equal(result.gasTreasury.depositWei,'100');
  assert.equal(result.writerVersionArn,p.functionVersionArn);
  assert.equal(result.financialExecutionEnabled,false);
  assert.equal(valid.statements[0],'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
@@ -366,7 +379,7 @@ test('opening captures only the exact running writer and zero-liability ledger a
   [{tls:false},/TLS session/],[{frame:{log_index:'2'}},/completed the common/],
   [{frame:{receipt:{...frame.receipt,readbackDigest:'f'.repeat(64)}}},/installation receipt/],
   [{hash:hash(19)},/canonical empty-range/],[{clean:false},/monetary activity/],
-  [{ledgerHash:'f'.repeat(64)},/journal integrity/],
+  [{ledgerHash:'f'.repeat(64)},/journal integrity/],[{noGas:true},/lacks its exact segregated/],
  ] as const){
   const invalid=audit(changes);
   await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect:invalid.connect}),error);
@@ -376,6 +389,8 @@ test('opening captures only the exact running writer and zero-liability ledger a
  await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect,runningAwsReadback:awsFixture(p)}),/running worker/);
  const alreadyOpened=fixture({approvalSetDigest:p.approvalSetDigest,expiry:950});
  await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect,first:alreadyOpened.first,second:alreadyOpened.second}),/committed and closed/);
+ const mismatchedGas=fixture({approvalSetDigest:p.approvalSetDigest,openingEvidenceDigest:hash(0),differentGasDeposit:true});
+ await assert.rejects(observeHostedBaseLedgerOpening({...scope,connect,first:mismatchedGas.first,second:mismatchedGas.second}),/providers disagree/);
 });
 test('ledger installation denies modified package, mutable ARN, other database, wrong approval, revoked signer and expiry',async()=>{
  const {input,p,signed,authority,writerKeys}=await admittedFixture();

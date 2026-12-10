@@ -11,6 +11,10 @@ import { baseGasFundingApprovalBytes,draftBaseGasTreasuryDeposit,verifyBaseGasTr
 import type { BaseGasFundingPermit } from '../src/base-gas-treasury-funding.ts';
 import type { Deployment } from '../src/release.ts';
 import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
+import { recordHostedBaseTreasuryCredit,stageHostedBaseTreasuryCredit } from '../src/base-gas-treasury-hosted.ts';
+import type { HostedBaseTreasuryTarget } from '../src/base-gas-treasury-hosted.ts';
+import type { PoolClient } from 'pg';
+import { hostedTreasuryConnection,readHostedTreasuryTarget,readPinnedTreasuryArtifact,treasuryStageLogin,verifyHostedTreasuryDatabase } from '../src/base-gas-treasury-runtime.ts';
 import { ControlLedger } from '../src/ledger.ts';
 import { reconcileLocalBaseGasTreasuryOpening } from '../src/base-gas-treasury-opening.ts';
 import { classifyBaseGasLiquidity,observeLocalBaseGasLiquidity } from '../src/base-gas-treasury-liquidity.ts';
@@ -44,13 +48,15 @@ const approval=(payload=permit)=>({payload,signature:sign(null,baseGasFundingApp
 
 function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;senderCode?:string;currentDeposit?:number;secondDeposit?:number;
  fallbackFee?:number; alteredInput?:boolean; wrongLog?:boolean; time?:number; rotation?:boolean; ambiguous?:boolean;
- wrongFactory?:boolean; enabled?:boolean; configured?:boolean; openingAnchorChanged?:boolean}={}){
+ wrongFactory?:boolean; enabled?:boolean; configured?:boolean; openingAnchorChanged?:boolean; laterGovernance?:boolean;
+ changedHistoricalRuntime?:boolean;fixedInitial?:boolean}={}){
  const runtime=opts.rotation?Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:[
   ['rotation-controller',controller],['launch-authority',authority],['paymaster',paymaster],['entry-point',entry],['wallet-factory',factory],
   ...(opts.ambiguous?[['controller',addr(21)]]:[]),
  ].map(([role,address])=>({role,address,runtimeSha256:sha(Buffer.from('60','hex'))}))})):runtimeManifest;
  const target={...deployment,contractSetDigest:sha(runtime)};
- const approved=opts.rotation?approval({...permit,contractSetDigest:target.contractSetDigest,expectedDepositBeforeWei:'0',maximumDepositAfterWei:'1000'}):approval();
+ const initial=opts.rotation||opts.fixedInitial;
+ const approved=initial?approval({...permit,contractSetDigest:target.contractSetDigest,expectedDepositBeforeWei:'0',maximumDepositAfterWei:'1000'}):approval();
  const opening=Buffer.from(JSON.stringify({status:'BASE_ROTATION_OPENING_EVIDENCE_ONLY',chainId:'8453',releaseDigest:target.releaseDigest,
   contractSetDigest:target.contractSetDigest,controller,launchApprovalsVerified:false,financialExecutionEnabled:false,treasuryFunded:false,
   checkpoint:{blockNumber:'18',blockHash:openingHash,timestamp:String(now/1000-40)}}));
@@ -62,15 +68,20 @@ function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;s
    return {number:included?'0x13':'0x14',hash:included?includedHash:finalHash,
     timestamp:hex(included?opts.time??now/1000-30:now/1000-10)};
   }
-  if(method==='eth_getCode')return params[0]===sender?opts.senderCode??'0x':'0x60';
+  if(method==='eth_getCode'){
+   if(opts.changedHistoricalRuntime&&params[0]===paymaster&&(params[1] as {blockHash:string}).blockHash===includedHash)return '0x61';
+   return params[0]===sender?opts.senderCode??'0x':'0x60';
+  }
   if(method==='eth_getTransactionCount'){
    assert.equal(params[0],sender);return hex(params[1]==='pending'?opts.pending??5:5);
   }
   if(method==='eth_call'){
    const {to,data}=params[0] as {to:string;data:string};
-   if(data==='0x3c2b3f54')return word(opts.active?1n:0n);
-   if(data==='0xc7dee18f')return word(opts.enabled?1n:0n);
-   if(data==='0x7cc96380'||data==='0x011a423c')return word(opts.configured?1n:0n);
+   const later=opts.laterGovernance&&(params[1] as {blockHash:string}).blockHash===finalHash;
+   if(data==='0x3c2b3f54')return word(opts.active||later?1n:0n);
+   if(data==='0x37935e27')return word(later?1n:0n);
+   if(data==='0xc7dee18f')return word(opts.enabled||later?1n:0n);
+   if(data==='0x7cc96380'||data==='0x011a423c')return word(opts.configured||later?1n:0n);
    if(data==='0xf4759746')return word(0n);
    if(data==='0x4b178bd3')return word(authority);
    if(data==='0x8da5cb5b')return word(authority);
@@ -81,7 +92,7 @@ function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;s
    if(data.startsWith('0x275aedd2'))return word(10n);
    if(data==='0xc399ec88'||to===entry)
     return word(sourceId==='second'&&opts.secondDeposit!==undefined?BigInt(opts.secondDeposit):
-     opts.currentDeposit!==undefined?BigInt(opts.currentDeposit):opts.rotation?0n:opts.changedDeposit?101n:100n);
+     opts.currentDeposit!==undefined?BigInt(opts.currentDeposit):initial?0n:opts.changedDeposit?101n:100n);
    throw Error('Unexpected test call');
   }
   if(method==='eth_getTransactionByHash')return {hash:txHash,blockHash:includedHash,blockNumber:'0x13',chainId:'0x2105',
@@ -91,7 +102,7 @@ function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;s
   const location={transactionHash:txHash,blockHash:includedHash,blockNumber:'0x13'};
   return {...location,status:'0x1',from:sender,to:paymaster,gasUsed:hex(30000),effectiveGasPrice:'0x2',l1Fee:hex(opts.fallbackFee??600),
    logs:[{...location,address:entry,logIndex:'0x4',removed:false,topics:[pointTopic,word(paymaster)],
-    data:word(opts.wrongLog?1101n:opts.rotation?1000n:1100n)}]};
+    data:word(opts.wrongLog?1101n:initial?1000n:1100n)}]};
  }});
  return {approval:approved,trust,expectedTrustDigest,deployment:target,runtimeManifest:runtime,first:reader('first'),second:reader('second'),clock:()=>now,
   ...(opts.rotation?{rotationOpening:{bytes:opening,sha256:sha(opening)}}:{})};
@@ -131,6 +142,8 @@ test('rotation funding needs the pinned empty opening and proves exact company E
   transactionHash:txHash,logIndex:'4'});
  const observed=await verify({});
  assert.equal(observed.rotationGasOpening?.paymasterPaused,true);
+ assert.deepEqual(observed.rotationGasOpening?.checkpoint,{blockNumber:'19',blockHash:includedHash});
+ assert.deepEqual(await verify({laterGovernance:true}),observed);
  assert.equal(observed.rotationGasOpening?.depositWei,'1000');
  assert.equal(observed.rotationGasOpening?.hostedLedgerReconciled,false);
  assert.equal(observed.rotationGasOpening?.contractSetDigest,f.deployment.contractSetDigest);
@@ -145,6 +158,7 @@ test('rotation funding needs the pinned empty opening and proves exact company E
  await assert.rejects(verify({wrongFactory:true}),/factory bindings differ/);
  await assert.rejects(verify({secondDeposit:1001}),/deposits do not match/);
  await assert.rejects(verify({openingAnchorChanged:true}),/checkpoint changed/);
+ await assert.rejects(verify({changedHistoricalRuntime:true}),/Funding block runtime differs/);
  const unfunded=await prepareBaseCompanyGasAccounting({...fixture({rotation:true,currentDeposit:1000}),transactionHash:txHash,logIndex:'4'});
  assert.equal(unfunded.command.depositBeforeWei,'0');assert.equal(unfunded.command.depositAfterWei,'1000');
  assert.equal(unfunded.observation.rotationGasOpening?.controller,controller);assert.equal(unfunded.ledgerPosted,false);
@@ -161,6 +175,77 @@ test('treasury transport only reads the bound sender nonce and exact receipt/tra
  await assert.rejects(r.request('eth_sendRawTransaction' as never,['0x01']),/Unsupported/);
  assert.equal(reads,2);
 });
+test('hosted treasury staging proves the historical deposit after configuration and commits only exact receipts',async()=>{
+ const funding={...fixture({fixedInitial:true,currentDeposit:1000,laterGovernance:true}),transactionHash:txHash,logIndex:'4'};
+ const target:HostedBaseTreasuryTarget={account:'720232346199',region:'us-east-1',
+  databaseHost:'orio-base-ledger-prod.fixture.us-east-1.rds.amazonaws.com',databaseResourceId:'db-FIXTURE100',
+  releaseDigest:funding.deployment.releaseDigest,contractSetDigest:funding.deployment.contractSetDigest,
+  firstProvider:'first',secondProvider:'second'};
+ const queries:string[]=[];
+ const session=(login:string,response:(sql:string,args?:string[])=>unknown)=>async()=>({
+  query:(async(sql:string,args?:string[])=>{
+   queries.push(sql);
+   if(sql.startsWith('SELECT current_database'))return {rows:[{database:'orio_base_ledger',login,effective:login,tls:true,primary:true}]};
+   if(['BEGIN','COMMIT','ROLLBACK'].includes(sql))return {command:sql,rows:[]};
+   return {rows:[response(sql,args)]};
+  }) as PoolClient['query'],
+  release(){queries.push('release');},
+ });
+ const noConnect=async()=>{throw Error('Must verify before issuing a database connection');};
+ await assert.rejects(stageHostedBaseTreasuryCredit(funding,{...target,secondProvider:'first'},noConnect),/Unbound/);
+ await assert.rejects(stageHostedBaseTreasuryCredit({...funding,...fixture({fixedInitial:true,currentDeposit:1001})},target,noConnect),/deposit/);
+ await assert.rejects(stageHostedBaseTreasuryCredit({...funding,...fixture({fixedInitial:true,currentDeposit:1000,active:true})},target,noConnect),/historical inactive/);
+ await assert.rejects(stageHostedBaseTreasuryCredit(funding,target,session('other',()=>assert.fail('Wrong login received a command'))),/database session/);
+ assert.deepEqual(queries.splice(-2),['ROLLBACK','release']);
+ const staged=await stageHostedBaseTreasuryCredit(funding,target,session('orio_base_treasury_stage_worker',(sql,args)=>{
+  assert.match(sql,/stage_hosted_base_company_credit/);
+  const command=JSON.parse(args![0]!);
+  assert.equal(command.contractSetDigest,target.contractSetDigest);
+  assert.equal(command.depositBeforeWei,'0');
+  assert.equal(command.depositWei,'1000');
+  return {authorization_id:command.authorizationId};
+ }));
+ assert.equal(staged.ledgerPosted,false);
+ assert.equal(staged.networkFeeWei,'60610');
+ assert.deepEqual(queries.splice(-2),['COMMIT','release']);
+ const receipt={status:'HOSTED_COMPANY_GAS_CREDIT_RECORDED',authorizationId:staged.authorizationId,
+  evidenceDigest:staged.evidenceDigest,depositWei:staged.depositWei,companyNetworkFeeWei:staged.networkFeeWei,
+  journalSequence:'1',financialExecutionEnabled:false};
+ const writer=(value:typeof receipt)=>session('orio_base_treasury_credit_worker',sql=>{
+  assert.match(sql,/apply_bound_base_company_credit\(\)/);
+  return {receipt:value};
+ });
+ await assert.rejects(recordHostedBaseTreasuryCredit(staged,writer({...receipt,companyNetworkFeeWei:'1'})),/exact evidence/);
+ assert.deepEqual(queries.splice(-2),['ROLLBACK','release']);
+ assert.deepEqual(await recordHostedBaseTreasuryCredit(staged,writer(receipt)),receipt);
+ assert.deepEqual(queries.splice(-2),['COMMIT','release']);
+});
+test('treasury runner requires exact pinned artifacts and the private IAM-enabled AWS instance',()=>{
+ const draft={account:'720232346199',region:'us-east-1',databaseHost:'orio-base-ledger-prod.fixture.us-east-1.rds.amazonaws.com',
+  databaseResourceId:'db-FIXTURE100',releaseDigest:'a'.repeat(64),contractSetDigest:'b'.repeat(64),
+  firstProvider:'first.example',secondProvider:'second.example'};
+ const bytes=Buffer.from(JSON.stringify(draft));
+ const target=readHostedTreasuryTarget(bytes,sha(bytes));
+ assert.deepEqual(target,draft);
+ assert.throws(()=>readPinnedTreasuryArtifact(bytes,'0'.repeat(64)),/Untrusted/);
+ const extra=Buffer.from(JSON.stringify({...draft,user:'orio_base_admin'}));
+ assert.throws(()=>readHostedTreasuryTarget(extra,sha(extra)),/Invalid hosted/);
+ const db={DBInstanceArn:'arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod',DbiResourceId:target.databaseResourceId,
+  DBName:'orio_base_ledger',DBInstanceStatus:'available',Engine:'postgres',Endpoint:{Address:target.databaseHost,Port:5432},
+  StorageEncrypted:true,PubliclyAccessible:false,IAMDatabaseAuthenticationEnabled:true};
+ const lookup=(changes:Partial<typeof db>={},account:string=target.account,role='orio-base-treasury-stager')=>(...args:string[])=>{
+  if(args[0]==='sts')return {Account:account,Arn:`arn:aws:sts::${account}:assumed-role/${role}/fixture`};
+  assert.deepEqual(args,['rds','describe-db-instances','--db-instance-identifier','orio-base-ledger-prod']);
+  return {DBInstances:[{...db,...changes}]};
+ };
+ verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup());
+ assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},'710096437887')),/Unexpected Treasury AWS account/);
+ assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},target.account,'orio-base-treasury-poster')),/Unexpected Treasury AWS role/);
+ for(const changes of [{PubliclyAccessible:true},{IAMDatabaseAuthenticationEnabled:false},{DbiResourceId:'db-OTHER100'}])
+  assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup(changes)),/Unexpected physical/);
+ assert.throws(()=>hostedTreasuryConnection(target,treasuryStageLogin,Buffer.from('untrusted'),{}),/Invalid private Treasury transport/);
+});
+
 test('liquidity recommendations are capped and suppressed if held ETH alone explains low availability or outcomes are uncertain',()=>{
  const low={availableWei:'50',heldWei:'100',depositWei:'150',uncertainReservations:0,
   lowWaterAvailableWei:'75',targetDepositWei:'150',maxAdvisoryTopUpWei:'20'};
@@ -379,6 +464,7 @@ test('rotation opening ties the exact first company deposit to one all-ETH journ
    assert.equal(report.rotationOpening?.openingSha256,input.rotationOpening?.sha256);
    assert.equal(report.rotationOpening?.localLedgerReconciled,true);assert.equal(report.rotationOpening?.hostedLedgerReconciled,false);
    assert.equal(report.productionEvidence,false);assert.deepEqual(await reconcileLocalBaseGasTreasuryOpening(owner,input),report);
+   await assert.rejects(reconcileLocalBaseGasTreasuryOpening(owner,{...input,...fixture({rotation:true,currentDeposit:1000,laterGovernance:true})}),/paused opening baseline/);
    const balances=new Map((await ledger.balances()).map(row=>[row.id,row.units]));
    for(const account of customer)assert.equal(balances.get(account.id),account.units);
    await ledger.createAccount({id:'rotation_fixture_extra_eth',asset:'native:8453:ETH',normalSide:'debit',allowNegative:false});
