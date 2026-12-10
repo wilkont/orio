@@ -18,6 +18,34 @@ const digest=/^[a-f0-9]{64}(?![\s\S])/;
 const empty='0'.repeat(64);
 const endOfBlock=((1n<<256n)-1n).toString();
 const equal=(a:unknown,b:unknown)=>gasDigest(a)===gasDigest(b);
+const baseEntryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
+const weiWord=/^0x[0-9a-f]{64}(?![\s\S])/;
+
+export const hostedGasOpeningJournalSql=`SELECT c.authorization_id,c.evidence_digest,c.deposit_wei::text,
+  r.journal_sequence::text,j.event_hash FROM orio_gas.base_company_credit_commands c
+ JOIN orio_gas.base_company_credit_receipts r USING(authorization_id)
+ JOIN orio_ledger.journals j ON j.sequence=r.journal_sequence AND j.external_ref=c.receipt_ref
+ JOIN orio_settlement.receipt_claims s ON s.external_ref=c.receipt_ref
+ WHERE c.login_role='orio_base_treasury_credit_worker' AND c.deposit_before_wei=0
+   AND c.deposit_wei=c.deposit_after_wei AND c.deposit_wei=$1::numeric
+   AND j.idempotency_key='company-treasury:'||c.authorization_id
+   AND s.consumer='gas-funding' AND s.operation_id=j.idempotency_key
+   AND r.receipt=jsonb_build_object('status','HOSTED_COMPANY_GAS_CREDIT_RECORDED','authorizationId',c.authorization_id,
+     'evidenceDigest',c.evidence_digest,'journalSequence',r.journal_sequence::text,'depositWei',c.deposit_wei::text,
+     'companyNetworkFeeWei',(c.execution_fee_wei+c.l1_fee_wei+c.operator_fee_wei)::text,'financialExecutionEnabled',false)
+   AND (SELECT count(*) FROM orio_ledger.postings p WHERE p.journal_sequence=j.sequence)=3
+   AND NOT EXISTS (SELECT FROM (VALUES
+     ('gas_eth_available_8453','debit',c.deposit_wei),
+     ('gas_company_setup_expense_8453','debit',c.execution_fee_wei+c.l1_fee_wei+c.operator_fee_wei),
+     ('gas_company_contributed_capital_8453','credit',c.deposit_wei+c.execution_fee_wei+c.l1_fee_wei+c.operator_fee_wei)
+   ) AS expected(account_id,side,units) WHERE NOT EXISTS (
+     SELECT FROM orio_ledger.postings p JOIN orio_ledger.balances b ON b.id=p.account_id
+      WHERE p.journal_sequence=j.sequence AND p.account_id=expected.account_id AND p.side::text=expected.side
+        AND p.units::numeric=expected.units AND b.units::numeric=expected.units AND b.normal_side::text=expected.side
+        AND b.asset='native:8453:ETH' AND NOT b.allow_negative))
+   AND NOT EXISTS (SELECT FROM orio_gas.reservations WHERE quote->>'chainId'='8453')
+   AND NOT EXISTS (SELECT FROM orio_ledger.balances WHERE asset='native:8453:ETH' AND starts_with(id,'gas_eth_held_') AND units<>'0')
+ LIMIT 2`;
 
 /** Read-only evidence for the separate issuance authorization. The caller uses
  * verified admission and a hostname-verified TLS connection to the freshly
@@ -46,6 +74,21 @@ export async function observeHostedBaseLedgerOpening(input:{admission:Admission;
   throw Error('Opening requires the committed and closed Base reserve at the same finalized checkpoint');
 
  const c=commitment.configuration,checkpoint=reserve.checkpoint;
+ const roles=new Map(commitment.runtime.contracts.map(row=>[row.role,row.address]));
+ const paymaster=roles.get('paymaster');
+ if(!paymaster||roles.get('entry-point')!==baseEntryPoint)throw Error('Opening requires the approved Base Gas Treasury contracts');
+ const pin={blockHash:checkpoint.blockHash,requireCanonical:true};
+ const depositWords=await Promise.all([first,second].map(async source=>{
+  const [entryDeposit,viaPaymaster]=await Promise.all([
+   source.request('eth_call',[{to:baseEntryPoint,data:'0x70a08231'+paymaster.slice(2).padStart(64,'0')},pin]),
+   source.request('eth_call',[{to:paymaster,data:'0xc399ec88'},pin]),
+  ]);
+  if(typeof entryDeposit!=='string'||!weiWord.test(entryDeposit)||BigInt(entryDeposit)===0n||entryDeposit!==viaPaymaster)
+   throw Error('Opening Gas Treasury deposit is missing or differs from the paymaster');
+  return entryDeposit;
+ }));
+ if(depositWords[0]!==depositWords[1])throw Error('Opening Gas Treasury providers disagree');
+ const depositWei=BigInt(depositWords[0]!).toString();
  const asset=`erc20:8453:${c.master}`;
  const client=await input.connect();
  try{
@@ -89,7 +132,14 @@ export async function observeHostedBaseLedgerOpening(input:{admission:Admission;
     AND NOT EXISTS (SELECT FROM orio_ledger.balances WHERE asset IN ($2,$3) AND units<>'0') AS closed`,
    [c.id,asset,`erc20:8453:${c.currency}`])).rows;
   if(clean?.closed!==true)throw Error('The closed ledger has monetary activity or balances');
-  const ledger=await ControlLedger.verifySnapshot(client);
+  const treasury=(await client.query<{authorization_id:string;evidence_digest:string;deposit_wei:string;
+    journal_sequence:string;event_hash:string}>(hostedGasOpeningJournalSql,[depositWei])).rows;
+  const gas=treasury[0];
+  if(treasury.length!==1||!gas||gas.deposit_wei!==depositWei||
+     ![gas.authorization_id,gas.evidence_digest,gas.event_hash].every(d=>digest.test(d)&&d!==empty)||
+     !/^[1-9][0-9]{0,18}(?![\s\S])/.test(gas.journal_sequence))
+   throw Error('Opening Gas Treasury deposit lacks its exact segregated hosted journal');
+  const ledger=await ControlLedger.verifySnapshot(client,{sequence:gas.journal_sequence,eventHash:gas.event_hash});
   if(!ledger.ok)throw Error('Production control ledger journal integrity failed');
   const finished=clock();
   if(!Number.isSafeInteger(finished)||finished<now||finished>=admission.expiresAt||finished-observedAt>300_000)
@@ -101,6 +151,8 @@ export async function observeHostedBaseLedgerOpening(input:{admission:Admission;
    runningAwsReadbackDigest:gasDigest(input.runningAwsReadback),databaseResourceId:admission.scope.databaseResourceId,
    writerVersionArn:admission.scope.functionVersionArn,writerCodeSha256Base64:admission.scope.codeSha256Base64,
    cursor:{...checkpoint,logIndex:endOfBlock},reserveDigest:gasDigest(reserve),ledgerHead:ledger.head,
+   gasTreasury:{paymaster,depositWei,authorizationId:gas.authorization_id,fundingEvidenceDigest:gas.evidence_digest,
+    journalSequence:gas.journal_sequence,journalEventHash:gas.event_hash},
    verifiedAtMs:finished,financialExecutionEnabled:false as const};
  }finally{
   try{await client.query('ROLLBACK');}finally{client.release();}

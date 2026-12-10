@@ -8,6 +8,7 @@ import { prepareBaseLedgerAccess } from '../scripts/prepare-base-ledger-access.t
 import { prepareHostedBaseGasClosure } from '../scripts/prepare-hosted-base-gas-closure.ts';
 import { prepareHostedBaseTreasuryCredit } from '../scripts/prepare-hosted-base-treasury-credit.ts';
 import { hostedTreasuryPrivilegesSql,probeHostedBaseTreasuryPrivileges } from '../src/base-gas-treasury-hosted.ts';
+import { hostedGasOpeningJournalSql } from '../src/base-ledger-opening.ts';
 import type { PoolClient } from 'pg';
 import { hostedGasStager } from '../src/base-gas-hosted-admission.ts';
 import { initialMonetaryState } from '../src/monetary-engine.ts';
@@ -216,6 +217,16 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       evidenceDigest:funding.evidenceDigest,journalSequence:'1',depositWei:'1000',companyNetworkFeeWei:'60',financialExecutionEnabled:false});
     assert.equal(query('SELECT count(*) FROM orio_gas.base_company_credit_receipts;',owner,database).stdout.trim(),'0');
     assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;',owner,database).stdout.trim(),'0');
+    const selectGas=(amount:string)=>`SELECT row_to_json(checked) FROM (${hostedGasOpeningJournalSql.replace('$1',amount)}) checked;`;
+    assert.equal(query(selectGas('1000'),owner,database).stdout.trim(),'');
+    const journalProof=query(`BEGIN; SET SESSION AUTHORIZATION ${treasuryWorker}; ${applyTreasury}
+      RESET SESSION AUTHORIZATION; ${selectGas('999')} ${selectGas('1000')} ROLLBACK;`,'postgres',database);
+    assert.equal(journalProof.status,0,journalProof.stderr);
+    const proofs=journalProof.stdout.trim().split('\n').map(line=>JSON.parse(line));
+    assert.equal(proofs.length,2);
+    assert.equal(proofs[1].authorization_id,funding.authorizationId);
+    assert.equal(proofs[1].deposit_wei,funding.depositWei);
+    assert.equal(proofs[1].journal_sequence,'1');
 
     const {quote,operationId,relayerAddress}=baseFeeFixture(), accounts=gasAccounts(quote),tx=quote.transactionId;
     const approval='a'.repeat(64),signed='b'.repeat(64),policy='c'.repeat(64),evidence='d'.repeat(64);

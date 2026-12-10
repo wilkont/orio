@@ -240,7 +240,30 @@ export async function verifyBaseGasTreasuryDeposit(input:Input&{transactionHash:
  const rotationGasOpening=await verifyPausedRotationGasState(input,p,scope,String(expected),{
   blockNumber:a.blockNumber,blockHash:a.blockHash,blockTimestamp:String(BigInt(a.includedAtMs)/1000n),
  });
+ let fixedGasOpening;
+ if(!scope.rotation&&p.expectedDepositBeforeWei==='0'){
+  const pin={blockHash:a.blockHash,requireCanonical:true},historicalDeposit='0x'+word(expected);
+  const contracts=runtime.contracts.filter(c=>[scope.controller,scope.authority,p.paymaster,entry].includes(c.address));
+  await Promise.all([input.first,input.second].map(async reader=>{
+   const call=(to:string,data:string)=>reader.request('eth_call',[{to,data},pin]);
+   const [commitment,opening,paymasterEnabled,owner,point,deposit,viaPaymaster]=await Promise.all([
+    call(scope.controller,'0x3c2b3f54'),call(scope.controller,'0x37935e27'),call(p.paymaster,'0xc7dee18f'),
+    call(p.paymaster,'0x8da5cb5b'),call(p.paymaster,'0xb0d691fe'),
+    call(entry,'0x70a08231'+word(p.paymaster)),call(p.paymaster,'0xc399ec88'),
+   ]);
+   if([commitment,opening,paymasterEnabled].some(value=>value!=='0x'+word(0n))||owner!=='0x'+word(scope.authority)||
+      point!=='0x'+word(entry)||deposit!==historicalDeposit||viaPaymaster!==deposit)
+    throw Error('Fixed-master company deposit requires the historical inactive controller and paused paymaster');
+   await Promise.all(contracts.map(async contract=>{
+    const code=await reader.request('eth_getCode',[contract.address,pin]);
+    if(typeof code!=='string'||code.length>49_154||!/^0x(?:[0-9a-f]{2})+(?![\s\S])/.test(code)||
+       sha(Buffer.from(code.slice(2),'hex'))!==contract.runtimeSha256)throw Error('Funding block runtime differs from the approved deployment');
+   }));
+  }));
+  fixedGasOpening={controller:scope.controller,checkpoint:{blockNumber:a.blockNumber,blockHash:a.blockHash},
+   controllerInactive:true as const,paymasterPaused:true as const};
+ }
  return {status:'FINALIZED_BASE_COMPANY_GAS_DEPOSIT_OBSERVED' as const,authorizationId:p.authorizationId,authorizationDigest,
   transactionHash,logIndex:input.logIndex,paymaster:p.paymaster,depositWei:p.depositWei,entryPointDepositWei:String(expected),
-  ...a,...(rotationGasOpening?{rotationGasOpening}:{}),ledgerPosted:false,financialExecutionEnabled:false};
+  ...a,...(rotationGasOpening?{rotationGasOpening}:{}),...(fixedGasOpening?{fixedGasOpening}:{}),ledgerPosted:false,financialExecutionEnabled:false};
 }

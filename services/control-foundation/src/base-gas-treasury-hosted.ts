@@ -62,7 +62,7 @@ export async function stageHostedBaseTreasuryCredit(input:Observation,target:Hos
    throw Error('Unbound hosted company Treasury target');
  const prepared=await prepareBaseCompanyGasAccounting(input);
  const {login,...command}=prepared.command;
- if(login!=='orio_base_treasury_credit_worker'||!prepared.observation.rotationGasOpening||
+ if(login!=='orio_base_treasury_credit_worker'||!(prepared.observation.rotationGasOpening||prepared.observation.fixedGasOpening)||
     command.depositBeforeWei!=='0'||command.depositAfterWei!==command.depositWei)
    throw Error('Hosted accounting requires the first company gas deposit');
  const proof={...command,contractSetDigest:target.contractSetDigest,firstProvider:target.firstProvider,secondProvider:target.secondProvider};
