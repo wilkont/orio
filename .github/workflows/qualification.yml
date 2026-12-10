@@ -110,3 +110,5 @@ jobs:
       - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-ledger-recovery-api.yaml'
       - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-gas-close-hosted-worker.json'
       - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-treasury-opening-access.json'
+      - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-wallet-admission-artifacts.yaml'
+      - run: '"$RUNNER_TEMP/orio-cfn-tests/bin/cfn-lint" --regions us-east-1 --template infrastructure/aws/base-wallet-admission-access.yaml'

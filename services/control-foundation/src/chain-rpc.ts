@@ -1,5 +1,6 @@
 import type { ChainReader } from './finalized-transfer.ts';
 import type { AutonomousReader } from './finalized-autonomous.ts';
+import { userOperationEventTopic } from './finalized-user-operation.ts';
 import {setTimeout as delay} from 'node:timers/promises';
 
 type Method = Parameters<ChainReader['request']>[0];
@@ -235,6 +236,30 @@ export class HttpsBaseRotationHistoryReader {
       const query={fromBlock:'0x'+from.toString(16),toBlock:'0x'+to.toString(16),address:group.address,topics:[group.topics]};
       return this.#rpc.request('eth_getLogs',[query],false,undefined,false,undefined,false,undefined,undefined,query);
     }));
+  }
+}
+
+/** Bound read-only discovery of one UserOperation hash at Base EntryPoint v0.8. */
+export class HttpsBaseWalletOperationHistoryReader implements ChainReader {
+  readonly sourceId:string;
+  readonly #rpc:ReadOnlyHttpsRpc;
+  readonly #hash:string;
+  constructor(configuration:ChainRpcConfiguration,userOperationHash:string,fetchImplementation:typeof fetch=fetch){
+    if(!/^0x[0-9a-f]{64}(?![\s\S])/.test(userOperationHash)||BigInt(userOperationHash)===0n)
+      throw Error('Invalid exact wallet operation hash');
+    this.#hash=userOperationHash;
+    this.#rpc=new ReadOnlyHttpsRpc(configuration,fetchImplementation);this.sourceId=this.#rpc.sourceId;
+  }
+  request(method:Parameters<ChainReader['request']>[0],params:unknown[]){
+    if(!['eth_chainId','eth_getBlockByNumber','eth_getTransactionReceipt'].includes(method))
+      throw Error('Unsupported wallet operation observation request');
+    return this.#rpc.request(method,params);
+  }
+  logs(from:bigint,to:bigint){
+    if(from<=0n||to<from||to-from>=200n)throw Error('Out-of-scope wallet operation history range');
+    const query={fromBlock:'0x'+from.toString(16),toBlock:'0x'+to.toString(16),address:'0x4337084d9e255ff0702461cf8895ce9e3b5ff108',
+      topics:[userOperationEventTopic,this.#hash]};
+    return this.#rpc.request('eth_getLogs',[query],false,undefined,false,undefined,false,undefined,undefined,query);
   }
 }
 

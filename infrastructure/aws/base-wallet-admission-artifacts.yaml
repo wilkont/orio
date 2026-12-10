@@ -1,0 +1,70 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private versioned ORIO wallet admission evidence, with no runtime or signing grants
+Parameters:
+  ArchiveKeyArn:
+    Type: String
+    AllowedPattern: 'arn:aws:kms:us-east-1:720232346199:key/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  Archive:
+    Type: AWS::S3::Bucket
+    Condition: Target
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: orio-base-wallet-admission-720232346199-useast1
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: false
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref ArchiveKeyArn
+  ArchivePolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: Target
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref Archive
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt Archive.Arn
+              - !Sub '${Archive.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - Sid: RequireExactArchiveKey
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${Archive.Arn}/*'
+            Condition:
+              ArnNotEqualsIfExists:
+                s3:x-amz-server-side-encryption-aws-kms-key-id: !Ref ArchiveKeyArn
+          - Sid: RequireCreateOnlyProofWrite
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${Archive.Arn}/proof/*'
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: '*'

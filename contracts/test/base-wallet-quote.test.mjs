@@ -11,8 +11,11 @@ import { HttpsBaseWalletSimulationReader } from '../../services/control-foundati
 import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulation.mjs';
 import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBaseWalletOperation } from '../sdk/base-wallet-signed-operation.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
-import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
+import { bindHostedBaseWalletAdmission,prepareHostedBaseWalletAdmission,retainHostedBaseWalletAdmission,
+ verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
+import { consumeHostedBaseWalletDispatchAttempt,prepareHostedBaseWalletDispatch }
+ from '../sdk/base-wallet-dispatch-preparation.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
 import { bindCompanyBaseBundleQuote } from '../../services/control-foundation/src/base-company-bundle-fees.ts';
@@ -22,7 +25,27 @@ import { companyBundleSigningApprovalBytes } from '../../services/control-founda
 import { fixtureKeyArn,kmsFixtureClient } from './helpers/kms-signing-fixture.mjs';
 import { companyBundleArchiveAuthorizationBytes,companyBundleArchiveWriteAuthorizationBytes,storeVersionedCompanyBaseBundleArchive,
  verifyVersionedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-archive-store.mjs';
+import { inspectHostedBaseWalletDispatchSession } from '../../services/control-foundation/src/base-wallet-dispatch-access.ts';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
+
+test('dispatch access inspection uses a read-only transaction and rejects excess privileges',async()=>{
+ const role='orio_base_wallet_dispatch_worker';
+ const calls=[];
+ const connect=(change={})=>async()=>({async query(sql){
+  calls.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:role,effective:role,tls:true,primary:true}]};
+  if(sql.startsWith('SELECT'))return {rows:[{claim:true,bind:false,create_schema_objects:false,elevated:false,direct_table_access:false,...change}]};
+  return {command:sql};
+ },release(){calls.push('release');}});
+ assert.deepEqual(await inspectHostedBaseWalletDispatchSession(connect()),{status:'HOSTED_BASE_WALLET_DISPATCH_ACCESS_VERIFIED',
+  claimExecuted:false,submitted:false,financialExecutionEnabled:false});
+ assert.equal(calls[0],'BEGIN READ ONLY');
+ assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
+ for(const change of [{claim:false},{bind:true},{direct_table_access:true},{create_schema_objects:true},{elevated:true}]){
+  await assert.rejects(inspectHostedBaseWalletDispatchSession(connect(change)),/unexpected permissions/);
+  assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
+ }
+});
 
 const address=n=>'0x'+n.toString(16).padStart(40,'0');
 const native='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
@@ -641,6 +664,63 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(ready.userOperationHash,hash);
  assert.equal(ready.status,'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET');
  assert.equal(ready.bundlerAdmissionVerified,false);
+ const hosted={...bindings,quoteInput:{...bindings.quoteInput,verified:{...bindings.quoteInput.verified,
+  runtime:{...bindings.quoteInput.verified.runtime,sources:['one','two']}}}};
+ const noConnect=async()=>assert.fail('Unverified wallet state must not open a database connection');
+ await assert.rejects(prepareHostedBaseWalletAdmission({...hosted,second:{...hosted.second,sourceId:'other'}},transport({})),/release-bound Base readers/);
+ await assert.rejects(prepareHostedBaseWalletAdmission(hosted,transport({values:{usedReservations:[true]}})),/reservation has changed/);
+ const preparedArchive=await prepareHostedBaseWalletAdmission(hosted,transport({}));
+ assert.deepEqual(JSON.parse(preparedArchive.bytes).report,ready);
+ assert(!preparedArchive.bytes.toString().includes(operation.signature));
+ const scope={bucket:'orio-base-wallet-admission-720232346199-useast1',contractSetDigest:hosted.quoteInput.verified.runtime.contractSetDigest,
+  firstProvider:'one',secondProvider:'two',encryptionKeyArn:'arn:aws:kms:us-east-1:720232346199:key/11111111-1111-1111-1111-111111111111'};
+ const version='exact-wallet-proof-version';
+ const metadata={$metadata:{httpStatusCode:200},VersionId:version,ServerSideEncryption:'aws:kms',SSEKMSKeyId:scope.encryptionKeyArn,
+  ChecksumType:'FULL_OBJECT',ChecksumSHA256:Buffer.from(preparedArchive.reference.sha256,'hex').toString('base64')};
+ const store=(patch={})=>({async send(command){
+  assert.equal(command.input.Key,'proof/'+preparedArchive.reference.sha256+'.json');
+  assert.equal(command.input.ExpectedBucketOwner,'720232346199');
+  if(command.constructor.name==='PutObjectCommand'){
+   assert.equal(command.input.IfNoneMatch,'*');
+   assert.equal(command.input.ChecksumSHA256,metadata.ChecksumSHA256);
+   assert.deepEqual(Buffer.from(command.input.Body),preparedArchive.bytes);
+   return metadata;
+  }
+  assert.equal(command.constructor.name,'GetObjectCommand');
+  assert.equal(command.input.VersionId,version);
+  return {...metadata,ContentType:'application/json',ContentLength:preparedArchive.bytes.length,
+   Body:{async *[Symbol.asyncIterator](){yield preparedArchive.bytes;}},...patch};
+ }});
+ const retained=await retainHostedBaseWalletAdmission(preparedArchive,scope,{client:store()});
+ assert.equal(retained.versionId,version);
+ let archiveAttempts=0;
+ await assert.rejects(retainHostedBaseWalletAdmission(preparedArchive,scope,{client:{async send(){
+  archiveAttempts++;throw Error('Ambiguous archive response');
+ }}}),/Ambiguous archive response/);
+ assert.equal(archiveAttempts,1);
+ await assert.rejects(bindHostedBaseWalletAdmission(retained,scope,noConnect,{client:store({VersionId:'other-version'})}),/version.*differs/);
+ await assert.rejects(bindHostedBaseWalletAdmission(retained,scope,noConnect,{client:store({ChecksumSHA256:Buffer.alloc(32).toString('base64')})}),/checksum metadata differs/);
+ await assert.rejects(bindHostedBaseWalletAdmission(retained,{...scope,secondProvider:'other'},noConnect,{client:store()}),/approved Base deployment/);
+ const statements=[];
+ const connection=async()=>({async query(sql,parameters){
+  statements.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:'orio_base_wallet_admission_worker',
+   effective:'orio_base_wallet_admission_worker',tls:true,primary:true}]};
+  if(sql.includes('bind_hosted_base_wallet_admission')){
+   const command=JSON.parse(parameters[0]);
+   assert.equal(command.userOperationHash,hash);
+   assert.equal(command.admissionDigest,ready.digest);
+   assert(!JSON.stringify(command).includes(operation.signature));
+   return {rows:[{receipt:{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',executionRef:'eip155:8453:userop:'+hash.slice(2),
+    admissionDigest:command.admissionDigest,reportSha256:command.reportSha256,archiveVersion:command.archiveVersion,
+    broadcastAuthorized:false,financialExecutionEnabled:false}}]};
+  }
+  return {command:sql};
+ },release(){statements.push('release');}});
+ const hostedBinding=await bindHostedBaseWalletAdmission(retained,scope,connection,{client:store()});
+ assert.equal(hostedBinding.receipt.broadcastAuthorized,false);
+ assert.equal(hostedBinding.receipt.archiveVersion,version);
+ assert.deepEqual(statements.slice(-2),['COMMIT','release']);
  const bundler={sourceId:'bundler',endpoint:'https://bundler.example/'};
  const methodHistory=[];
  const estimateTransport=(override={},chainId='0x2105',recommendation={maxFeePerGas:'0x10',maxPriorityFeePerGas:'0x1'},
@@ -678,6 +758,41 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(estimate.bundlerAdmissionVerified,false);
  assert.equal(estimate.submitted,false);
  assert.deepEqual(methodHistory,['eth_chainId','eth_supportedEntryPoints','eth_estimateUserOperationGas']);
+ const scopeDigest=gasDigest(['ORIO-BASE-WALLET-DISPATCH-SCOPE/v1','8453',entryPoint,
+  bindings.quoteInput.verified.runtime.contractSetDigest,bundler.sourceId,bundler.endpoint,null]);
+ const dispatch=await prepareHostedBaseWalletDispatch(bindings,hostedBinding.receipt,retained,bundler,scopeDigest,estimateTransport());
+ assert.equal(dispatch.claim.executionRef,hostedBinding.receipt.executionRef);
+ assert.equal(dispatch.claim.reportSha256,retained.sha256);
+ assert.equal(dispatch.claim.signedEnvelopeDigest,ready.signedEnvelopeDigest);
+ assert.match(dispatch.claim.signedRequestDigest,/^[a-f0-9]{64}$/);
+ assert.equal(dispatch.broadcastAuthorized,false);
+ assert(!JSON.stringify(dispatch).includes(operation.signature));
+ await assert.rejects(prepareHostedBaseWalletDispatch(bindings,hostedBinding.receipt,retained,
+  {...bundler,endpoint:'https://other.example/'},scopeDigest),/approved bundler/);
+ await assert.rejects(prepareHostedBaseWalletDispatch(bindings,hostedBinding.receipt,{...retained,versionId:'other'},
+  bundler,scopeDigest),/retained binding/);
+ await assert.rejects(prepareHostedBaseWalletDispatch(bindings,{...hostedBinding.receipt,executionRef:'different'},
+  retained,bundler,scopeDigest),/bound UserOperation/);
+ const dispatchStatements=[];
+ const dispatchRole='orio_base_wallet_dispatch_worker';
+ const dispatchConnection=(commit='COMMIT',login=dispatchRole)=>async()=>({async query(sql,parameters){
+  dispatchStatements.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login,effective:login,tls:true,primary:true}]};
+  if(sql.includes('claim_hosted_base_wallet_dispatch')){
+   assert.deepEqual(JSON.parse(parameters[0]),dispatch.claim);
+   const {executionRef,signedRequestDigest,bundlerScopeDigest,expiresAtMs}=dispatch.claim;
+   return {rows:[{receipt:{status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef,signedRequestDigest,
+    bundlerScopeDigest,expiresAtMs,submitted:false,financialExecutionEnabled:false}}]};
+  }
+  return {command:sql==='COMMIT'?commit:sql};
+ },release(){dispatchStatements.push('release');}});
+ const consumed=await consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection());
+ assert.equal(consumed.receipt.signedRequestDigest,dispatch.claim.signedRequestDigest);
+ assert.equal(consumed.broadcastAuthorized,false);
+ assert.deepEqual(dispatchStatements.slice(-2),['COMMIT','release']);
+ await assert.rejects(consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection('ROLLBACK')),/commit must be reconciled/);
+ await assert.rejects(consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection('COMMIT','orio_base_wallet_admission_worker')),
+  /Unexpected private hosted wallet dispatch session/);
  const pimlico={...bundler,pimlicoFeeTier:'standard'};
  await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport()),/fee observation in the authorized quote/);
  const observation=await observePimlicoBaseWalletFees(pimlico,{clock:()=>Date.parse(f.estimate.estimatedAt),
