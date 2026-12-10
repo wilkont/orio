@@ -5,6 +5,7 @@ import {HttpsReserveReader} from '../../services/control-foundation/src/chain-rp
 import {chainHash,chainObject,chainQuantity} from '../../services/control-foundation/src/chain-evidence.ts';
 import {gasDigest} from '../../services/control-foundation/src/gas-policy.ts';
 import {verifySignedBaseWalletOperation} from './base-wallet-signed-operation.mjs';
+import {quoteBaseWalletAction} from './base-wallet-quote.mjs';
 import {simulateReservedBaseWalletCalls} from './base-wallet-call-simulation.mjs';
 import {readExactPrivateArchiveVersion,writeExactPrivateArchiveVersion} from './base-company-bundle-archive-store.mjs';
 
@@ -139,8 +140,11 @@ export async function prepareHostedBaseWalletAdmission(input,transports={}){
     !Array.isArray(sources)||sources.length!==2||sources[0]!==firstProvider||sources[1]!==secondProvider)
    throw Error('Hosted wallet admission requires the release-bound Base readers');
  const report=await verifyBaseWalletReadyForBundlerCheck(bound,transports);
+ const {quote,walletActionDigest,feeBasisDigest}=quoteBaseWalletAction(bound.quoteInput);
+ if(quote.digest!==report.quoteDigest)throw Error('Archived wallet pricing differs from the committed quote');
  const operation={nonce:bound.operation.nonce,paymaster:bound.operation.paymasterAndData.slice(0,42)};
- const bytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider,secondProvider,operation,report})+'\n');
+ const pricing={walletActionDigest,feeBasisDigest};
+ const bytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider,secondProvider,operation,report,pricing})+'\n');
  return {bytes,reference:{sha256:sha(bytes),bytes:bytes.length}};
 }
 
@@ -155,18 +159,23 @@ export async function retainHostedBaseWalletAdmission(prepared,approvedScope,opt
  finally{if(!options.client)client.destroy();}
 }
 
+/** Read only the specified immutable proof version from the private archive. */
+export async function readHostedBaseWalletAdmissionArchive(reference,approvedScope,options={}){
+ reference=structuredClone(reference);
+ const archive=archiveTarget(reference,approvedScope);
+ if(typeof reference.versionId!=='string'||reference.versionId==='null'||!versionPattern.test(reference.versionId))
+  throw Error('Hosted wallet admission requires a retained proof version');
+ const storage=options.client??new S3Client({region:'us-east-1',maxAttempts:2,ignoreConfiguredEndpointUrls:true});
+ try{return await readExactPrivateArchiveVersion(storage,archive.scope,archive.key,reference);}
+ finally{if(!options.client)storage.destroy();}
+}
+
 /** Trusted private stager. Reads and authenticates the exact retained version
  * before opening a scoped database connection. No bundler endpoint is used. */
 export async function bindHostedBaseWalletAdmission(reference,approvedScope,connect,options={}){
  reference=structuredClone(reference);
  approvedScope=structuredClone(approvedScope);
- const archive=archiveTarget(reference,approvedScope);
- if(typeof reference.versionId!=='string'||reference.versionId==='null'||!versionPattern.test(reference.versionId))
-  throw Error('Hosted wallet admission requires a retained proof version');
- const storage=options.client??new S3Client({region:'us-east-1',maxAttempts:2,ignoreConfiguredEndpointUrls:true});
- let proofFile;
- try{proofFile=await readExactPrivateArchiveVersion(storage,archive.scope,archive.key,reference);}
- finally{if(!options.client)storage.destroy();}
+ const proofFile=await readHostedBaseWalletAdmissionArchive(reference,approvedScope,options);
  let envelope;
  try{envelope=chainObject(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(proofFile)));}
  finally{proofFile.fill(0);}

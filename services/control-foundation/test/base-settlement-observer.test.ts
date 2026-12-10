@@ -269,6 +269,7 @@ test('hosted wallet dispatch binds the approved bundler and readers to the final
 test('stages only the signed projection from the read-only wallet dispatch lookup and two finalized Base providers',async()=>{
  const sdk=new URL('../../../contracts/sdk/',import.meta.url);
  const {previewRecoveredHostedWalletGas}=await import(new URL('base-wallet-dispatch-gas.mjs',sdk).href);
+ const {withHostedBaseWalletGasEvidence}=await import(new URL('base-wallet-gas-evidence.mjs',sdk).href);
  const {issueHostedWalletGasClosureApproval,stageHostedWalletGasClosure,walletGasClosureApprovalBytes}=
   await import(new URL('base-wallet-gas-closure.mjs',sdk).href);
  const contractSetDigest=sha(runtimeManifest),bundler={sourceId:'fixture-bundler',endpoint:'https://bundler.example/'};
@@ -286,9 +287,10 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  const facts={chainId:'8453',userOperationHash,sender:quote.ownerRef,blockNumber:'11',transactionId:quote.transactionId,
   operationId,signedEnvelopeDigest,quoteDigest:quote.digest,callDigest:quote.operations[0]!.callDigest,authorizationDigest};
  const admissionDigest=gasDigest(facts);
- const proofBytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider:'first',secondProvider:'second',
+ const archiveEnvelope={schemaVersion:1,contractSetDigest,firstProvider:'first',secondProvider:'second',
   operation:{nonce:'7',paymaster},report:{...facts,digest:admissionDigest,status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',
-   entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false}}));
+   entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false}};
+ const proofBytes=Buffer.from(JSON.stringify({...archiveEnvelope,pricing:{walletActionDigest,feeBasisDigest}}));
  const expectedProofSha256=sha(proofBytes);
  const request={authority,bundler,reservation:{quote,authorizationDigest,feeBasisDigest,walletActionDigest},
   recovery:{proofBytes,expectedProofSha256,fromBlock:'11',throughBlock:'12',
@@ -328,6 +330,7 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  const identity=(login:string)=>({db:'orio_base_ledger',login,effective:login,tls:true,primary:true});
  const connectRead=async()=>({release(){},async query(sql:string){
   if(sql.startsWith('SELECT current_database'))return {rows:[identity('orio_base_wallet_dispatch_reader')]};
+  if(sql.includes('read_hosted_base_wallet_settlement_quote'))return {rows:[{reservation:{quote,authorizationDigest}}]};
   if(sql.includes('read_hosted_base_wallet_dispatch'))return {rows:[{receipt:{status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef,
    admissionDigest,signedRequestDigest,bundlerScopeDigest,claimedAtMs:'912001',expiresAtMs:'920000',submissionObserved:false,
    retryAuthorized:false}}]};
@@ -338,6 +341,40 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  assert.equal(projection.projection.chargeUnits,'700');
  assert.equal(projection.closureEvidence.command.nativeTransactionHash,tx);
  assert.equal(projection.closureEvidence.command.finalizedBlockHash,hash(12));
+ const bucket='orio-base-wallet-admission-720232346199-useast1',versionId=request.recovery.binding.archiveVersion;
+ const encryptionKeyArn='arn:aws:kms:us-east-1:720232346199:key/11111111-1111-1111-1111-111111111111';
+ const archiveScope={bucket,encryptionKeyArn,contractSetDigest,firstProvider:'first',secondProvider:'second'};
+ function archived(bytes:Buffer,changedVersion=false){
+  const sha256=sha(bytes);
+  const archiveClient={async send(command:{input:Record<string,unknown>}){
+   assert.deepEqual(command.input,{Bucket:bucket,ExpectedBucketOwner:'720232346199',Key:'proof/'+sha256+'.json',
+    VersionId:versionId,ChecksumMode:'ENABLED'});
+   return {$metadata:{httpStatusCode:200},VersionId:changedVersion?'other-version':versionId,
+    ServerSideEncryption:'aws:kms',SSEKMSKeyId:encryptionKeyArn,ChecksumType:'FULL_OBJECT',
+    ChecksumSHA256:Buffer.from(sha256,'hex').toString('base64'),ContentLength:bytes.length,ContentType:'application/json',
+    Body:{async *[Symbol.asyncIterator](){yield bytes;}}};
+  }};
+  const recovery={...request.recovery,binding:{...request.recovery.binding,reportSha256:sha256}};
+  return {input:{recovery,reference:{sha256,bytes:bytes.length,versionId},archiveScope,authority,bundler},archiveClient};
+ }
+ const retained=archived(proofBytes);
+ let loadedProof:Buffer|undefined;
+ const loaded=await withHostedBaseWalletGasEvidence(retained.input,{connectRead,archiveClient:retained.archiveClient},
+  async(bound:typeof request)=>{
+   loadedProof=bound.recovery.proofBytes;
+   return previewRecoveredHostedWalletGas(bound,{connect:connectRead,fetchImplementation});
+  });
+ assert.deepEqual(loaded,projection);
+ assert(loadedProof?.every(byte=>byte===0));
+ const rejectVersion=archived(proofBytes,true);
+ await assert.rejects(withHostedBaseWalletGasEvidence(rejectVersion.input,
+  {connectRead:async()=>assert.fail('Changed object version reached the database'),archiveClient:rejectVersion.archiveClient},
+  async()=>assert.fail('Unverified input reached staging')),/version.*differs/);
+ const legacy=archived(Buffer.from(JSON.stringify(archiveEnvelope)));
+ assert.equal(await withHostedBaseWalletGasEvidence({...legacy.input,legacyPricing:{walletActionDigest,feeBasisDigest}},
+  {connectRead,archiveClient:legacy.archiveClient},async(bound:typeof request)=>bound.reservation.quote.digest),quote.digest);
+ await assert.rejects(withHostedBaseWalletGasEvidence({...legacy.input,legacyPricing:{walletActionDigest,feeBasisDigest:'1'.repeat(64)}},
+  {connectRead,archiveClient:legacy.archiveClient},async()=>assert.fail('Changed pricing reached staging')),/differs from the committed quote/);
  const target={databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',databaseResourceId:'db-EXAMPLE1',
   functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-stage-prod:1',codeSha256:'c'.repeat(64)};
  const keys=generateKeyPairSync('ed25519'),trustKey=Buffer.from(keys.publicKey.export({type:'spki',format:'pem'}));
@@ -389,7 +426,8 @@ test('stages only the signed projection from the read-only wallet dispatch looku
  await assert.rejects(issueHostedWalletGasClosureApproval(request,issuer),/runtime differs at the finalized block/);
  assert.deepEqual(kmsCalls,[]);
  badHistoricalCode=false;
- const issued=await issueHostedWalletGasClosureApproval(request,issuer);
+ const issued=await withHostedBaseWalletGasEvidence(retained.input,{connectRead,archiveClient:retained.archiveClient},
+  async(bound:typeof request)=>issueHostedWalletGasClosureApproval(bound,issuer));
  assert.deepEqual(kmsCalls,['GetPublicKey','Sign']);
  assert.equal(issued.approval.evidenceDigest,body.evidenceDigest);
  assert.equal(issued.approval.expiresAt,now+300_000);
@@ -401,7 +439,9 @@ test('stages only the signed projection from the read-only wallet dispatch looku
   if(sql.includes('stage_hosted_wallet_close'))return {rows:[{digest:issuedDigest}]};
   return {rows:[]};
  }});
- assert.equal((await stageHostedWalletGasClosure({...request,approval:issued.approval},{...options,connectStage:stageIssued})).approvalDigest,issuedDigest);
+ const staged=await withHostedBaseWalletGasEvidence(retained.input,{connectRead,archiveClient:retained.archiveClient},
+  async(bound:typeof request)=>stageHostedWalletGasClosure({...bound,approval:issued.approval},{...options,connectStage:stageIssued}));
+ assert.equal(staged.approvalDigest,issuedDigest);
  wrongPublicKey=true;
  await assert.rejects(issueHostedWalletGasClosureApproval(request,issuer),/approval unavailable/);
  assert.deepEqual(kmsCalls.slice(2),['GetPublicKey']);
