@@ -48,7 +48,8 @@ const approval=(payload=permit)=>({payload,signature:sign(null,baseGasFundingApp
 
 function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;senderCode?:string;currentDeposit?:number;secondDeposit?:number;
  fallbackFee?:number; alteredInput?:boolean; wrongLog?:boolean; time?:number; rotation?:boolean; ambiguous?:boolean;
- wrongFactory?:boolean; enabled?:boolean; configured?:boolean; openingAnchorChanged?:boolean}={}){
+ wrongFactory?:boolean; enabled?:boolean; configured?:boolean; openingAnchorChanged?:boolean; laterGovernance?:boolean;
+ changedHistoricalRuntime?:boolean}={}){
  const runtime=opts.rotation?Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:[
   ['rotation-controller',controller],['launch-authority',authority],['paymaster',paymaster],['entry-point',entry],['wallet-factory',factory],
   ...(opts.ambiguous?[['controller',addr(21)]]:[]),
@@ -66,15 +67,19 @@ function fixture(opts:{pending?:number;active?:boolean;changedDeposit?:boolean;s
    return {number:included?'0x13':'0x14',hash:included?includedHash:finalHash,
     timestamp:hex(included?opts.time??now/1000-30:now/1000-10)};
   }
-  if(method==='eth_getCode')return params[0]===sender?opts.senderCode??'0x':'0x60';
+  if(method==='eth_getCode'){
+   if(opts.changedHistoricalRuntime&&params[0]===paymaster&&(params[1] as {blockHash:string}).blockHash===includedHash)return '0x61';
+   return params[0]===sender?opts.senderCode??'0x':'0x60';
+  }
   if(method==='eth_getTransactionCount'){
    assert.equal(params[0],sender);return hex(params[1]==='pending'?opts.pending??5:5);
   }
   if(method==='eth_call'){
    const {to,data}=params[0] as {to:string;data:string};
-   if(data==='0x3c2b3f54')return word(opts.active?1n:0n);
-   if(data==='0xc7dee18f')return word(opts.enabled?1n:0n);
-   if(data==='0x7cc96380'||data==='0x011a423c')return word(opts.configured?1n:0n);
+   const later=opts.laterGovernance&&(params[1] as {blockHash:string}).blockHash===finalHash;
+   if(data==='0x3c2b3f54')return word(opts.active||later?1n:0n);
+   if(data==='0xc7dee18f')return word(opts.enabled||later?1n:0n);
+   if(data==='0x7cc96380'||data==='0x011a423c')return word(opts.configured||later?1n:0n);
    if(data==='0xf4759746')return word(0n);
    if(data==='0x4b178bd3')return word(authority);
    if(data==='0x8da5cb5b')return word(authority);
@@ -135,6 +140,8 @@ test('rotation funding needs the pinned empty opening and proves exact company E
   transactionHash:txHash,logIndex:'4'});
  const observed=await verify({});
  assert.equal(observed.rotationGasOpening?.paymasterPaused,true);
+ assert.deepEqual(observed.rotationGasOpening?.checkpoint,{blockNumber:'19',blockHash:includedHash});
+ assert.deepEqual(await verify({laterGovernance:true}),observed);
  assert.equal(observed.rotationGasOpening?.depositWei,'1000');
  assert.equal(observed.rotationGasOpening?.hostedLedgerReconciled,false);
  assert.equal(observed.rotationGasOpening?.contractSetDigest,f.deployment.contractSetDigest);
@@ -149,6 +156,7 @@ test('rotation funding needs the pinned empty opening and proves exact company E
  await assert.rejects(verify({wrongFactory:true}),/factory bindings differ/);
  await assert.rejects(verify({secondDeposit:1001}),/deposits do not match/);
  await assert.rejects(verify({openingAnchorChanged:true}),/checkpoint changed/);
+ await assert.rejects(verify({changedHistoricalRuntime:true}),/Funding block runtime differs/);
  const unfunded=await prepareBaseCompanyGasAccounting({...fixture({rotation:true,currentDeposit:1000}),transactionHash:txHash,logIndex:'4'});
  assert.equal(unfunded.command.depositBeforeWei,'0');assert.equal(unfunded.command.depositAfterWei,'1000');
  assert.equal(unfunded.observation.rotationGasOpening?.controller,controller);assert.equal(unfunded.ledgerPosted,false);
@@ -165,8 +173,8 @@ test('treasury transport only reads the bound sender nonce and exact receipt/tra
  await assert.rejects(r.request('eth_sendRawTransaction' as never,['0x01']),/Unsupported/);
  assert.equal(reads,2);
 });
-test('hosted treasury staging proves the deposit before connecting and commits only exact receipts',async()=>{
- const funding={...fixture({rotation:true,currentDeposit:1000}),transactionHash:txHash,logIndex:'4'};
+test('hosted treasury staging proves the historical deposit after configuration and commits only exact receipts',async()=>{
+ const funding={...fixture({rotation:true,currentDeposit:1000,laterGovernance:true}),transactionHash:txHash,logIndex:'4'};
  const target:HostedBaseTreasuryTarget={account:'720232346199',region:'us-east-1',
   databaseHost:'orio-base-ledger-prod.fixture.us-east-1.rds.amazonaws.com',databaseResourceId:'db-FIXTURE100',
   releaseDigest:funding.deployment.releaseDigest,contractSetDigest:funding.deployment.contractSetDigest,
@@ -453,6 +461,7 @@ test('rotation opening ties the exact first company deposit to one all-ETH journ
    assert.equal(report.rotationOpening?.openingSha256,input.rotationOpening?.sha256);
    assert.equal(report.rotationOpening?.localLedgerReconciled,true);assert.equal(report.rotationOpening?.hostedLedgerReconciled,false);
    assert.equal(report.productionEvidence,false);assert.deepEqual(await reconcileLocalBaseGasTreasuryOpening(owner,input),report);
+   await assert.rejects(reconcileLocalBaseGasTreasuryOpening(owner,{...input,...fixture({rotation:true,currentDeposit:1000,laterGovernance:true})}),/paused opening baseline/);
    const balances=new Map((await ledger.balances()).map(row=>[row.id,row.units]));
    for(const account of customer)assert.equal(balances.get(account.id),account.units);
    await ledger.createAccount({id:'rotation_fixture_extra_eth',asset:'native:8453:ETH',normalSide:'debit',allowNegative:false});
