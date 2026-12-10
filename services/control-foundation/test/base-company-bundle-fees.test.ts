@@ -58,8 +58,8 @@ test('hosted gas admission binds the exact published release, providers, runtime
   evidenceDigest:initial.cost.evidenceDigest,signedPayloadDigest:'4'.repeat(64),issuedAt:now,expiresAt:now+60_000};
  const authorize=(fields=body)=>({...fields,signature:sign(null,hostedGasClosureApprovalBytes(fields),key.privateKey).toString('base64')});
  let observations=0;
- const peer=(label:string,wrongCode=false)=>{
-  const underlying=reader(label);
+ const peer=(label:string,wrongCode=false,reverted=false)=>{
+  const underlying=reader(label,{}, {reverted});
   return {sourceId:label,async request(method:string,params:unknown[]){
    observations++;
    if(method!=='eth_getCode')return underlying.request(method,params);
@@ -123,6 +123,17 @@ test('hosted gas admission binds the exact published release, providers, runtime
  assert.deepEqual(await stageHostedGasClosureCommand({...request,connect}),{
   status:'HOSTED_BASE_GAS_COMMAND_STAGED',approvalDigest:verified.approvalDigest,ledgerPosted:false});
  assert.equal(statements.at(-1),'COMMIT');
+ const inner=await previewFinalizedCompanyBaseGas(reader('first',{}, {reverted:true}),reader('second',{}, {reverted:true}),approval);
+ const innerTarget={...target,settlementKind:'COMPANY_PAID_USEROP_REVERT' as const};
+ const innerBody={...body,...innerTarget,evidenceDigest:inner.cost.evidenceDigest};
+ const innerRequest={...request,first:peer('first',false,true),second:peer('second',false,true),target:innerTarget,
+  approval:{...innerBody,signature:sign(null,hostedGasClosureApprovalBytes(innerBody),key.privateKey).toString('base64')}};
+ const admitted=await prepareHostedGasClosureCommand(innerRequest);
+ assert.equal(admitted.cost.outcome,'REVERT');
+ assert.equal(admitted.treasury.entryPointDecreaseWei,'1201');
+ assert.equal(admitted.treasury.relayerNetChangeWei,'81');
+ await assert.rejects(prepareHostedGasClosureCommand({...request,first:innerRequest.first,second:innerRequest.second}),/eligible finalized/);
+ await assert.rejects(prepareHostedGasClosureCommand({...innerRequest,first:request.first,second:request.second}),/eligible finalized/);
 });
 
 test('beneficiary, bundle, exact bytes, canonical transaction and a dedicated quote must match independently',async()=>{

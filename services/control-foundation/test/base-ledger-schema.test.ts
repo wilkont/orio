@@ -178,7 +178,7 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     const accepted={transactionId:tx,quoteDigest:quote.digest,signedPayloadDigest:signed,policyDigest:policy,cost,
       expiresAt:String(Date.now()+60_000),approvalDigest:approval,contractSetDigest:sha256(manifest),
       firstProvider:'first.example',secondProvider:'second.example',nativeTransactionHash:'0x'+'1'.repeat(64),
-      relayer:relayerAddress,entryPointDebitWei:'900',networkExpenseWei:'1120'};
+      relayer:relayerAddress,entryPointDebitWei:'900',networkExpenseWei:'1120',settlementKind:'SUCCESS'};
     const admit=(patch:Partial<typeof accepted>={})=>query(`SELECT orio_gas.stage_hosted_company_close(
       '${JSON.stringify({...accepted,...patch})}'::jsonb);`,hostedGasStager,database);
     assert.match(admit({signedPayloadDigest:'2'.repeat(64)}).stderr,/committed authorization/);
@@ -219,30 +219,36 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.equal(units(accounts.ethHeld),'0');
     assert.equal(units(accounts.prepaid),'1220');
 
-    const failedQuote=quoteGas({...quote,transactionId:'company-paid-outer-revert'},quote.estimatedAt);
-    const failedAccounts=gasAccounts(failedQuote),failedTx=failedQuote.transactionId,failedApproval='2'.repeat(64);
-    const failedPrepared='eip155:8453:reservation:'+'2'.repeat(64),failedOperation='eip155:8453:userop:'+'3'.repeat(64);
-    const failedHold=JSON.stringify([
+    function prepareFailure(kind:'outer'|'inner',id:string){
+      const failedQuote=quoteGas({...quote,transactionId:'company-paid-'+kind+'-revert'},quote.estimatedAt);
+      const failedAccounts=gasAccounts(failedQuote),failedTx=failedQuote.transactionId,failedApproval=id.repeat(64);
+      const failedPrepared='eip155:8453:reservation:'+failedApproval,failedOperation='eip155:8453:userop:'+failedApproval;
+      // Use distinct reservation and UserOperation references in the shared replay registry.
+      const operationRef=failedOperation.replace(/.$/,'f');
+      const failedHold=JSON.stringify([
       {accountId:failedAccounts.held,side:'credit',units:failedQuote.maximumPaymentUnits},
       {accountId:'fixture_customer_cash',side:'debit',units:failedQuote.maximumPaymentUnits},
       {accountId:failedAccounts.ethHeld,side:'debit',units:failedQuote.maximumNetworkWei},
       {accountId:'fixture_company_capital',side:'credit',units:failedQuote.maximumNetworkWei},
     ]);
-    const failedReservation=query(`SELECT orio_ledger.create_account('${failedAccounts.held}','${failedQuote.paymentAsset}','credit',false);
+      const failedReservation=query(`SELECT orio_ledger.create_account('${failedAccounts.held}','${failedQuote.paymentAsset}','credit',false);
       SELECT orio_ledger.create_account('${failedAccounts.ethHeld}','native:8453:ETH','debit',false);
       INSERT INTO orio_gas.reservations
         SELECT '${failedTx}','${JSON.stringify(failedQuote)}'::jsonb,repeat('2',64),j.sequence
-        FROM orio_ledger.post_journal('failure-hold','failure-hold','Synthetic failed Base hold','${failedHold}'::jsonb) j;
+        FROM orio_ledger.post_journal('${kind}-hold','${kind}-hold','Synthetic failed Base hold','${failedHold}'::jsonb) j;
       INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES('${failedTx}','${operationId}','${failedPrepared}');
       INSERT INTO orio_gas.signing_preparations VALUES('${failedTx}','${operationId}','${failedPrepared}','0x'||repeat('2',64));
-      INSERT INTO orio_gas.execution_bindings VALUES('${failedTx}','${operationId}','${failedOperation}','${signed}');`,owner,database);
-    assert.equal(failedReservation.status,0,failedReservation.stderr);
-    const failedCommand={transactionId:failedTx,quoteDigest:failedQuote.digest,approvalDigest:failedApproval,
-      nativeTransactionHash:'0x'+'2'.repeat(64),entryPointDebitWei:'0',
-      cost:{...cost,outcome:'REVERT',executionRef:failedOperation,evidenceDigest:'3'.repeat(64)} as GasCost};
+      INSERT INTO orio_gas.execution_bindings VALUES('${failedTx}','${operationId}','${operationRef}','${signed}');`,owner,database);
+      assert.equal(failedReservation.status,0,failedReservation.stderr);
+      return {failedAccounts,failedCommand:{transactionId:failedTx,quoteDigest:failedQuote.digest,approvalDigest:failedApproval,
+        nativeTransactionHash:'0x'+failedApproval,entryPointDebitWei:kind==='outer'?'0':'1201',
+        settlementKind:kind==='outer'?'COMPANY_PAID_OUTER_REVERT':'COMPANY_PAID_USEROP_REVERT',
+        cost:{...cost,outcome:'REVERT',executionRef:operationRef,evidenceDigest:failedApproval} as GasCost}};
+    }
+    const {failedAccounts,failedCommand}=prepareFailure('outer','2');
     assert.match(admit({...failedCommand,entryPointDebitWei:'1'}).stderr,/does not match Base network expense/);
-    assert.equal(admit(failedCommand).stdout.trim(),failedApproval);
-    const closeFailure=`SELECT orio_gas.apply_hosted_company_close('${failedApproval}');`;
+    assert.equal(admit(failedCommand).stdout.trim(),failedCommand.approvalDigest);
+    const closeFailure=`SELECT orio_gas.apply_hosted_company_close('${failedCommand.approvalDigest}');`;
     assert.match(query(closeFailure,gasWorker,database).stderr,/Insufficient|negative balance/i);
     assert.equal(query(counts,owner,database).stdout.trim(),'1|1|1|6');
     const relayerTopUp=query(`SELECT orio_ledger.post_journal('fixture-relayer-top-up','fixture-relayer-top-up','Synthetic company ETH',
@@ -259,6 +265,20 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.equal(units(accounts.ethAvailable),'3780');
     assert.equal(units(failedAccounts.ethHeld),'0');
     assert.equal(units(accounts.prepaid),'3560');
+    assert.equal(units(accounts.reimbursement),'1120');
+    const innerFailure=prepareFailure('inner','3');
+    assert.match(admit({...innerFailure.failedCommand,settlementKind:'COMPANY_PAID_OUTER_REVERT'}).stderr,/does not match Base network expense/);
+    assert.equal(admit(innerFailure.failedCommand).stdout.trim(),innerFailure.failedCommand.approvalDigest);
+    const closeInner=`SELECT orio_gas.apply_hosted_company_close('${innerFailure.failedCommand.approvalDigest}');`;
+    const innerReceipt=query(closeInner,gasWorker,database);
+    assert.equal(innerReceipt.status,0,innerReceipt.stderr);
+    assert.equal(innerReceipt.stdout,failureReceipt.stdout);
+    assert.equal(query(closeInner,gasWorker,database).stdout,innerReceipt.stdout);
+    assert.equal(query(counts,owner,database).stdout.trim(),'3|3|3|10');
+    assert.equal(units(companyRelayer),'241');
+    assert.equal(units(accounts.ethAvailable),'4919');
+    assert.equal(units(innerFailure.failedAccounts.ethHeld),'0');
+    assert.equal(units(accounts.prepaid),'5900');
     assert.equal(units(accounts.reimbursement),'1120');
   } finally {
     docker(['rm', '--force', name]);

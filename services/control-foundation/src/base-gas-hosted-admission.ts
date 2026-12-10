@@ -25,7 +25,7 @@ type Target=Pick<HostedGasClosureApproval,typeof scopeKeys[number]>;
 export interface HostedGasClosureApproval {
  releaseDigest:string; contractSetDigest:string; databaseResourceId:string; databaseHost:string; functionVersionArn:string; codeSha256:string;
  policyDigest:string; firstProvider:string; secondProvider:string; transactionId:string; operationId:string;
- settlementKind:'SUCCESS'|'COMPANY_PAID_OUTER_REVERT';
+ settlementKind:'SUCCESS'|'COMPANY_PAID_OUTER_REVERT'|'COMPANY_PAID_USEROP_REVERT';
  transactionHash:string; executionRef:string; quoteDigest:string; evidenceDigest:string; signedPayloadDigest:string;
  issuedAt:number; expiresAt:number; signature:string;
 }
@@ -50,7 +50,7 @@ export async function prepareHostedGasClosureCommand(input:{
     !/^db-[A-Z0-9]{8,64}(?![\s\S])/.test(a.databaseResourceId)||
     !/^orio-base-ledger-prod\.[a-z0-9]+\.us-east-1\.rds\.amazonaws\.com(?![\s\S])/.test(a.databaseHost)||
     !versionArn.test(a.functionVersionArn)||
-    !['SUCCESS','COMPANY_PAID_OUTER_REVERT'].includes(a.settlementKind)||
+    !['SUCCESS','COMPANY_PAID_OUTER_REVERT','COMPANY_PAID_USEROP_REVERT'].includes(a.settlementKind)||
     ![a.firstProvider,a.secondProvider].every(id=>typeof id==='string'&&provider.test(id))||
     a.firstProvider===a.secondProvider||first.sourceId!==a.firstProvider||second.sourceId!==a.secondProvider||
     ![a.transactionId,a.operationId].every(id=>typeof id==='string'&&reference.test(id))||
@@ -84,10 +84,11 @@ export async function prepareHostedGasClosureCommand(input:{
   return rows[0];
  });
  const result=await (async()=>{
-  if(a.settlementKind==='SUCCESS'){
-   const success=await previewFinalizedCompanyBaseGas(first,second,receipt);
-   if(success.projection.status!=='PROJECTED')throw Error('Hosted gas approval does not match eligible finalized evidence');
-   return success;
+  if(a.settlementKind!=='COMPANY_PAID_OUTER_REVERT'){
+   const included=await previewFinalizedCompanyBaseGas(first,second,receipt);
+   if(a.settlementKind==='SUCCESS'?included.projection.status!=='PROJECTED':included.cost.outcome!=='REVERT')
+     throw Error('Hosted gas approval does not match eligible finalized evidence');
+   return included;
   }
   const failure=await observeFinalizedCompanyOuterRevert(first,second,{...receipt,expectedPaymasterRuntimeSha256:proofs[1]!.runtimeSha256});
   if(failure.holdReleaseEvidence!=='NONCE_UNCHANGED_AFTER_EXPIRY')
@@ -139,6 +140,7 @@ export async function stageHostedGasClosureCommand(input:Parameters<typeof prepa
    firstProvider:verified.target.firstProvider,secondProvider:verified.target.secondProvider,
    nativeTransactionHash:verified.nativeTransactionHash,relayer:verified.relayer,
    entryPointDebitWei:verified.treasury.entryPointDecreaseWei,networkExpenseWei:verified.treasury.relayerNetworkExpenseWei,
+   settlementKind:verified.target.settlementKind,
   });
   const result=await client.query<{digest:string}>('SELECT orio_gas.stage_hosted_company_close($1::jsonb) AS digest',[payload]);
   if(result.rows.length!==1||result.rows[0]?.digest!==verified.approvalDigest)throw Error('Unexpected hosted gas staging receipt');
