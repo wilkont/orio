@@ -26,6 +26,9 @@ test('readback preparation binds its configuration to the exact diagnostic canar
   assert.equal(canaryReport.objectKey, 'proof/' + expected.reference.sha256 + '.json');
   assert.equal(canaryReport.checksumSha256Base64, createHash('sha256').update(expected.bytes).digest('base64'));
   assert.equal(run('canary', canaryPath).status, 1);
+  assert.equal(run('publish-canary', configurationPath, key).status, 1);
+  assert.equal(run('publish-canary', configurationPath, 'alias/unreviewed', '--apply').status, 1);
+  assert.match(run('publish-canary', canaryPath, key, '--apply').stderr, /Output already exists/);
 
   for (const args of [
     [host, key, 'null', 'primary', 'secondary'],
