@@ -1,6 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: One ORIO Base read-only RPC gateway in the isolated, inspected egress VPC.
 Parameters:
+  WalletHistory:
+    Type: String
+    AllowedValues: [disabled, enabled]
+    Default: disabled
   Gateway:
     Type: String
     AllowedValues: [primary, secondary]
@@ -164,7 +168,9 @@ Resources:
           ReadonlyRootFilesystem: true
           LinuxParameters: {Capabilities: {Drop: [ALL]}}
           PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
-          Environment: [{Name: ORIO_RPC_UPSTREAM_HOST, Value: !Ref ProviderHostname}]
+          Environment:
+            - {Name: ORIO_RPC_UPSTREAM_HOST, Value: !Ref ProviderHostname}
+            - {Name: ORIO_RPC_WALLET_HISTORY, Value: !Ref WalletHistory}
           Secrets:
             - Name: ORIO_RPC_UPSTREAM_URL
               ValueFrom: !Sub 'arn:aws:secretsmanager:us-east-1:720232346199:secret:orio/base-rpc/${Gateway}-${ProviderSecretSuffix}:url::'

@@ -3,6 +3,8 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { baseRpcGatewayReader, createBaseRpcGateway } from '../src/base-rpc-gateway.ts';
+import { baseWalletEntryPoint } from '../src/chain-rpc.ts';
+import { userOperationEventTopic } from '../src/base-entry-point-event.ts';
 
 const settings = { ORIO_RPC_UPSTREAM_HOST: 'provider.example.com',
   ORIO_RPC_UPSTREAM_URL: 'https://provider.example.com/v2/private-path-fixture', ORIO_RPC_UPSTREAM_BEARER: 'private-bearer-fixture' };
@@ -55,4 +57,34 @@ test('gateway rejects endpoint substitution, URL credentials, and disabled TLS b
     'https://provider.example.com/?query-secret=value', 'https://provider.example.com/#fragment'])
     assert.throws(() => baseRpcGatewayReader({ ...settings, ORIO_RPC_UPSTREAM_URL }), /Invalid Base RPC gateway configuration/);
   assert.throws(() => baseRpcGatewayReader({ ...settings, NODE_TLS_REJECT_UNAUTHORIZED: '0' }), /Invalid Base RPC gateway configuration/);
+});
+
+test('opt-in wallet history permits one nonzero UserOperation hash over at most 200 blocks',async t=>{
+ const calls:unknown[]=[];
+ const transport:typeof fetch=async(_url,init)=>{
+  calls.push(JSON.parse(String(init?.body)));
+  return Response.json({jsonrpc:'2.0',id:1,result:[]});
+ };
+ const exact={address:baseWalletEntryPoint,fromBlock:'0xa',toBlock:'0xd1',
+  topics:[userOperationEventTopic,'0x'+'1'.repeat(64)]};
+ await assert.rejects(baseRpcGatewayReader(settings,transport).request('eth_getLogs',[exact]),/Unsupported/);
+ const server=createBaseRpcGateway(baseRpcGatewayReader({...settings,ORIO_RPC_WALLET_HISTORY:'enabled'},transport)).listen(0,'127.0.0.1');
+ t.after(()=>server.close());
+ await once(server,'listening');
+ const url=`http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+ const rpc=(method:string,params:unknown[])=>fetch(url,{method:'POST',body:payload(method,params),
+  headers:{'Content-Type':'application/json'}});
+ for(const filter of [{...exact,toBlock:'0xd2'},{...exact,toBlock:'0x9'},{...exact,fromBlock:'0x0'},
+  {...exact,fromBlock:'0x0a'},{...exact,fromBlock:'latest'},{...exact,topics:[userOperationEventTopic]},
+  {...exact,topics:[userOperationEventTopic,'0x'+'0'.repeat(64)]},{...exact,topics:[userOperationEventTopic,null]},
+  {...exact,topics:['0x'+'2'.repeat(64),exact.topics[1]]},{...exact,topics:[userOperationEventTopic,[exact.topics[1]]]},
+  {...exact,address:'0x'+'2'.repeat(40)},{...exact,blockHash:'0x'+'3'.repeat(64)}])
+  assert.equal((await rpc('eth_getLogs',[filter])).status,502);
+ assert.equal((await rpc('eth_getLogs',[exact,{}])).status,502);
+ assert.equal((await rpc('eth_sendUserOperation',[])).status,502);
+ assert.equal(calls.length,0);
+ const result=await rpc('eth_getLogs',[exact]);
+ assert.equal(result.status,200);
+ assert.deepEqual(await result.json(),{jsonrpc:'2.0',id:1,result:[]});
+ assert.deepEqual(calls,[JSON.parse(payload('eth_getLogs',[exact]))]);
 });
