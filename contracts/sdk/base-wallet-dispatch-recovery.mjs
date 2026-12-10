@@ -32,7 +32,7 @@ export function readDispatchProof({proofBytes,expectedProofSha256,binding}){
 
 /** Recover the immutable attempt after an uncertain commit or HTTP acknowledgement.
  * A snapshot with no recorded attempt supplies no permission to retry. */
-export async function readHostedBaseWalletDispatchAttempt(input,connect){
+export async function readHostedBaseWalletDispatchAttempt(input,connect,{readOnlyLogin=false}={}){
  const {contractSetDigest,facts,admissionDigest,executionRef}=readDispatchProof(input);
  const {transactionId,operationId,signedEnvelopeDigest}=facts;
  const {archiveVersion,reportSha256}=input.binding;
@@ -47,7 +47,7 @@ export async function readHostedBaseWalletDispatchAttempt(input,connect){
  try{
   await client.query('BEGIN READ ONLY');
   const {rows:[identity]}=await client.query(dispatchIdentityQuery);
-  verifyDispatchIdentity(identity);
+  verifyDispatchIdentity(identity,readOnlyLogin?'orio_base_wallet_dispatch_reader':'orio_base_wallet_dispatch_worker');
   const {rows}=await client.query('SELECT orio_gas.read_hosted_base_wallet_dispatch($1::jsonb) AS receipt',[JSON.stringify(command)]);
   const {status,signedRequestDigest,bundlerScopeDigest,claimedAtMs,expiresAtMs,submissionObserved,retryAuthorized,...identityResult}=
    chainObject(rows[0]?.receipt);

@@ -317,6 +317,13 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       expiresAtMs:dispatch.expiresAtMs,submitted:false,financialExecutionEnabled:false});
     const found=readAttempt();
     assert.equal(found.status,0,found.stderr);
+    const dispatchReader='orio_base_wallet_dispatch_reader';
+    assert.match(query('SELECT current_user;',dispatchReader,database).stderr,/not permitted to log in|authentication failed/);
+    assert.equal(query(`ALTER ROLE ${dispatchReader} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+    assert.equal(readAttempt({},dispatchReader).stdout,found.stdout);
+    assert.match(claimWallet({},dispatchReader).stderr,/permission denied/);
+    assert.match(bindWallet({},dispatchReader).stderr,/permission denied/);
+    assert.match(query('SELECT * FROM orio_gas.hosted_base_wallet_dispatch_claims;',dispatchReader,database).stderr,/permission denied/);
     const {claimedAtMs,...recovered}=JSON.parse(found.stdout);
     assert(BigInt(claimedAtMs)<BigInt(dispatch.expiresAtMs));
     assert.deepEqual(recovered,{status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef:operation,
@@ -449,6 +456,93 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.equal(units(innerFailure.failedAccounts.ethHeld),'0');
     assert.equal(units(accounts.prepaid),'5900');
     assert.equal(units(accounts.reimbursement),'1120');
+
+    const walletCloseSql=await readFile(new URL('../pending-migrations/base-hosted-wallet-gas-closure.sql',import.meta.url),'utf8');
+    assert.match(query(walletCloseSql,owner,database,'disable').stderr,/paused private ledger owner over TLS/);
+    const walletCloseInstalled=query(walletCloseSql,owner,database);
+    assert.equal(walletCloseInstalled.status,0,walletCloseInstalled.stderr);
+    assert.equal(query('SELECT count(*) FROM orio_gas.hosted_close_native_receipts;',owner,database).stdout.trim(),'3');
+    const walletStager='orio_base_wallet_gas_stager',walletCloser='orio_base_wallet_gas_worker';
+    for(const role of [walletStager,walletCloser]){
+      assert.match(query('SELECT current_user;',role,database).stderr,/not permitted to log in|authentication failed/);
+      assert.equal(query(`ALTER ROLE ${role} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+      for(const statement of ['SELECT * FROM orio_gas.hosted_wallet_close_evidence;',
+        'SELECT * FROM orio_gas.hosted_close_native_receipts;',
+        'SELECT orio_gas.apply_bound_base_close(NULL);'])
+        assert.match(query(statement,role,database).stderr,/permission denied/);
+    }
+
+    const inclusive=baseFeeFixture('ENTRYPOINT_INCLUSIVE','0',Date.now());
+    const walletQuote=quoteGas({...inclusive.quote,transactionId:'wallet-inclusive-close'},inclusive.quote.estimatedAt);
+    const walletAccounts=gasAccounts(walletQuote),walletTx=walletQuote.transactionId,walletOp=inclusive.operationId;
+    const walletReservation='0x'+'4'.repeat(64),walletUserOp='0x'+'5'.repeat(64);
+    const walletPrepared='eip155:8453:reservation:'+walletReservation.slice(2);
+    const walletExecution='eip155:8453:userop:'+walletUserOp.slice(2);
+    const walletHold=JSON.stringify([
+      {accountId:walletAccounts.held,side:'credit',units:walletQuote.maximumPaymentUnits},
+      {accountId:'fixture_customer_cash',side:'debit',units:walletQuote.maximumPaymentUnits},
+      {accountId:walletAccounts.ethHeld,side:'debit',units:walletQuote.maximumNetworkWei},
+      {accountId:'fixture_company_capital',side:'credit',units:walletQuote.maximumNetworkWei},
+    ]);
+    const walletSetup=query(`SELECT orio_ledger.create_account('${walletAccounts.held}','${walletQuote.paymentAsset}','credit',false);
+      SELECT orio_ledger.create_account('${walletAccounts.ethHeld}','native:8453:ETH','debit',false);
+      INSERT INTO orio_gas.reservations
+        SELECT '${walletTx}','${JSON.stringify(walletQuote)}'::jsonb,repeat('1',64),j.sequence
+        FROM orio_ledger.post_journal('wallet-hold','wallet-hold','Synthetic inclusive wallet hold','${walletHold}'::jsonb) j;
+      INSERT INTO orio_gas.submissions(transaction_id,operation_id,execution_ref) VALUES('${walletTx}','${walletOp}','${walletPrepared}');
+      INSERT INTO orio_gas.signing_preparations VALUES('${walletTx}','${walletOp}','${walletPrepared}','0x'||repeat('1',64));`,owner,database);
+    assert.equal(walletSetup.status,0,walletSetup.stderr);
+    const walletAdmission={...walletCommand,transactionId:walletTx,operationId:walletOp,quoteDigest:walletQuote.digest,
+      callDigest:walletQuote.operations[0]!.callDigest,reservationId:walletReservation,userOperationHash:walletUserOp,
+      blockTimestamp:String(Math.floor(Date.now()/1000))};
+    const walletBinding=bindWallet(walletAdmission);
+    assert.equal(walletBinding.status,0,walletBinding.stderr);
+    const walletDispatch={...dispatch,transactionId:walletTx,operationId:walletOp,executionRef:walletExecution,
+      expiresAtMs:String(Date.parse(walletQuote.expiresAt)-1)};
+    const closure={transactionId:walletTx,quoteDigest:walletQuote.digest,signedEnvelopeDigest:signed,
+      admissionDigest:walletAdmission.admissionDigest,reportSha256:walletAdmission.reportSha256,archiveVersion:walletAdmission.archiveVersion,
+      signedRequestDigest:walletDispatch.signedRequestDigest,bundlerScopeDigest:walletDispatch.bundlerScopeDigest,
+      contractSetDigest:walletAdmission.contractSetDigest,firstProvider:walletAdmission.firstProvider,secondProvider:walletAdmission.secondProvider,
+      nativeTransactionHash:'0x'+'6'.repeat(64),observedBlockTimestamp:walletAdmission.blockTimestamp,policyDigest:policy,
+      eventRef:'eip155:8453/tx:0x'+'6'.repeat(64)+'/log:2',finalizedBlockHash:'0x'+'8'.repeat(64),releaseApprovalSetDigest:'0x'+'9'.repeat(64),
+      approvalDigest:'7'.repeat(64),expiresAtMs:String(Date.now()+60_000),
+      cost:{...cost,operationId:walletOp,executionRef:walletExecution,l1DataWei:'0',otherNetworkWei:'0'}};
+    const stageWalletClose=(patch:Partial<typeof closure>={},login=walletStager)=>query(
+      `SELECT orio_gas.stage_hosted_wallet_close('${JSON.stringify({...closure,...patch})}'::jsonb);`,login,database);
+    assert.match(stageWalletClose({},walletCloser).stderr,/permission denied/);
+    assert.match(stageWalletClose().stderr,/retained dispatch/);
+    const walletClaim=claimWallet(walletDispatch);
+    assert.equal(walletClaim.status,0,walletClaim.stderr);
+    closure.observedBlockTimestamp=query(`SELECT floor(extract(epoch FROM claimed_at))
+      FROM orio_gas.hosted_base_wallet_dispatch_claims WHERE transaction_id='${walletTx}';`,owner,database).stdout.trim();
+    assert.match(stageWalletClose({signedRequestDigest:'9'.repeat(64)}).stderr,/retained dispatch/);
+    assert.match(stageWalletClose({archiveVersion:'wrong-version'}).stderr,/retained dispatch/);
+    assert.match(stageWalletClose({observedBlockTimestamp:String(Math.ceil(Number(walletDispatch.expiresAtMs)/1000))}).stderr,/retained dispatch/);
+    assert.match(stageWalletClose({cost:{...closure.cost,outcome:'REVERT'}}).stderr,/successful EntryPoint-inclusive evidence/);
+    assert.match(stageWalletClose({cost:{...closure.cost,executionWei:'2001'}}).stderr,/exceed the committed authorization/);
+    assert.match(stageWalletClose({expiresAtMs:String(Date.now()-1000)}).stderr,/invalid wallet gas closure deadline/i);
+    assert.match(stageWalletClose({nativeTransactionHash:accepted.nativeTransactionHash}).stderr,/invalid hosted wallet gas command/i);
+    assert.match(stageWalletClose({nativeTransactionHash:accepted.nativeTransactionHash,
+      eventRef:'eip155:8453/tx:'+accepted.nativeTransactionHash+'/log:2'}).stderr,/hosted_close_native_receipts_pkey/);
+    assert.equal(query(counts,owner,database).stdout.trim(),'3|3|3|11');
+    assert.equal(stageWalletClose().stdout.trim(),closure.approvalDigest);
+    assert.equal(stageWalletClose().stdout.trim(),closure.approvalDigest);
+    assert.match(stageWalletClose({policyDigest:'8'.repeat(64)}).stderr,/Conflicting hosted wallet gas command/);
+    const closeWallet=`SELECT orio_gas.apply_hosted_wallet_close('${closure.approvalDigest}');`;
+    assert.match(query(closeWallet,walletStager,database).stderr,/permission denied/);
+    const walletSettled=query(closeWallet,walletCloser,database);
+    assert.equal(walletSettled.status,0,walletSettled.stderr);
+    const refund=String(BigInt(walletQuote.maximumPaymentUnits)-1000n);
+    const treasuryRelease=BigInt(walletQuote.maximumNetworkWei)-1000n;
+    assert.deepEqual(JSON.parse(walletSettled.stdout),{status:'SETTLED',actualNetworkWei:'1000',chargeUnits:'1000',
+      refundUnits:refund,remainderNumerator:'0',remainderDenominator:'1',reasons:[]});
+    assert.equal(query(closeWallet,walletCloser,database).stdout,walletSettled.stdout);
+    assert.equal(query(counts,owner,database).stdout.trim(),'4|4|3|13');
+    assert.equal(units(companyRelayer),'241');
+    assert.equal(units(walletAccounts.ethHeld),'0');
+    assert.equal(units(accounts.ethAvailable),String(4919n+treasuryRelease));
+    assert.equal(units(walletAccounts.prepaid),String(5900n+BigInt(refund)));
+    assert.equal(units(walletAccounts.reimbursement),'2120');
   } finally {
     docker(['rm', '--force', name]);
   }
