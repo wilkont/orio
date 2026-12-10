@@ -10,6 +10,9 @@ import { Contract, ContractFactory, Interface, JsonRpcProvider, Wallet, ZeroHash
 import { compileContracts } from './compile.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { baseAccountAuthorizationHash } from '../sdk/base-wallet-signed-operation.mjs';
+import { baseWalletDispatchWire } from '../sdk/base-wallet-dispatch-preparation.mjs';
+import { rehearseHostedBaseWalletDispatchSender } from '../sdk/base-wallet-dispatch-sender.mjs';
+import { baseWalletDispatchScopeDigest } from '../../services/control-foundation/src/base-wallet-dispatch-release.ts';
 import { observeHostedBaseWalletDispatch } from '../sdk/base-wallet-dispatch-recovery.mjs';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 
@@ -80,6 +83,61 @@ async function rpc(url, method, params = []) {
   assert(response.ok && envelope.id === 1 && envelope.jsonrpc === '2.0');
   return envelope;
 }
+async function rehearseIsolatedAltoSender(bundlerUrl,operation,userOperationHash,signedParams,validUntil){
+  assert.match(bundlerUrl,/^http:\/\/127\.0\.0\.1:[0-9]+\/$/);
+  const bundler={sourceId:'isolated-alto',endpoint:'https://fixture-alto.invalid/'};
+  const fixtureDigest=label=>createHash('sha256').update(label).digest('hex');
+  const contractSetDigest=fixtureDigest('isolated gateway fixture');
+  const {digest:signedRequestDigest}=baseWalletDispatchWire(operation);
+  const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,bundler);
+  const executionRef='eip155:8453:userop:'+userOperationHash.slice(2);
+  const expiresAtMs=String(Number(validUntil)*1000);
+  const claim={transactionId:'local-hosted-dispatch',operationId:'local-alto-operation',executionRef,
+    admissionDigest:fixtureDigest('local admission'),reportSha256:fixtureDigest('local report'),archiveVersion:'local-fixture',
+    signedEnvelopeDigest:fixtureDigest('local signed envelope'),signedRequestDigest,bundlerScopeDigest,expiresAtMs};
+  const prepared={status:'HOSTED_BASE_WALLET_DISPATCH_CLAIM_PREPARED',claim,submitted:false,
+    broadcastAuthorized:false,financialExecutionEnabled:false};
+  const role='orio_base_wallet_dispatch_worker';
+  let committed=false,posts=0;
+  const connect=async()=>{
+    let pending=false;
+    return {
+      async query(sql,parameters){
+        if(sql.startsWith('SELECT current_database'))
+          return {rows:[{db:'orio_base_ledger',login:role,effective:role,tls:true,primary:true}]};
+        if(sql.includes('claim_hosted_base_wallet_dispatch')){
+          assert.deepEqual(JSON.parse(parameters[0]),claim);
+          if(committed)throw Error('Isolated ledger attempt already recorded');
+          pending=true;
+          return {rows:[{receipt:{status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef,
+            signedRequestDigest,bundlerScopeDigest,expiresAtMs,submitted:false,financialExecutionEnabled:false}}]};
+        }
+        if(sql==='COMMIT'){
+          assert(pending);
+          committed=true;
+        }
+        return {command:sql};
+      },
+      release(){},
+    };
+  };
+  const send=()=>rehearseHostedBaseWalletDispatchSender(prepared,operation,bundler,contractSetDigest,{
+    connect,clock:Date.now,exchange:async(url,init)=>{
+      assert(committed);
+      assert.equal(url,bundler.endpoint);
+      assert.deepEqual(JSON.parse(init.body),{jsonrpc:'2.0',id:1,method:'eth_sendUserOperation',params:signedParams});
+      posts++;
+      return fetch(bundlerUrl,init);
+    },
+  });
+  const receipt=await send();
+  assert.equal(receipt.userOperationHash,userOperationHash);
+  await assert.rejects(send(),/attempt already recorded/);
+  assert.equal(posts,1);
+  return {receipt,proof:{status:receipt.status,onePostAfterCommit:true,secondAttemptStoppedBeforePost:true,
+    exactRequestDigest:signedRequestDigest,databaseClaimFixture:true}};
+}
+
 async function awaitChain(url) {
   for (let attempt = 0; attempt < 25; attempt++) {
     const response = await rpc(url, 'eth_chainId').catch(() => null);
@@ -269,7 +327,14 @@ try {
       assert.equal(await paymaster.usedReservations(permit.reservationId), false);
       evidence.invalidSignatureRejectedByBundler = { code: invalid.error.code, message: invalid.error.message };
     }
-    const submitted = await rpc(bundlerUrl, 'eth_sendUserOperation', signedParams);
+    let submitted;
+    if (version === '--alto-trace-candidate') {
+      const sender=await rehearseIsolatedAltoSender(bundlerUrl,operation,userOperationHash,signedParams,permit.validUntil);
+      evidence.hostedSender=sender.proof;
+      submitted={result:sender.receipt.userOperationHash};
+    } else {
+      submitted=await rpc(bundlerUrl,'eth_sendUserOperation',signedParams);
+    }
     evidence.onlyPlaceholderSignatureSentToBundler = false;
     if (submitted.error) {
       assert.equal(await paymaster.getDeposit(), depositBefore);
