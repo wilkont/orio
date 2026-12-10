@@ -25,7 +25,7 @@ class WalletAdmissionAccessTests(unittest.TestCase):
                 self.assertEqual(set(properties), {"RoleName", "MaxSessionDuration", "AssumeRolePolicyDocument", "Policies"})
                 self.assertEqual(properties["MaxSessionDuration"], 3600)
                 trust, = properties["AssumeRolePolicyDocument"]["Statement"]
-                self.assertEqual(trust, {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::720232346199:user/orio-operator"},
+                self.assertEqual(trust, {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::720232346199:user/orio/orio-operator"},
                     "Action": "sts:AssumeRole", "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}, "DateLessThan": cutoff}})
                 policy, = properties["Policies"]
                 statements = policy["PolicyDocument"]["Statement"]

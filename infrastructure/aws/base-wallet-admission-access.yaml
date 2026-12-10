@@ -48,7 +48,7 @@ Resources:
         Statement:
           - Effect: Allow
             Principal:
-              AWS: arn:aws:iam::720232346199:user/orio-operator
+              AWS: arn:aws:iam::720232346199:user/orio/orio-operator
             Action: sts:AssumeRole
             Condition:
               Bool:
@@ -90,7 +90,7 @@ Resources:
         Statement:
           - Effect: Allow
             Principal:
-              AWS: arn:aws:iam::720232346199:user/orio-operator
+              AWS: arn:aws:iam::720232346199:user/orio/orio-operator
             Action: sts:AssumeRole
             Condition:
               Bool:
@@ -142,7 +142,7 @@ Resources:
         Statement:
           - Effect: Allow
             Principal:
-              AWS: arn:aws:iam::720232346199:user/orio-operator
+              AWS: arn:aws:iam::720232346199:user/orio/orio-operator
             Action: sts:AssumeRole
             Condition:
               Bool:

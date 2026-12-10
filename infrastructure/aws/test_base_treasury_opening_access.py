@@ -39,7 +39,7 @@ class TreasuryOpeningAccessTests(unittest.TestCase):
                 self.assertEqual(props["MaxSessionDuration"], 3600)
                 self.assertEqual(props["AssumeRolePolicyDocument"]["Statement"], [{
                     "Effect": "Allow",
-                    "Principal": {"AWS": f"arn:aws:iam::{ACCOUNT}:user/orio-operator"},
+                    "Principal": {"AWS": f"arn:aws:iam::{ACCOUNT}:user/orio/orio-operator"},
                     "Action": "sts:AssumeRole",
                     "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}, **EXPIRY},
                 }])
