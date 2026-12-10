@@ -1,6 +1,6 @@
 import type { ChainReader } from './finalized-transfer.ts';
 import type { AutonomousReader } from './finalized-autonomous.ts';
-import { userOperationEventTopic } from './finalized-user-operation.ts';
+import { userOperationEventTopic } from './base-entry-point-event.ts';
 import {setTimeout as delay} from 'node:timers/promises';
 
 type Method = Parameters<ChainReader['request']>[0];
