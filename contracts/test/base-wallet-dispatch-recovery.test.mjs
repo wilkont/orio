@@ -4,23 +4,25 @@ import test from 'node:test';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 import { userOperationEventTopic } from '../../services/control-foundation/src/finalized-user-operation.ts';
 import { HttpsBaseWalletOperationHistoryReader } from '../../services/control-foundation/src/chain-rpc.ts';
-import { observeHostedBaseWalletDispatch } from '../sdk/base-wallet-dispatch-recovery.mjs';
+import { observeHostedBaseWalletDispatch,readHostedBaseWalletDispatchAttempt } from '../sdk/base-wallet-dispatch-recovery.mjs';
 
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const word=value=>BigInt(value).toString(16).padStart(64,'0');
 const hash=value=>'0x'+word(value);
 const address=value=>'0x'+word(value).slice(-40);
 const hashSha=value=>createHash('sha256').update(value).digest('hex');
-const facts={chainId:'8453',userOperationHash:hash(31),sender:address(7),blockNumber:'10'};
+const contractSetDigest='a'.repeat(64);
+const facts={chainId:'8453',userOperationHash:hash(31),sender:address(7),blockNumber:'10',
+ transactionId:'fixture-transaction',operationId:'fixture-operation',signedEnvelopeDigest:'b'.repeat(64)};
 const admitted={...facts,digest:gasDigest(facts),status:'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET',
  entryPointValidationVerified:false,bundlerAdmissionVerified:false,submitted:false};
-const proofBytes=Buffer.from(JSON.stringify({schemaVersion:1,firstProvider:'one',secondProvider:'two',
+const proofBytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider:'one',secondProvider:'two',
  operation:{nonce:'7',paymaster:address(8)},report:admitted}));
 const expectedProofSha256=hashSha(proofBytes),executionRef='eip155:8453:userop:'+facts.userOperationHash.slice(2);
-const input={proofBytes,expectedProofSha256,fromBlock:'10',throughBlock:'12',
+const input={proofBytes,expectedProofSha256,expectedContractSetDigest:contractSetDigest,fromBlock:'10',throughBlock:'12',
  first:{sourceId:'one',endpoint:'https://one.example'},second:{sourceId:'two',endpoint:'https://two.example'},
  binding:{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',reportSha256:expectedProofSha256,admissionDigest:admitted.digest,
-  executionRef,broadcastAuthorized:false,financialExecutionEnabled:false}};
+  executionRef,archiveVersion:'fixture-readback-version',broadcastAuthorized:false,financialExecutionEnabled:false}};
 const tx=hash(41),includedAt='0xb';
 const log={address:entryPoint,transactionHash:tx,blockHash:hash(11),blockNumber:includedAt,logIndex:'0x2',removed:false,
  topics:[userOperationEventTopic,facts.userOperationHash,hash(7),hash(8)],data:'0x'+[7,1,200,30].map(word).join('')};
@@ -66,4 +68,32 @@ test('distinguishes an empty finalized window from disagreement, duplicates and 
  await assert.rejects(observeHostedBaseWalletDispatch({...input,binding:{...input.binding,reportSha256:'a'.repeat(64)}},{fetch:noRpc}),/Untrusted/);
  const reader=new HttpsBaseWalletOperationHistoryReader(input.first,facts.userOperationHash,noRpc);
  await assert.rejects(async()=>reader.request('eth_sendUserOperation',[]),/Unsupported/);
+});
+
+
+test('reads only the archive-bound attempt without treating a database row as chain evidence',async()=>{
+ const role='orio_base_wallet_dispatch_worker',calls=[];
+ const row={status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef,admissionDigest:admitted.digest,
+  signedRequestDigest:'c'.repeat(64),bundlerScopeDigest:'d'.repeat(64),claimedAtMs:'1000',expiresAtMs:'1001',
+  submissionObserved:false,retryAuthorized:false};
+ const connect=receipt=>async()=>({async query(sql,parameters){
+  calls.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:role,effective:role,tls:true,primary:true}]};
+  if(sql.includes('read_hosted_base_wallet_dispatch')){
+   assert.deepEqual(JSON.parse(parameters[0]),{executionRef,contractSetDigest,admissionDigest:admitted.digest,
+    archiveVersion:input.binding.archiveVersion,reportSha256:expectedProofSha256,transactionId:facts.transactionId,
+    operationId:facts.operationId,signedEnvelopeDigest:facts.signedEnvelopeDigest});
+   return {rows:[{receipt}]};
+  }
+  return {command:sql};
+ },release(){calls.push('release');}});
+ assert.deepEqual(await readHostedBaseWalletDispatchAttempt(input,connect(row)),row);
+ assert.equal(calls[0],'BEGIN READ ONLY');
+ assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
+ const missing={...row,status:'WALLET_DISPATCH_ATTEMPT_NOT_RECORDED',signedRequestDigest:null,bundlerScopeDigest:null,
+  claimedAtMs:null,expiresAtMs:null};
+ assert.deepEqual(await readHostedBaseWalletDispatchAttempt(input,connect(missing)),missing);
+ await assert.rejects(readHostedBaseWalletDispatchAttempt(input,connect({...row,retryAuthorized:true})),/unexpected wallet dispatch/);
+ await assert.rejects(readHostedBaseWalletDispatchAttempt({...input,binding:{...input.binding,archiveVersion:'null'}},
+  async()=>assert.fail('A missing archive version reached the database')),/exact retained proof version/);
 });

@@ -35,14 +35,14 @@ test('dispatch access inspection uses a read-only transaction and rejects excess
  const connect=(change={})=>async()=>({async query(sql){
   calls.push(sql);
   if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:role,effective:role,tls:true,primary:true}]};
-  if(sql.startsWith('SELECT'))return {rows:[{claim:true,bind:false,create_schema_objects:false,elevated:false,direct_table_access:false,...change}]};
+  if(sql.startsWith('SELECT'))return {rows:[{claim:true,read_attempt:true,bind:false,create_schema_objects:false,elevated:false,direct_table_access:false,...change}]};
   return {command:sql};
  },release(){calls.push('release');}});
  assert.deepEqual(await inspectHostedBaseWalletDispatchSession(connect()),{status:'HOSTED_BASE_WALLET_DISPATCH_ACCESS_VERIFIED',
   claimExecuted:false,submitted:false,financialExecutionEnabled:false});
  assert.equal(calls[0],'BEGIN READ ONLY');
  assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
- for(const change of [{claim:false},{bind:true},{direct_table_access:true},{create_schema_objects:true},{elevated:true}]){
+ for(const change of [{claim:false},{read_attempt:false},{bind:true},{direct_table_access:true},{create_schema_objects:true},{elevated:true}]){
   await assert.rejects(inspectHostedBaseWalletDispatchSession(connect(change)),/unexpected permissions/);
   assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
  }

@@ -154,16 +154,51 @@ BEGIN
     'expiresAtMs',p->>'expiresAtMs','submitted',false,'financialExecutionEnabled',false);
 END $$;
 REVOKE ALL ON FUNCTION orio_gas.claim_hosted_base_wallet_dispatch(jsonb) FROM PUBLIC;
+-- Recovery can inspect one exact retained dispatch without acquiring a lock or spending another attempt.
+CREATE FUNCTION orio_gas.read_hosted_base_wallet_dispatch(p jsonb) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE result jsonb;
+BEGIN
+ IF session_user<>'orio_base_wallet_dispatch_worker' OR jsonb_typeof(p) IS DISTINCT FROM 'object'
+    OR octet_length(p::text)>4096
+    OR NOT (p ?& array['transactionId','operationId','admissionDigest','reportSha256','archiveVersion',
+      'executionRef','signedEnvelopeDigest','contractSetDigest'])
+ THEN RAISE EXCEPTION 'Invalid hosted wallet dispatch recovery scope'; END IF;
+ IF (SELECT count(*) FROM jsonb_object_keys(p))<>8
+    OR EXISTS(SELECT FROM jsonb_each(p) f WHERE jsonb_typeof(f.value)<>'string')
+ THEN RAISE EXCEPTION 'Invalid hosted wallet dispatch recovery scope'; END IF;
+
+ SELECT jsonb_build_object(
+    'status',CASE WHEN d.signed_request_digest IS NULL THEN 'WALLET_DISPATCH_ATTEMPT_NOT_RECORDED'
+                  ELSE 'WALLET_DISPATCH_ATTEMPT_RECORDED' END,
+    'executionRef',b.execution_ref,'admissionDigest',a.command->>'admissionDigest',
+    'signedRequestDigest',d.signed_request_digest,'bundlerScopeDigest',d.bundler_scope_digest,
+    'claimedAtMs',floor(extract(epoch FROM d.claimed_at)*1000)::text,
+    'expiresAtMs',floor(extract(epoch FROM d.expires_at)*1000)::text,
+    'submissionObserved',false,'retryAuthorized',false)
+ INTO result
+ FROM orio_gas.hosted_base_wallet_admissions a JOIN orio_gas.execution_bindings b USING(transaction_id,operation_id)
+ LEFT JOIN orio_gas.hosted_base_wallet_dispatch_claims d USING(transaction_id,operation_id)
+ WHERE a.transaction_id=p->>'transactionId' AND a.operation_id=p->>'operationId'
+   AND b.execution_ref=p->>'executionRef' AND b.signed_payload_digest=p->>'signedEnvelopeDigest'
+   AND (a.command->>'admissionDigest',a.command->>'reportSha256',a.command->>'archiveVersion',a.command->>'contractSetDigest')
+      =(p->>'admissionDigest',p->>'reportSha256',p->>'archiveVersion',p->>'contractSetDigest');
+ IF NOT FOUND THEN RAISE EXCEPTION 'Wallet dispatch recovery differs from the retained operation admission'; END IF;
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION orio_gas.read_hosted_base_wallet_dispatch(jsonb) FROM PUBLIC;
 CREATE ROLE orio_base_wallet_dispatch_worker NOLOGIN IN ROLE rds_iam;
 GRANT CONNECT ON DATABASE orio_base_ledger TO orio_base_wallet_dispatch_worker;
 GRANT USAGE ON SCHEMA orio_gas TO orio_base_wallet_dispatch_worker;
 GRANT EXECUTE ON FUNCTION orio_gas.claim_hosted_base_wallet_dispatch(jsonb) TO orio_base_wallet_dispatch_worker;
+GRANT EXECUTE ON FUNCTION orio_gas.read_hosted_base_wallet_dispatch(jsonb) TO orio_base_wallet_dispatch_worker;
 DO $$ BEGIN
  IF has_table_privilege('orio_base_wallet_admission_worker','orio_gas.hosted_base_wallet_admissions','SELECT,INSERT,UPDATE,DELETE')
     OR has_table_privilege('orio_base_wallet_admission_worker','orio_gas.execution_bindings','SELECT,INSERT,UPDATE,DELETE')
     OR has_schema_privilege('orio_base_wallet_admission_worker','orio_gas','CREATE')
     OR has_table_privilege('orio_base_wallet_dispatch_worker','orio_gas.hosted_base_wallet_dispatch_claims','SELECT,INSERT,UPDATE,DELETE')
     OR has_function_privilege('orio_base_wallet_admission_worker','orio_gas.claim_hosted_base_wallet_dispatch(jsonb)','EXECUTE')
+    OR has_function_privilege('orio_base_wallet_admission_worker','orio_gas.read_hosted_base_wallet_dispatch(jsonb)','EXECUTE')
     OR has_function_privilege('orio_base_wallet_dispatch_worker','orio_gas.bind_hosted_base_wallet_admission(jsonb)','EXECUTE')
  THEN RAISE EXCEPTION 'Hosted wallet role exceeds the admission scope'; END IF;
 END $$;

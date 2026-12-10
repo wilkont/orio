@@ -3,6 +3,7 @@ import { chainAddress,chainHash,chainObject,chainQuantity,indexedAddress } from 
 import { HttpsBaseWalletOperationHistoryReader } from '../../services/control-foundation/src/chain-rpc.ts';
 import { userOperationEventTopic,verifyFinalizedUserOperation } from '../../services/control-foundation/src/finalized-user-operation.ts';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
+import { dispatchIdentityQuery,verifyDispatchIdentity } from '../../services/control-foundation/src/base-wallet-dispatch-access.ts';
 
 const entryPoint='0x4337084d9e255ff0702461cf8895ce9e3b5ff108';
 const positive=/^[1-9][0-9]{0,18}(?![\s\S])/;
@@ -10,25 +11,69 @@ const noncePattern=/^(0|[1-9][0-9]{0,77})(?![\s\S])/;
 const digest=/^[a-f0-9]{64}(?![\s\S])/;
 const hex=value=>'0x'+value.toString(16);
 
-/** Query only finalized evidence of the exact previously bound operation.
- * An empty result cannot determine pending status or permission to retry. */
-export async function observeHostedBaseWalletDispatch(input,options={}){
- const {proofBytes,expectedProofSha256,binding,fromBlock,throughBlock,first,second}=input;
+function readDispatchProof({proofBytes,expectedProofSha256,binding}){
  if(!Buffer.isBuffer(proofBytes)||proofBytes.length<1||proofBytes.length>16_384||
     typeof expectedProofSha256!=='string'||!digest.test(expectedProofSha256)||
     createHash('sha256').update(proofBytes).digest('hex')!==expectedProofSha256||
     binding?.status!=='HOSTED_BASE_WALLET_BINDING_RECORDED'||binding.reportSha256!==expectedProofSha256||
     binding.broadcastAuthorized!==false||binding.financialExecutionEnabled!==false)
   throw Error('Untrusted hosted wallet dispatch evidence');
- const {schemaVersion,firstProvider,secondProvider,operation,report}=chainObject(JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(proofBytes)));
+ const {schemaVersion,contractSetDigest,firstProvider,secondProvider,operation,report}=
+  chainObject(JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(proofBytes)));
  const {status,entryPointValidationVerified,bundlerAdmissionVerified,submitted,digest:admissionDigest,...facts}=chainObject(report);
- const {nonce,paymaster}=chainObject(operation);
- const userOperationHash=chainHash(facts.userOperationHash),sender=chainAddress(facts.sender),paymasterAddress=chainAddress(paymaster);
+ const userOperationHash=chainHash(facts.userOperationHash);
  const executionRef='eip155:8453:userop:'+userOperationHash.slice(2);
  if(schemaVersion!==1||status!=='BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET'||facts.chainId!=='8453'||
     [entryPointValidationVerified,bundlerAdmissionVerified,submitted].some(value=>value!==false)||gasDigest(facts)!==admissionDigest||
-    binding.admissionDigest!==admissionDigest||binding.executionRef!==executionRef||
-    typeof nonce!=='string'||!noncePattern.test(nonce)||BigInt(nonce)>=1n<<256n||
+    binding.admissionDigest!==admissionDigest||binding.executionRef!==executionRef)
+  throw Error('Wallet dispatch lookup differs from the retained admission');
+ return {contractSetDigest,firstProvider,secondProvider,operation,facts,admissionDigest,userOperationHash,executionRef};
+}
+
+/** Recover the immutable attempt after an uncertain commit or HTTP acknowledgement.
+ * A snapshot with no recorded attempt supplies no permission to retry. */
+export async function readHostedBaseWalletDispatchAttempt(input,connect){
+ const {contractSetDigest,facts,admissionDigest,executionRef}=readDispatchProof(input);
+ const {transactionId,operationId,signedEnvelopeDigest}=facts;
+ const {archiveVersion,reportSha256}=input.binding;
+ const identifier=/^[A-Za-z0-9:_./-]{1,180}(?![\s\S])/;
+ if(contractSetDigest!==input.expectedContractSetDigest||![transactionId,operationId].every(value=>typeof value==='string'&&identifier.test(value))||
+    ![contractSetDigest,signedEnvelopeDigest].every(value=>typeof value==='string'&&digest.test(value))||
+    typeof archiveVersion!=='string'||!archiveVersion||archiveVersion==='null'||archiveVersion.length>1024)
+  throw Error('Hosted wallet dispatch recovery requires an exact retained proof version');
+ const command={transactionId,operationId,executionRef,admissionDigest,reportSha256,archiveVersion,
+  signedEnvelopeDigest,contractSetDigest};
+ const client=await connect();
+ try{
+  await client.query('BEGIN READ ONLY');
+  const {rows:[identity]}=await client.query(dispatchIdentityQuery);
+  verifyDispatchIdentity(identity);
+  const {rows}=await client.query('SELECT orio_gas.read_hosted_base_wallet_dispatch($1::jsonb) AS receipt',[JSON.stringify(command)]);
+  const {status,signedRequestDigest,bundlerScopeDigest,claimedAtMs,expiresAtMs,submissionObserved,retryAuthorized,...identityResult}=
+   chainObject(rows[0]?.receipt);
+  const recorded=status==='WALLET_DISPATCH_ATTEMPT_RECORDED';
+  const exactAttempt=recorded
+   ?[signedRequestDigest,bundlerScopeDigest].every(value=>typeof value==='string'&&digest.test(value))&&
+     [claimedAtMs,expiresAtMs].every(value=>typeof value==='string'&&positive.test(value))&&BigInt(claimedAtMs)<BigInt(expiresAtMs)
+   :status==='WALLET_DISPATCH_ATTEMPT_NOT_RECORDED'&&[signedRequestDigest,bundlerScopeDigest,claimedAtMs,expiresAtMs].every(value=>value===null);
+  if(rows.length!==1||gasDigest(identityResult)!==gasDigest({executionRef,admissionDigest})||!exactAttempt||
+     submissionObserved!==false||retryAuthorized!==false)
+   throw Error('Database returned unexpected wallet dispatch recovery evidence');
+  return {status,executionRef,admissionDigest,signedRequestDigest,bundlerScopeDigest,claimedAtMs,expiresAtMs,
+   submissionObserved:false,retryAuthorized:false};
+ }finally{
+  try{await client.query('ROLLBACK');}finally{client.release();}
+ }
+}
+
+/** Query only finalized evidence of the exact previously bound operation.
+ * An empty result cannot determine pending status or permission to retry. */
+export async function observeHostedBaseWalletDispatch(input,options={}){
+ const {fromBlock,throughBlock,first,second}=input;
+ const {firstProvider,secondProvider,operation,facts,userOperationHash,executionRef}=readDispatchProof(input);
+ const {nonce,paymaster}=chainObject(operation);
+ const sender=chainAddress(facts.sender),paymasterAddress=chainAddress(paymaster);
+ if(typeof nonce!=='string'||!noncePattern.test(nonce)||BigInt(nonce)>=1n<<256n||
     ![facts.blockNumber,fromBlock,throughBlock].every(value=>typeof value==='string'&&positive.test(value))||
     first?.sourceId!==firstProvider||second?.sourceId!==secondProvider||firstProvider===secondProvider||
     new URL(first.endpoint).hostname===new URL(second.endpoint).hostname)
