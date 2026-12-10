@@ -21,7 +21,8 @@ def resolve(value, phase):
         return None
     if "Fn::If" in value:
         condition, yes, no = value["Fn::If"]
-        conditions = {"ArchiveAccess": phase != "paused", "SettlementAccess": phase == "settlement"}
+        conditions = {"ArchiveAccess": phase != "paused", "SettlementAccess": phase == "settlement",
+                      "ReadbackAccess": phase == "readback"}
         return resolve(yes if conditions[condition] else no, phase)
     return {key: resolve(item, phase) for key, item in value.items()}
 
@@ -64,6 +65,18 @@ class WalletAdmissionArchiveKeyTest(unittest.TestCase):
                 self.assertEqual(policy["Condition"]["StringEquals"], {"kms:ViaService": "s3.us-east-1.amazonaws.com"})
                 self.assertEqual(policy["Condition"]["StringLike"], {"kms:EncryptionContext:aws:s3:arn": object_scope})
             self.assertEqual("AllowVersionScopedBinderToReadChecksumsThroughS3" in policies, phase == "settlement")
+            recovery_sid = "AllowDedicatedCanaryVersionRecoveryThroughS3"
+            self.assertEqual(recovery_sid in policies, phase == "readback")
+            if phase == "readback":
+                role = access["CanaryReader"]["Properties"]
+                s3_read, kms_read = role["Policies"][0]["PolicyDocument"]["Statement"]
+                self.assertEqual(s3_read["Resource"], object_scope)
+                self.assertEqual(policies[recovery_sid]["Action"], kms_read["Action"])
+                self.assertEqual(policies[recovery_sid]["Condition"], {
+                    "ArnEquals": {"aws:PrincipalArn": role_prefix + role["RoleName"]},
+                    "StringEquals": {"kms:ViaService": "s3.us-east-1.amazonaws.com",
+                                     "kms:EncryptionContext:aws:s3:arn": object_scope},
+                })
 
     def test_binder_checksum_read_is_version_scoped_and_has_no_archive_write(self):
         archive_key = load("base-wallet-admission-archive-key.yaml")["Resources"]["ArchiveKey"]["Properties"]
