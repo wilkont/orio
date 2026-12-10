@@ -6,6 +6,12 @@ import { verifySignedBaseWalletOperation } from './base-wallet-signed-operation.
 import { baseBundlerWalletFields,verifyBaseWalletBundlerEstimate } from './base-wallet-bundler-estimate.mjs';
 
 const sha=/^[a-f0-9]{64}(?![\s\S])/;
+export function baseWalletDispatchWire(operation){
+ const method='eth_sendUserOperation';
+ const params=[{...baseBundlerWalletFields(operation),signature:operation.signature},baseWalletEntryPoint];
+ return {body:{jsonrpc:'2.0',id:1,method,params},
+  digest:gasDigest(['ORIO-BASE-WALLET-DISPATCH-WIRE/v1',method,...params])};
+}
 /** Prepare only the digests of the exact dispatch request and target.
  * The caller supplies its independently verified deployment and retained binding. */
 export async function prepareHostedBaseWalletDispatch(input,bindingInput,archiveInput,bundlerInput,expectedScopeDigest,transports={}){
@@ -25,8 +31,7 @@ export async function prepareHostedBaseWalletDispatch(input,bindingInput,archive
  const now=clock(),expiresAt=Math.min(Date.parse(request.reservation.quote.expiresAt),Number(proof.validUntil)*1000);
  if(!Number.isSafeInteger(now)||!Number.isSafeInteger(expiresAt)||expiresAt<=now)
   throw Error('Wallet dispatch preparation expired');
- const signedRequestDigest=gasDigest(['ORIO-BASE-WALLET-DISPATCH-WIRE/v1','eth_sendUserOperation',
-  {...baseBundlerWalletFields(request.operation),signature:request.operation.signature},baseWalletEntryPoint]);
+ const {digest:signedRequestDigest}=baseWalletDispatchWire(request.operation);
  const quote=request.reservation.quote;
  return {status:'HOSTED_BASE_WALLET_DISPATCH_CLAIM_PREPARED',claim:{transactionId:quote.transactionId,
   operationId:quote.operations[0].operationId,admissionDigest:binding.admissionDigest,reportSha256:archive.sha256,
