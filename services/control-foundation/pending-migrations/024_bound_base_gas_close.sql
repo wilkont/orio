@@ -34,9 +34,8 @@ DECLARE
  tid text; ownerasset text; reimb_account text; expense_ref text; result jsonb; expense_seq bigint; closure_seq bigint; entries jsonb;
 BEGIN
  SELECT * INTO cmd FROM orio_gas.base_close_commands WHERE login_role=session_user;
- IF NOT FOUND OR cmd.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'No current bound Base gas command'; END IF;
+ IF NOT FOUND THEN RAISE EXCEPTION 'No current bound Base gas command'; END IF;
  SELECT quote INTO STRICT q FROM orio_gas.reservations WHERE transaction_id=cmd.transaction_id FOR UPDATE;
- IF cmd.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'Bound Base gas command expired waiting for lock'; END IF;
  IF q->>'chainId' IS DISTINCT FROM '8453' OR q->>'digest' IS DISTINCT FROM cmd.quote_digest
    OR q->>'paymentMethod' IS DISTINCT FROM 'PREPAID' OR jsonb_typeof(q->'operations') IS DISTINCT FROM 'array'
    OR jsonb_array_length(q->'operations')<>1 OR q->>'transactionId' IS DISTINCT FROM cmd.transaction_id
@@ -91,6 +90,8 @@ BEGIN
    END IF;
    RETURN result;
  END IF;
+ -- An expired command may confirm a matching prior commit, but cannot post.
+ IF cmd.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'Bound Base gas command expired before posting'; END IF;
  tid:=encode(sha256(convert_to(to_jsonb(cmd.transaction_id)::text,'UTF8')),'hex');
  ownerasset:=encode(sha256(convert_to(replace(jsonb_build_array(q->>'ownerRef',q->>'paymentAsset')::text,', ',','),'UTF8')),'hex');
  reimb_account:='gas_reimbursement_'||encode(sha256(convert_to(to_jsonb(q->>'paymentAsset')::text,'UTF8')),'hex');

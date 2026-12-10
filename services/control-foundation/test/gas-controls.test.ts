@@ -855,12 +855,35 @@ test('disposable Base gas closer gives a bound worker exactly one idempotent clo
   await assert.rejects(stage(approve({...body,policyDigest:'8'.repeat(64)})),/Conflicting previously staged/);
   await assert.rejects(unbound!.query('SELECT orio_gas.apply_bound_base_close()'),/No current bound/);
   const command="SELECT orio_gas.apply_bound_base_close() AS result";
+  // Move only the fixture's expiry, so this test need not wait for a live clock.
+  const simulateExpiry=async(expiresAt:Date)=>{
+   const fixtureAdmin=await pool.connect();
+   try{
+    await fixtureAdmin.query('BEGIN');
+    await fixtureAdmin.query('ALTER TABLE orio_gas.base_close_commands DISABLE TRIGGER immutable_base_close_command');
+    await fixtureAdmin.query('UPDATE orio_gas.base_close_commands SET expires_at=$1 WHERE login_role=$2',[expiresAt,roles[0]]);
+    await fixtureAdmin.query('ALTER TABLE orio_gas.base_close_commands ENABLE TRIGGER immutable_base_close_command');
+    await fixtureAdmin.query('COMMIT');
+   }catch(error){
+    await fixtureAdmin.query('ROLLBACK');
+    throw error;
+   }finally{fixtureAdmin.release();}
+  };
+  await simulateExpiry(new Date(0));
+  await assert.rejects(bound!.query(command),/expired before posting/);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.costs')).rowCount,0);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.closures')).rowCount,0);
+  await simulateExpiry(new Date(body.expiresAt));
   const same=await Promise.all([bound!.query(command),bound!.query(command)]);
   assert.deepEqual(same[0]!.rows[0].result,{...proof.projection,status:'SETTLED'});
   assert.deepEqual(same[0]!.rows,same[1]!.rows);
   const entry=createBaseGasCloseHandler(()=>bound!.connect());
   assert.deepEqual(await entry({action:'close-bound-qualification'}),{ok:true,scope:'DISPOSABLE_BASE_GAS_QUALIFICATION',
    closureDigest:gasDigest(same[0]!.rows[0].result),financialExecutionEnabled:false});
+  await simulateExpiry(new Date(0));
+  assert.deepEqual((await bound!.query(command)).rows,same[0]!.rows);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.costs')).rowCount,1);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.closures')).rowCount,1);
   assert.equal(await balance(ledger,a.prepaid),'9180');assert.equal(await balance(ledger,a.ethAvailable),'9180');
   assert.equal((await ledger.verify()).head.sequence,'4');assert.equal((await ledger.verify()).ok,true);
  }finally{
