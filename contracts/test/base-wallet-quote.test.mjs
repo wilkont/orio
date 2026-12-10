@@ -11,7 +11,7 @@ import { HttpsBaseWalletSimulationReader } from '../../services/control-foundati
 import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulation.mjs';
 import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBaseWalletOperation } from '../sdk/base-wallet-signed-operation.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
-import { verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
+import { bindHostedBaseWalletAdmission,verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
@@ -641,6 +641,30 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  assert.equal(ready.userOperationHash,hash);
  assert.equal(ready.status,'BASE_SIGNED_WALLET_STATE_PREREQUISITES_MET');
  assert.equal(ready.bundlerAdmissionVerified,false);
+ const hosted={...bindings,quoteInput:{...bindings.quoteInput,verified:{...bindings.quoteInput.verified,
+  runtime:{...bindings.quoteInput.verified.runtime,sources:['one','two']}}}};
+ const noConnect=async()=>assert.fail('Unverified wallet state must not open a database connection');
+ await assert.rejects(bindHostedBaseWalletAdmission({...hosted,second:{...hosted.second,sourceId:'other'}},noConnect,transport({})),/release-bound Base readers/);
+ await assert.rejects(bindHostedBaseWalletAdmission(hosted,noConnect,transport({values:{usedReservations:[true]}})),/reservation has changed/);
+ const statements=[];
+ const connection=async()=>({async query(sql,parameters){
+  statements.push(sql);
+  if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:'orio_base_wallet_admission_worker',
+   effective:'orio_base_wallet_admission_worker',tls:true,primary:true}]};
+  if(sql.includes('bind_hosted_base_wallet_admission')){
+   const command=JSON.parse(parameters[0]);
+   assert.equal(command.userOperationHash,hash);
+   assert.equal(command.admissionDigest,ready.digest);
+   assert(!JSON.stringify(command).includes(operation.signature));
+   return {rows:[{receipt:{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',executionRef:'eip155:8453:userop:'+hash.slice(2),
+    admissionDigest:command.admissionDigest,reportSha256:command.reportSha256,broadcastAuthorized:false,financialExecutionEnabled:false}}]};
+  }
+  return {command:sql};
+ },release(){statements.push('release');}});
+ const hostedBinding=await bindHostedBaseWalletAdmission(hosted,connection,transport({}));
+ assert.equal(hostedBinding.receipt.broadcastAuthorized,false);
+ assert.deepEqual(JSON.parse(hostedBinding.reportBytes),ready);
+ assert.deepEqual(statements.slice(-2),['COMMIT','release']);
  const bundler={sourceId:'bundler',endpoint:'https://bundler.example/'};
  const methodHistory=[];
  const estimateTransport=(override={},chainId='0x2105',recommendation={maxFeePerGas:'0x10',maxPriorityFeePerGas:'0x1'},

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {Interface,keccak256,sha256} from 'ethers';
 import {HttpsReserveReader} from '../../services/control-foundation/src/chain-rpc.ts';
 import {chainHash,chainObject,chainQuantity} from '../../services/control-foundation/src/chain-evidence.ts';
@@ -112,4 +113,42 @@ export async function verifyBaseWalletReadyForBundlerCheck(input,transports={}){
   revision:bound.authorization.paymasterRevision},transports.makeSimulationReader);
  const reader=transports.makeStateReader??(config=>new HttpsReserveReader(config));
  return observeBaseWalletAdmission(bound,simulation,proof,[reader(bound.first),reader(bound.second)]);
+}
+
+/** Trusted private stager. Recompute the exact proof before obtaining a scoped
+ * database connection. No bundler endpoint is used. */
+export async function bindHostedBaseWalletAdmission(input,connect,transports={}){
+ const bound={...structuredClone({...input,clock:undefined}),clock:input.clock};
+ const {contractSetDigest,sources}=bound.quoteInput.verified.runtime;
+ const [firstProvider,secondProvider]=[bound.first.sourceId,bound.second.sourceId];
+ if(typeof contractSetDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(contractSetDigest)||
+    !Array.isArray(sources)||sources.length!==2||sources[0]!==firstProvider||sources[1]!==secondProvider)
+   throw Error('Hosted wallet admission requires the release-bound Base readers');
+ const report=await verifyBaseWalletReadyForBundlerCheck(bound,transports);
+ const reportBytes=Buffer.from(JSON.stringify(report)+'\n');
+ const reportSha256=createHash('sha256').update(reportBytes).digest('hex');
+ const {transactionId,operationId,sender,quoteDigest,authorizationDigest,callDigest,permitDigest,reservationId,
+  userOperationHash,signedEnvelopeDigest,digest,blockTimestamp,requiredPrefundWei}=report;
+ const command={transactionId,operationId,sender,quoteDigest,authorizationDigest,callDigest,permitDigest,reservationId,
+  userOperationHash,signedEnvelopeDigest,reportSha256,admissionDigest:digest,blockTimestamp,requiredPrefundWei,
+  contractSetDigest,firstProvider,secondProvider};
+ const client=await connect();
+ try{
+  await client.query('BEGIN');
+  const identity=(await client.query(`SELECT current_database() AS db,session_user AS login,current_user AS effective,
+    coalesce((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
+    NOT pg_is_in_recovery() AS primary`)).rows[0];
+  if(identity?.db!=='orio_base_ledger'||identity.tls!==true||identity.primary!==true||
+     identity.login!=='orio_base_wallet_admission_worker'||identity.effective!==identity.login)
+   throw Error('Unexpected private hosted wallet admission session');
+  const {rows}=await client.query('SELECT orio_gas.bind_hosted_base_wallet_admission($1::jsonb) AS receipt',[JSON.stringify(command)]);
+  const expected={status:'HOSTED_BASE_WALLET_BINDING_RECORDED',executionRef:'eip155:8453:userop:'+userOperationHash.slice(2),
+   admissionDigest:digest,reportSha256,broadcastAuthorized:false,financialExecutionEnabled:false};
+  if(rows.length!==1||gasDigest(rows[0]?.receipt)!==gasDigest(expected))throw Error('Wallet binding receipt differs from the exact report');
+  if((await client.query('COMMIT')).command!=='COMMIT')throw Error('Hosted wallet admission commit must be reconciled');
+  return {receipt:expected,reportBytes};
+ }catch(error){
+  try{await client.query('ROLLBACK');}catch{/* Inspect the immutable binding if commit was ambiguous. */}
+  throw error;
+ }finally{client.release();}
 }
