@@ -266,7 +266,8 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       authorizationDigest:'1'.repeat(64),callDigest:quote.operations[0]!.callDigest,permitDigest:'0x'+'1'.repeat(64),
       reservationId:'0x'+'e'.repeat(64),userOperationHash:'0x'+'f'.repeat(64),signedEnvelopeDigest:signed,
       reportSha256:'2'.repeat(64),admissionDigest:'3'.repeat(64),blockTimestamp:String(Math.floor(Date.now()/1000)),
-      requiredPrefundWei:'1000',contractSetDigest:sha256(manifest),firstProvider:'first.example',secondProvider:'second.example'};
+      requiredPrefundWei:'1000',contractSetDigest:sha256(manifest),firstProvider:'first.example',secondProvider:'second.example',
+      archiveVersion:'fixture-proof-version'};
     const bindWallet=(patch:Partial<typeof walletCommand>={},login=walletWorker)=>query(`SELECT orio_gas.bind_hosted_base_wallet_admission(
       '${JSON.stringify({...walletCommand,...patch})}'::jsonb);`,login,database);
     assert.match(bindWallet({},gasWorker).stderr,/permission denied/);
@@ -274,12 +275,15 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(bindWallet({secondProvider:'unapproved.example'}).stderr,/installed Base deployment/);
     assert.match(bindWallet({permitDigest:'0x'+'2'.repeat(64)}).stderr,/protected signing preparation/);
     assert.match(bindWallet({quoteDigest:'4'.repeat(64)}).stderr,/committed gas reservation/);
+    assert.match(bindWallet({archiveVersion:'x'.repeat(1025)}).stderr,/exact hosted wallet scope/);
     const bound=bindWallet();
     assert.equal(bound.status,0,bound.stderr);
     assert.deepEqual(JSON.parse(bound.stdout),{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',executionRef:operation,
-      admissionDigest:walletCommand.admissionDigest,reportSha256:walletCommand.reportSha256,broadcastAuthorized:false,financialExecutionEnabled:false});
+      admissionDigest:walletCommand.admissionDigest,reportSha256:walletCommand.reportSha256,archiveVersion:walletCommand.archiveVersion,
+      broadcastAuthorized:false,financialExecutionEnabled:false});
     assert.equal(bindWallet().stdout,bound.stdout);
     assert.match(bindWallet({reportSha256:'4'.repeat(64)}).stderr,/Conflicting hosted wallet/);
+    assert.match(bindWallet({archiveVersion:'different-version'}).stderr,/Conflicting hosted wallet/);
     assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;',owner,database).stdout.trim(),'1');
     const close=`SELECT orio_gas.apply_hosted_company_close('${approval}');`;
     assert.match(query(close,gasWorker,database).stderr,/No current bound Base gas command/);

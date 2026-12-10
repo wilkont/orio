@@ -37,8 +37,8 @@ BEGIN
  IF session_user<>'orio_base_wallet_admission_worker' OR jsonb_typeof(p) IS DISTINCT FROM 'object'
     OR NOT (p ?& array['transactionId','operationId','sender','quoteDigest','authorizationDigest','callDigest','permitDigest',
      'reservationId','userOperationHash','signedEnvelopeDigest','reportSha256','admissionDigest','blockTimestamp','requiredPrefundWei',
-     'contractSetDigest','firstProvider','secondProvider']) THEN RAISE EXCEPTION 'Invalid hosted wallet admission'; END IF;
- IF (SELECT count(*) FROM jsonb_object_keys(p))<>17
+     'contractSetDigest','firstProvider','secondProvider','archiveVersion']) THEN RAISE EXCEPTION 'Invalid hosted wallet admission'; END IF;
+ IF (SELECT count(*) FROM jsonb_object_keys(p))<>18
     OR EXISTS(SELECT FROM jsonb_each(p) f WHERE jsonb_typeof(f.value)<>'string')
     OR EXISTS(SELECT FROM unnest(array[p->>'transactionId',p->>'operationId']) id WHERE id !~ '^[A-Za-z0-9:_./-]{1,180}$')
     OR p->>'sender' !~ '^0x[0-9a-f]{40}$'
@@ -47,6 +47,7 @@ BEGIN
     OR EXISTS(SELECT FROM unnest(array[p->>'permitDigest',p->>'reservationId',p->>'userOperationHash']) h
       WHERE h !~ '^0x[0-9a-f]{64}$' OR h='0x'||repeat('0',64))
     OR p->>'blockTimestamp' !~ '^[1-9][0-9]{0,15}$' OR p->>'requiredPrefundWei' !~ '^[1-9][0-9]{0,77}$'
+    OR p->>'archiveVersion' !~ '^[a-zA-Z0-9._~+/=-]+$' OR length(p->>'archiveVersion')>1024 OR p->>'archiveVersion'='null'
  THEN RAISE EXCEPTION 'Invalid exact hosted wallet scope'; END IF;
  IF NOT EXISTS(SELECT FROM orio_autonomous.base_import_bindings b
    JOIN orio_autonomous.base_install_commands c USING(deployment_id,contract_set_digest,activation_digest)
@@ -90,7 +91,8 @@ BEGIN
   INSERT INTO orio_gas.hosted_base_wallet_admissions VALUES(tx,op,p);
  END IF;
  RETURN jsonb_build_object('status','HOSTED_BASE_WALLET_BINDING_RECORDED','executionRef',execution,
-  'admissionDigest',p->>'admissionDigest','reportSha256',p->>'reportSha256','broadcastAuthorized',false,'financialExecutionEnabled',false);
+  'admissionDigest',p->>'admissionDigest','reportSha256',p->>'reportSha256','archiveVersion',p->>'archiveVersion',
+  'broadcastAuthorized',false,'financialExecutionEnabled',false);
 END $$;
 REVOKE ALL ON FUNCTION orio_gas.bind_hosted_base_wallet_admission(jsonb) FROM PUBLIC;
 CREATE ROLE orio_base_wallet_admission_worker NOLOGIN IN ROLE rds_iam;

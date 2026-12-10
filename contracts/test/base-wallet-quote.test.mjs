@@ -11,7 +11,8 @@ import { HttpsBaseWalletSimulationReader } from '../../services/control-foundati
 import { simulateReservedBaseWalletCalls } from '../sdk/base-wallet-call-simulation.mjs';
 import { baseAccountAuthorizationHash,basePackedUserOperationHash,verifySignedBaseWalletOperation } from '../sdk/base-wallet-signed-operation.mjs';
 import { attachGasConsents } from '../sdk/gas-permit.mjs';
-import { bindHostedBaseWalletAdmission,verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
+import { bindHostedBaseWalletAdmission,prepareHostedBaseWalletAdmission,retainHostedBaseWalletAdmission,
+ verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
 import { prepareUnsignedCompanyBaseBundle,verifySignedCompanyBaseBundleSubmission } from '../sdk/base-company-bundle-submission.mjs';
@@ -644,8 +645,40 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  const hosted={...bindings,quoteInput:{...bindings.quoteInput,verified:{...bindings.quoteInput.verified,
   runtime:{...bindings.quoteInput.verified.runtime,sources:['one','two']}}}};
  const noConnect=async()=>assert.fail('Unverified wallet state must not open a database connection');
- await assert.rejects(bindHostedBaseWalletAdmission({...hosted,second:{...hosted.second,sourceId:'other'}},noConnect,transport({})),/release-bound Base readers/);
- await assert.rejects(bindHostedBaseWalletAdmission(hosted,noConnect,transport({values:{usedReservations:[true]}})),/reservation has changed/);
+ await assert.rejects(prepareHostedBaseWalletAdmission({...hosted,second:{...hosted.second,sourceId:'other'}},transport({})),/release-bound Base readers/);
+ await assert.rejects(prepareHostedBaseWalletAdmission(hosted,transport({values:{usedReservations:[true]}})),/reservation has changed/);
+ const preparedArchive=await prepareHostedBaseWalletAdmission(hosted,transport({}));
+ assert.deepEqual(JSON.parse(preparedArchive.bytes).report,ready);
+ assert(!preparedArchive.bytes.toString().includes(operation.signature));
+ const scope={bucket:'orio-base-wallet-admission-720232346199-useast1',contractSetDigest:hosted.quoteInput.verified.runtime.contractSetDigest,
+  firstProvider:'one',secondProvider:'two',encryptionKeyArn:'arn:aws:kms:us-east-1:720232346199:key/11111111-1111-1111-1111-111111111111'};
+ const version='exact-wallet-proof-version';
+ const metadata={$metadata:{httpStatusCode:200},VersionId:version,ServerSideEncryption:'aws:kms',SSEKMSKeyId:scope.encryptionKeyArn,
+  ChecksumType:'FULL_OBJECT',ChecksumSHA256:Buffer.from(preparedArchive.reference.sha256,'hex').toString('base64')};
+ const store=(patch={})=>({async send(command){
+  assert.equal(command.input.Key,'proof/'+preparedArchive.reference.sha256+'.json');
+  assert.equal(command.input.ExpectedBucketOwner,'720232346199');
+  if(command.constructor.name==='PutObjectCommand'){
+   assert.equal(command.input.IfNoneMatch,'*');
+   assert.equal(command.input.ChecksumSHA256,metadata.ChecksumSHA256);
+   assert.deepEqual(Buffer.from(command.input.Body),preparedArchive.bytes);
+   return metadata;
+  }
+  assert.equal(command.constructor.name,'GetObjectCommand');
+  assert.equal(command.input.VersionId,version);
+  return {...metadata,ContentType:'application/json',ContentLength:preparedArchive.bytes.length,
+   Body:{async *[Symbol.asyncIterator](){yield preparedArchive.bytes;}},...patch};
+ }});
+ const retained=await retainHostedBaseWalletAdmission(preparedArchive,scope,{client:store()});
+ assert.equal(retained.versionId,version);
+ let archiveAttempts=0;
+ await assert.rejects(retainHostedBaseWalletAdmission(preparedArchive,scope,{client:{async send(){
+  archiveAttempts++;throw Error('Ambiguous archive response');
+ }}}),/Ambiguous archive response/);
+ assert.equal(archiveAttempts,1);
+ await assert.rejects(bindHostedBaseWalletAdmission(retained,scope,noConnect,{client:store({VersionId:'other-version'})}),/version.*differs/);
+ await assert.rejects(bindHostedBaseWalletAdmission(retained,scope,noConnect,{client:store({ChecksumSHA256:Buffer.alloc(32).toString('base64')})}),/checksum metadata differs/);
+ await assert.rejects(bindHostedBaseWalletAdmission(retained,{...scope,secondProvider:'other'},noConnect,{client:store()}),/approved Base deployment/);
  const statements=[];
  const connection=async()=>({async query(sql,parameters){
   statements.push(sql);
@@ -657,13 +690,14 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
    assert.equal(command.admissionDigest,ready.digest);
    assert(!JSON.stringify(command).includes(operation.signature));
    return {rows:[{receipt:{status:'HOSTED_BASE_WALLET_BINDING_RECORDED',executionRef:'eip155:8453:userop:'+hash.slice(2),
-    admissionDigest:command.admissionDigest,reportSha256:command.reportSha256,broadcastAuthorized:false,financialExecutionEnabled:false}}]};
+    admissionDigest:command.admissionDigest,reportSha256:command.reportSha256,archiveVersion:command.archiveVersion,
+    broadcastAuthorized:false,financialExecutionEnabled:false}}]};
   }
   return {command:sql};
  },release(){statements.push('release');}});
- const hostedBinding=await bindHostedBaseWalletAdmission(hosted,connection,transport({}));
+ const hostedBinding=await bindHostedBaseWalletAdmission(retained,scope,connection,{client:store()});
  assert.equal(hostedBinding.receipt.broadcastAuthorized,false);
- assert.deepEqual(JSON.parse(hostedBinding.reportBytes),ready);
+ assert.equal(hostedBinding.receipt.archiveVersion,version);
  assert.deepEqual(statements.slice(-2),['COMMIT','release']);
  const bundler={sourceId:'bundler',endpoint:'https://bundler.example/'};
  const methodHistory=[];

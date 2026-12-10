@@ -60,6 +60,7 @@ const inputs = [
   'infrastructure/aws/base-gas-close-qualification-worker.json',
   'infrastructure/aws/base-gas-close-hosted-worker.json',
   'infrastructure/aws/base-treasury-opening-access.json',
+  'infrastructure/aws/base-wallet-admission-artifacts.yaml',
   'infrastructure/aws/base-ledger-artifacts.yaml',
   'infrastructure/aws/verify-base-ledger-artifact-transfer.py',
   'infrastructure/aws/base-ledger-production-foundation.yaml',
