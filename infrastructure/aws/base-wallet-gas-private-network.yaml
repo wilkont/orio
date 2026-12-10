@@ -1,0 +1,174 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Isolated network for ORIO wallet gas approval and staging in the private Base ledger VPC.
+Parameters:
+  LedgerVpc:
+    Type: AWS::EC2::VPC::Id
+  DatabaseGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  RpcEndpointGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  S3PrefixListId:
+    Type: String
+    AllowedPattern: 'pl-([a-f0-9]{8}|[a-f0-9]{17})'
+  ApprovalKeyArn:
+    Type: String
+    AllowedPattern: 'arn:aws:kms:us-east-1:720232346199:key/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  WalletComputeA:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.79.0.128/27
+      MapPublicIpOnLaunch: false
+  WalletComputeB:
+    Type: AWS::EC2::Subnet
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.79.0.160/27
+      MapPublicIpOnLaunch: false
+  WalletRoutes:
+    Type: AWS::EC2::RouteTable
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+  WalletARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref WalletRoutes
+      SubnetId: !Ref WalletComputeA
+  WalletBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: Target
+    Properties:
+      RouteTableId: !Ref WalletRoutes
+      SubnetId: !Ref WalletComputeB
+  WalletRuntimeGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      GroupDescription: Wallet gas access to PostgreSQL, the private Base gateways, and the proof archive
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, DestinationSecurityGroupId: !Ref DatabaseGroup}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref RpcEndpointGroup}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref S3PrefixListId}
+  LedgerIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Target
+    Properties:
+      GroupId: !Ref DatabaseGroup
+      SourceSecurityGroupId: !Ref WalletRuntimeGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+  RpcEndpointIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Target
+    Properties:
+      GroupId: !Ref RpcEndpointGroup
+      SourceSecurityGroupId: !Ref WalletRuntimeGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+  ProofArchiveEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      VpcEndpointType: Gateway
+      ServiceName: com.amazonaws.us-east-1.s3
+      RouteTableIds: [!Ref WalletRoutes]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadWalletProofVersionsOnly
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObjectVersion
+            Resource: arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn:
+                  - arn:aws:iam::720232346199:role/orio-base-wallet-gas-approval-prod-runtime
+                  - arn:aws:iam::720232346199:role/orio-base-wallet-gas-stage-prod-runtime
+  ApprovalEndpointGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      GroupDescription: Private KMS endpoint for wallet gas admission approval
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 1, ToPort: 1, CidrIp: 127.0.0.1/32}
+  ApprovalIssuerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      GroupDescription: Additional KMS egress for the wallet gas approval issuer only
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref ApprovalEndpointGroup}
+  ApprovalEndpointIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Target
+    Properties:
+      GroupId: !Ref ApprovalEndpointGroup
+      SourceSecurityGroupId: !Ref ApprovalIssuerGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+  ApprovalKeyEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Target
+    Properties:
+      VpcId: !Ref LedgerVpc
+      VpcEndpointType: Interface
+      ServiceName: com.amazonaws.us-east-1.kms
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref WalletComputeA, !Ref WalletComputeB]
+      SecurityGroupIds: [!Ref ApprovalEndpointGroup]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: InspectExactApprovalKey
+            Effect: Allow
+            Principal: '*'
+            Action: kms:GetPublicKey
+            Resource: !Ref ApprovalKeyArn
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: arn:aws:iam::720232346199:role/orio-base-wallet-gas-approval-prod-runtime
+          - Sid: UseExactApprovalKeyAndAlgorithm
+            Effect: Allow
+            Principal: '*'
+            Action: kms:Sign
+            Resource: !Ref ApprovalKeyArn
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: arn:aws:iam::720232346199:role/orio-base-wallet-gas-approval-prod-runtime
+              StringEquals:
+                kms:SigningAlgorithm: ED25519_SHA_512
+Outputs:
+  WalletSubnets:
+    Condition: Target
+    Value: !Join [',', [!Ref WalletComputeA, !Ref WalletComputeB]]
+  WalletRuntimeGroupId:
+    Condition: Target
+    Value: !Ref WalletRuntimeGroup
+  ApprovalIssuerGroupId:
+    Condition: Target
+    Value: !Ref ApprovalIssuerGroup
+  ProofArchiveEndpointId:
+    Condition: Target
+    Value: !Ref ProofArchiveEndpoint
+  ApprovalKeyEndpointId:
+    Condition: Target
+    Value: !Ref ApprovalKeyEndpoint
