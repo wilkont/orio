@@ -1,3 +1,4 @@
+import { baseWalletDispatchScopeDigest,verifyHostedBaseWalletDispatchRelease } from '../../services/control-foundation/src/base-wallet-dispatch-release.ts';
 import { dispatchIdentityQuery,verifyDispatchIdentity } from '../../services/control-foundation/src/base-wallet-dispatch-access.ts';
 import { gasDigest } from '../../services/control-foundation/src/gas-policy.ts';
 import { baseWalletEntryPoint } from '../../services/control-foundation/src/chain-rpc.ts';
@@ -12,8 +13,7 @@ export async function prepareHostedBaseWalletDispatch(input,bindingInput,archive
  const request={...structuredClone({...input,clock:undefined}),clock};
  const binding=structuredClone(bindingInput),archive=structuredClone(archiveInput),bundler=structuredClone(bundlerInput);
  const {contractSetDigest}=request.quoteInput.verified.runtime;
- const bundlerScopeDigest=gasDigest(['ORIO-BASE-WALLET-DISPATCH-SCOPE/v1','8453',baseWalletEntryPoint,
-  contractSetDigest,bundler.sourceId,bundler.endpoint,bundler.pimlicoFeeTier??null]);
+ const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,bundler);
  if(!sha.test(expectedScopeDigest)||bundlerScopeDigest!==expectedScopeDigest||
     binding.status!=='HOSTED_BASE_WALLET_BINDING_RECORDED'||binding.reportSha256!==archive.sha256||
     binding.archiveVersion!==archive.versionId||binding.broadcastAuthorized!==false||binding.financialExecutionEnabled!==false)
@@ -32,6 +32,23 @@ export async function prepareHostedBaseWalletDispatch(input,bindingInput,archive
   operationId:quote.operations[0].operationId,admissionDigest:binding.admissionDigest,reportSha256:archive.sha256,
   archiveVersion:archive.versionId,executionRef,signedEnvelopeDigest:proof.signedEnvelopeDigest,signedRequestDigest,
   bundlerScopeDigest,expiresAtMs:String(expiresAt)},submitted:false,broadcastAuthorized:false,financialExecutionEnabled:false};
+}
+
+/** Qualify the hosted attempt against the signed release before the bundler estimate.
+ * The quote retains its own observed checkpoint, which the signature already binds. */
+export async function prepareAuthorizedHostedBaseWalletDispatch(input,binding,archive,bundler,authority,transports={}){
+ const clock=input.clock??Date.now;
+ const request={...structuredClone({...input,clock:undefined}),clock};
+ const target=structuredClone(bundler);
+ const retainedBinding=structuredClone(binding),retainedArchive=structuredClone(archive);
+ const {configuration,runtime,approvalSetDigest,openingEvidenceDigest}=request.quoteInput.verified;
+ const bundlerScopeDigest=baseWalletDispatchScopeDigest(runtime.contractSetDigest,target);
+ const {verified}=await verifyHostedBaseWalletDispatchRelease({...authority,expectedBundlerScopeDigest:bundlerScopeDigest});
+ if(runtime.contractSetDigest!==verified.runtime.contractSetDigest||approvalSetDigest!==verified.approvalSetDigest||
+    openingEvidenceDigest!==verified.openingEvidenceDigest||gasDigest(configuration)!==gasDigest(verified.configuration)||
+    gasDigest(runtime.contracts)!==gasDigest(verified.runtime.contracts)||gasDigest(runtime.sources)!==gasDigest(verified.runtime.sources))
+  throw Error('Wallet quote differs from the currently verified release');
+ return prepareHostedBaseWalletDispatch(request,retainedBinding,retainedArchive,target,bundlerScopeDigest,transports);
 }
 
 /** Spend the local dispatch attempt before transport. An uncertain commit needs reconciliation. */

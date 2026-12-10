@@ -8,6 +8,7 @@ import { AutonomousSettlement } from '../src/autonomous-settlement.ts';
 import { autonomousTopics } from '../src/finalized-autonomous.ts';
 import type { AutonomousDeployment } from '../src/finalized-autonomous.ts';
 import { verifyBaseActivationApprovalSet } from '../src/base-activation-commitment.ts';
+import { baseWalletDispatchScopeDigest,verifyHostedBaseWalletDispatchRelease } from '../src/base-wallet-dispatch-release.ts';
 import { baseLedgerAdmissionBytes, prepareBaseLedgerInstallCommand, prepareBaseLedgerWriterEvidence, verifyBaseLedgerAdmission, verifyPausedBaseLedgerAwsReadback } from '../src/base-ledger-admission.ts';
 import { collectPausedBaseLedgerAwsReadback,collectRunningBaseLedgerAwsReadback } from '../src/base-ledger-aws-readback.ts';
 import { observeHostedBaseLedgerOpening } from '../src/base-ledger-opening.ts';
@@ -177,7 +178,7 @@ test('hosted writer requires an installed TLS scope, exact manifested runtime an
  await assert.rejects(AutonomousSettlement.forHostedBaseWriter(pool({},false),authorizationId,reader),/release binding/);
 });
 
-async function admittedFixture(recoveryTime=911000,openingEvidenceDigest=hash(24)){
+async function admittedFixture(recoveryTime=911000,openingEvidenceDigest=hash(24),walletDispatch?:unknown){
  const releaseKeys=generateKeyPairSync('ed25519'),writerKeys=generateKeyPairSync('ed25519');
  const authority=(pair:typeof releaseKeys,id:string,roles:readonly string[])=>Buffer.from(JSON.stringify([
   {id,principalId:id,roles,publicKeyPem:pair.publicKey.export({type:'spki',format:'pem'}),revoked:false},
@@ -195,7 +196,7 @@ async function admittedFixture(recoveryTime=911000,openingEvidenceDigest=hash(24
   documents:Object.fromEntries(Object.entries(legalDocuments).map(([role,bytes])=>[role,sha(bytes)]))}));
  const {recoveryDocuments,baseLedgerRecovery}=syntheticRecoveryBundle(release,recoveryTime);
  const gateEvidence={legal,security:Buffer.from('Fixture security'),custody:Buffer.from('Fixture custody'),
-  financial:Buffer.from('Fixture financial'),operations:Buffer.from(JSON.stringify({baseLedgerRecovery}))};
+  financial:Buffer.from('Fixture financial'),operations:Buffer.from(JSON.stringify({schemaVersion:1,baseLedgerRecovery,walletDispatch}))};
  const approvals=gates.map(gate=>{
   const body={...release,gate,signerId:'launch-owner',issuedAt:910000,expiresAt:950000,evidenceDigest:sha(gateEvidence[gate])};
   return {...body,signature:sign(null,approvalBytes(body),releaseKeys.privateKey).toString('base64')};
@@ -220,8 +221,39 @@ async function admittedFixture(recoveryTime=911000,openingEvidenceDigest=hash(24
  const signed=(payload:BaseLedgerAdmission=p)=>({payload,signature:sign(null,baseLedgerAdmissionBytes(payload),writerKeys.privateKey).toString('base64')});
  const input={permit:signed(),writerTrustBytes,expectedWriterTrustDigest,deployment:release,approvals,gateEvidence,legalDocuments,recoveryDocuments,launchTrustBytes,
   expectedLaunchTrustDigest,activationArchiveBytes,runtimeManifest,first:observed.first,second:observed.second,clock:()=>960000};
- return {input,p,signed,authority,writerKeys};
+ return {input,p,signed,authority,writerKeys,observed};
 }
+
+test('hosted wallet dispatch binds the approved bundler and readers to the finalized launch and opening',async()=>{
+ const contractSetDigest=sha(runtimeManifest);
+ const endpoint={sourceId:'fixture-bundler',endpoint:'https://bundler.example/'};
+ const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,endpoint);
+ const walletDispatch={bundlerScopeDigest,baseReaders:['first','second']};
+ const {input,observed}=await admittedFixture(911000,hash(24),walletDispatch);
+ const release={deployment:input.deployment,approvals:input.approvals,gateEvidence:input.gateEvidence,
+  trustRegistryBytes:input.launchTrustBytes,expectedTrustDigest:input.expectedLaunchTrustDigest};
+ const request={chain:observed,release,expectedBundlerScopeDigest:bundlerScopeDigest,expectedOpeningEvidenceDigest:hash(24)};
+ const verified=await verifyHostedBaseWalletDispatchRelease(request);
+ assert.equal(verified.status,'BASE_WALLET_DISPATCH_RELEASE_VERIFIED');
+ assert.equal(verified.verified.openingEvidenceDigest,hash(24));
+ assert.equal(verified.bundlerScopeDigest,bundlerScopeDigest);
+ assert.equal(verified.submitted,false);
+
+ const unused={sourceId:'first',request:async()=>assert.fail('RPC must remain unused on scope mismatch')};
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:{...observed,first:unused},
+  expectedBundlerScopeDigest:baseWalletDispatchScopeDigest(contractSetDigest,{...endpoint,endpoint:'https://other.example/'})}),
+  /signed operations scope/);
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:{...observed,first:observed.second,second:unused}}),
+  /signed operations scope/);
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,expectedOpeningEvidenceDigest:hash(25)}),
+  /opening has not finalized/);
+ const closed=fixture({approvalSetDigest:observed.activation.approvalSetDigest,openingEvidenceDigest:hash(0)});
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:closed}),/opening has not finalized/);
+ const modified={...input.gateEvidence,operations:Buffer.concat([input.gateEvidence.operations,Buffer.from(' ')])};
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,release:{...release,gateEvidence:modified}}),
+  /public launch approvals are not valid/);
+});
+
 test('production ledger installation pins a finalized historical launch and a distinct current signed scope without writing',async()=>{
  const {input,p}=await admittedFixture();
  const result=await verifyBaseLedgerAdmission(input);
