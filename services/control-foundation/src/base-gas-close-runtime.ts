@@ -35,7 +35,7 @@ export function baseGasTokenPassword(config:Config,issue:(target:Readonly<{hostn
  };
 }
 
-async function invokeBoundClose(connect:()=>Promise<Pick<PoolClient,'query'|'release'>>){
+async function invokeBoundClose(connect:()=>Promise<Pick<PoolClient,'query'|'release'>>,approvalDigest:string|null){
  const client=await connect();
  try {
   await client.query('BEGIN');
@@ -44,7 +44,7 @@ async function invokeBoundClose(connect:()=>Promise<Pick<PoolClient,'query'|'rel
    'SELECT current_database() AS database,session_user AS login,current_user AS active')).rows[0];
   if(state?.database!==scope.database||state.login!==scope.user||state.active!==scope.user)
    throw Error('Unexpected bound gas closer database identity');
-  const result:unknown=(await client.query('SELECT orio_gas.apply_bound_base_close() AS result')).rows[0]?.result;
+  const result:unknown=(await client.query('SELECT orio_gas.apply_bound_base_close($1) AS result',[approvalDigest])).rows[0]?.result;
   if(result===null||typeof result!=='object'||Array.isArray(result))throw Error('Missing bound close result');
   const projection=result as Record<string,unknown>;
   if(Object.keys(projection).sort().join(',')!=='actualNetworkWei,chargeUnits,reasons,refundUnits,remainderDenominator,remainderNumerator,status'||
@@ -66,9 +66,13 @@ export function createBaseGasCloseHandler(connect:()=>Promise<Pick<PoolClient,'q
  return async(event:unknown)=>{
   try{
    if(!event||typeof event!=='object'||Object.getPrototypeOf(event)!==Object.prototype||
-     Object.keys(event).length!==1||!Object.hasOwn(event,'action')||Reflect.get(event,'action')!=='close-bound-qualification')
+     !Object.hasOwn(event,'action')||Reflect.get(event,'action')!=='close-bound-qualification')
      throw Error('Unsupported bound gas closure command');
-   const closureDigest=await invokeBoundClose(connect);
+   const keys=Reflect.ownKeys(event);
+   const approvalDigest:unknown=Object.hasOwn(event,'approvalDigest')?Reflect.get(event,'approvalDigest'):null;
+   if(keys.length!==1&&(keys.length!==2||typeof approvalDigest!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(approvalDigest)))
+     throw Error('Invalid bound gas closure command identity');
+   const closureDigest=await invokeBoundClose(connect,typeof approvalDigest==='string'?approvalDigest:null);
    return {ok:true,scope:'DISPOSABLE_BASE_GAS_QUALIFICATION',closureDigest,financialExecutionEnabled:false};
   }catch{
    return {ok:false,error:'BOUND_GAS_CLOSURE_REJECTED'};

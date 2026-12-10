@@ -811,7 +811,7 @@ test('failed native recovery refunds the full customer hold and spends only comp
  assert.equal((await ledger.verify()).ok,true);
 }));
 
-test('disposable Base gas closer gives a bound worker exactly one idempotent closure with no table privileges',async()=>fixture(async(pool,ledger,controls)=>{
+test('disposable Base gas closer selects immutable approvals for one login without exposing table privileges',async()=>fixture(async(pool,ledger,controls)=>{
  const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
  await pool.query(source);
  const input=baseFeeInput('SEPARATE','300',Date.now()-1000),q=input.quote,a=gasAccounts(q);
@@ -886,6 +886,31 @@ test('disposable Base gas closer gives a bound worker exactly one idempotent clo
   assert.equal((await pool.query('SELECT * FROM orio_gas.closures')).rowCount,1);
   assert.equal(await balance(ledger,a.prepaid),'9180');assert.equal(await balance(ledger,a.ethAvailable),'9180');
   assert.equal((await ledger.verify()).head.sequence,'4');assert.equal((await ledger.verify()).ok,true);
+
+  const transactionHash='0x'+'e'.repeat(64),userOperationHash='0x'+'f'.repeat(64);
+  const nextQuote=quoteGas({...q,transactionId:'second-dedicated-base-transaction'},q.estimatedAt);
+  const nextInput={...input,quote:nextQuote,operation:{...input.operation,transactionHash,userOperationHash}};
+  const nextSource=(name:string)=>baseFeeSource(name,{time:stamp,transactionHash,userOperationHash,debit:800});
+  const nextProof=await previewFinalizedBaseGas(nextSource('one'),nextSource('two'),nextInput);
+  const nextPrepared='eip155:8453:reservation:'+'8'.repeat(64);
+  await controls.reserve(nextQuote,authorization(nextQuote));
+  await controls.prepare(nextQuote.transactionId,input.operationId,nextPrepared,q.operations[0]!.callDigest);
+  await controls.prepareProtectedSignature(nextQuote.transactionId,input.operationId,nextPrepared,'0x'+'a'.repeat(64));
+  await controls.bindExecution(nextQuote.transactionId,input.operationId,nextPrepared,nextProof.cost.executionRef,signed);
+  const nextAssigned=await stageLocalBaseGasQualificationCommand(pool,nextSource('one'),nextSource('two'),nextInput,
+   approve({...body,transactionId:nextQuote.transactionId,quoteDigest:nextQuote.digest,
+    executionRef:nextProof.cost.executionRef,evidenceDigest:nextProof.cost.evidenceDigest}),trust);
+  await assert.rejects(bound!.query(command),/Exact Base gas approval digest is required/);
+  const selected='SELECT orio_gas.apply_bound_base_close($1) AS result';
+  await assert.rejects(unbound!.query(selected,[nextAssigned.approvalDigest]),/No current bound/);
+  assert.deepEqual((await bound!.query(selected,[assigned.approvalDigest])).rows,same[0]!.rows);
+  assert.deepEqual(await entry({action:'close-bound-qualification',approvalDigest:nextAssigned.approvalDigest}),{
+   ok:true,scope:'DISPOSABLE_BASE_GAS_QUALIFICATION',
+   closureDigest:gasDigest({...nextProof.projection,status:'SETTLED'}),financialExecutionEnabled:false});
+  assert.equal((await pool.query('SELECT * FROM orio_gas.costs')).rowCount,2);
+  assert.equal((await pool.query('SELECT * FROM orio_gas.closures')).rowCount,2);
+  assert.equal(await balance(ledger,a.prepaid),'8260');assert.equal(await balance(ledger,a.ethAvailable),'8260');
+  assert.equal((await ledger.verify()).ok,true);
  }finally{
   for(const worker of workers)await worker.end();
   for(const role of roles)await root.query('DROP ROLE IF EXISTS '+role);
@@ -897,7 +922,7 @@ test('Base gas closer migration refuses installation outside the explicitly name
  const sql=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');
  await assert.rejects(pool.query(sql),/requires its disposable/);
  await pool.query('ROLLBACK');
- assert.equal((await pool.query("SELECT to_regprocedure('orio_gas.apply_bound_base_close()') AS routine")).rows[0].routine,null);
+ assert.equal((await pool.query("SELECT to_regprocedure('orio_gas.apply_bound_base_close(text)') AS routine")).rows[0].routine,null);
 }));
 test('insufficient company ETH or user gas prepayment rolls back the entire reservation', async () => {
   for (const [user, eth] of [['102', '1000'], ['1000', '239']]) await fixture(async (pool, ledger, controls) => {
