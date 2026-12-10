@@ -48,12 +48,16 @@ class WalletGasRuntimeRoleTest(unittest.TestCase):
             archive = permits['ReadExactProofVersionsThroughPrivateEndpoint']
             self.assertEqual(archive['Action'], 's3:GetObjectVersion')
             self.assertEqual(archive['Condition']['StringEquals'], {'aws:SourceVpce': {'Ref': 'ProofEndpointId'}})
+            proof_prefix = 'arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/'
+            canary = proof_prefix + '0aa9f373bec3982aee07411b1439a8b39ca3cdfabbefa1130fbc30f606dfd94d.json'
+            scope = {'Fn::If': ['SettlementScope', proof_prefix + '*', canary]}
+            self.assertEqual(archive['Resource'], scope)
             decrypt = permits['ReadEncryptedProofChecksumsOnlyThroughRegionalS3']
             self.assertEqual(decrypt['Action'], ['kms:Decrypt', 'kms:GenerateDataKey'])
             self.assertEqual(decrypt['Resource'], {'Ref': 'ProofArchiveKeyArn'})
             self.assertEqual(decrypt['Condition']['StringEquals'], {'kms:ViaService': 's3.us-east-1.amazonaws.com'})
             self.assertEqual(decrypt['Condition']['StringLike'], {
-                'kms:EncryptionContext:aws:s3:arn': 'arn:aws:s3:::orio-base-wallet-admission-720232346199-useast1/proof/*'})
+                'kms:EncryptionContext:aws:s3:arn': scope})
 
     def test_settlement_issuer_signs_only_one_raw_key_and_stager_cannot_sign(self):
         issuer = self.policy(self.issuer, 'settlement')

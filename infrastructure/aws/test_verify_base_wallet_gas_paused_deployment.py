@@ -95,12 +95,13 @@ class PausedWalletGasAwsReadbackTest(unittest.TestCase):
             physical[logical + 'Role'] = functions[logical + 'Role']['Properties']['RoleName']
             physical[logical + 'Logs'] = functions[logical + 'Logs']['Properties']['LogGroupName']
         overrides = {}
+        stack_status = 'CREATE_COMPLETE'
 
         def aws(service, action, *args, **kwargs):
             if (service, action) in overrides:
                 return overrides[(service, action)]
             if action == 'describe-stacks':
-                return {'Stacks': [{'StackId': self.stack, 'StackName': verifier.STACK_NAME, 'StackStatus': 'CREATE_COMPLETE',
+                return {'Stacks': [{'StackId': self.stack, 'StackName': verifier.STACK_NAME, 'StackStatus': stack_status,
                                     'Parameters': self.parameter_list,
                                     'Outputs': [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()]}]}
             if action == 'get-template':
@@ -136,6 +137,13 @@ class PausedWalletGasAwsReadbackTest(unittest.TestCase):
 
         self.assertEqual(verifier.verify_deployed(aws, self.scope, self.template, self.parameters, self.stack),
                          'PAUSED_LAMBDA_VERSIONS_MATCH')
+        stack_status = 'UPDATE_COMPLETE'
+        self.assertEqual(verifier.verify_deployed(aws, self.scope, self.template, self.parameters, self.stack),
+                         'PAUSED_LAMBDA_VERSIONS_MATCH')
+        stack_status = 'UPDATE_IN_PROGRESS'
+        with self.assertRaisesRegex(ValueError, 'Stack state'):
+            verifier.verify_deployed(aws, self.scope, self.template, self.parameters, self.stack)
+        stack_status = 'UPDATE_COMPLETE'
         overrides[('lambda', 'get-function-concurrency')] = {'ReservedConcurrentExecutions': 1}
         with self.assertRaisesRegex(ValueError, 'concurrency'):
             verifier.verify_deployed(aws, self.scope, self.template, self.parameters, self.stack)
