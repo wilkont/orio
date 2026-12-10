@@ -30,9 +30,7 @@ export function readDispatchProof({proofBytes,expectedProofSha256,binding}){
  return {contractSetDigest,firstProvider,secondProvider,operation,facts,admissionDigest,userOperationHash,executionRef};
 }
 
-/** Recover the immutable attempt after an uncertain commit or HTTP acknowledgement.
- * A snapshot with no recorded attempt supplies no permission to retry. */
-export async function readHostedBaseWalletDispatchAttempt(input,connect,{readOnlyLogin=false}={}){
+export function hostedBaseWalletDispatchLookup(input){
  const {contractSetDigest,facts,admissionDigest,executionRef}=readDispatchProof(input);
  const {transactionId,operationId,signedEnvelopeDigest}=facts;
  const {archiveVersion,reportSha256}=input.binding;
@@ -41,8 +39,14 @@ export async function readHostedBaseWalletDispatchAttempt(input,connect,{readOnl
     ![contractSetDigest,signedEnvelopeDigest].every(value=>typeof value==='string'&&digest.test(value))||
     typeof archiveVersion!=='string'||!archiveVersion||archiveVersion==='null'||archiveVersion.length>1024)
   throw Error('Hosted wallet dispatch recovery requires an exact retained proof version');
- const command={transactionId,operationId,executionRef,admissionDigest,reportSha256,archiveVersion,
-  signedEnvelopeDigest,contractSetDigest};
+ return {transactionId,operationId,executionRef,admissionDigest,reportSha256,archiveVersion,signedEnvelopeDigest,contractSetDigest};
+}
+
+/** Recover the immutable attempt after an uncertain commit or HTTP acknowledgement.
+ * A snapshot with no recorded attempt supplies no permission to retry. */
+export async function readHostedBaseWalletDispatchAttempt(input,connect,{readOnlyLogin=false}={}){
+ const command=hostedBaseWalletDispatchLookup(input);
+ const {executionRef,admissionDigest}=command;
  const client=await connect();
  try{
   await client.query('BEGIN READ ONLY');

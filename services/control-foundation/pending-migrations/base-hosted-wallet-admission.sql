@@ -188,6 +188,25 @@ BEGIN
  RETURN result;
 END $$;
 REVOKE ALL ON FUNCTION orio_gas.read_hosted_base_wallet_dispatch(jsonb) FROM PUBLIC;
+
+CREATE FUNCTION orio_gas.read_hosted_base_wallet_settlement_quote(p jsonb) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE attempt jsonb; result jsonb;
+BEGIN
+ IF session_user<>'orio_base_wallet_dispatch_reader' THEN RAISE EXCEPTION 'Unexpected wallet settlement quote login'; END IF;
+ attempt:=orio_gas.read_hosted_base_wallet_dispatch(p);
+ IF attempt->>'status'<>'WALLET_DISPATCH_ATTEMPT_RECORDED' THEN
+   RAISE EXCEPTION 'Wallet settlement quote requires a recorded dispatch';
+ END IF;
+ SELECT jsonb_build_object('quote',r.quote,'authorizationDigest',r.authorization_digest) INTO STRICT result
+ FROM orio_gas.reservations r JOIN orio_gas.hosted_base_wallet_admissions a USING(transaction_id)
+ WHERE a.transaction_id=p->>'transactionId' AND a.operation_id=p->>'operationId'
+   AND r.quote->>'digest'=a.command->>'quoteDigest'
+   AND r.authorization_digest=a.command->>'authorizationDigest';
+ RETURN result;
+END $$;
+REVOKE ALL ON FUNCTION orio_gas.read_hosted_base_wallet_settlement_quote(jsonb) FROM PUBLIC;
+
 CREATE ROLE orio_base_wallet_dispatch_worker NOLOGIN IN ROLE rds_iam;
 CREATE ROLE orio_base_wallet_dispatch_reader NOLOGIN IN ROLE rds_iam;
 GRANT CONNECT ON DATABASE orio_base_ledger TO orio_base_wallet_dispatch_worker;
@@ -197,6 +216,7 @@ GRANT USAGE ON SCHEMA orio_gas TO orio_base_wallet_dispatch_reader;
 GRANT EXECUTE ON FUNCTION orio_gas.claim_hosted_base_wallet_dispatch(jsonb) TO orio_base_wallet_dispatch_worker;
 GRANT EXECUTE ON FUNCTION orio_gas.read_hosted_base_wallet_dispatch(jsonb)
  TO orio_base_wallet_dispatch_worker,orio_base_wallet_dispatch_reader;
+GRANT EXECUTE ON FUNCTION orio_gas.read_hosted_base_wallet_settlement_quote(jsonb) TO orio_base_wallet_dispatch_reader;
 DO $$ BEGIN
  IF has_table_privilege('orio_base_wallet_admission_worker','orio_gas.hosted_base_wallet_admissions','SELECT,INSERT,UPDATE,DELETE')
     OR has_table_privilege('orio_base_wallet_admission_worker','orio_gas.execution_bindings','SELECT,INSERT,UPDATE,DELETE')
@@ -205,6 +225,7 @@ DO $$ BEGIN
     OR has_function_privilege('orio_base_wallet_admission_worker','orio_gas.claim_hosted_base_wallet_dispatch(jsonb)','EXECUTE')
     OR has_function_privilege('orio_base_wallet_admission_worker','orio_gas.read_hosted_base_wallet_dispatch(jsonb)','EXECUTE')
     OR has_function_privilege('orio_base_wallet_dispatch_worker','orio_gas.bind_hosted_base_wallet_admission(jsonb)','EXECUTE')
+    OR has_function_privilege('orio_base_wallet_dispatch_worker','orio_gas.read_hosted_base_wallet_settlement_quote(jsonb)','EXECUTE')
     OR has_function_privilege('orio_base_wallet_dispatch_reader','orio_gas.claim_hosted_base_wallet_dispatch(jsonb)','EXECUTE')
     OR has_function_privilege('orio_base_wallet_dispatch_reader','orio_gas.bind_hosted_base_wallet_admission(jsonb)','EXECUTE')
     OR has_table_privilege('orio_base_wallet_dispatch_reader','orio_gas.hosted_base_wallet_dispatch_claims','SELECT,INSERT,UPDATE,DELETE')

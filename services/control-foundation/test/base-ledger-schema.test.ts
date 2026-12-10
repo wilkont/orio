@@ -310,6 +310,13 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.deepEqual(JSON.parse(missing.stdout),{status:'WALLET_DISPATCH_ATTEMPT_NOT_RECORDED',
       executionRef:operation,admissionDigest:walletCommand.admissionDigest,signedRequestDigest:null,bundlerScopeDigest:null,
       claimedAtMs:null,expiresAtMs:null,submissionObserved:false,retryAuthorized:false});
+    const dispatchReader='orio_base_wallet_dispatch_reader';
+    assert.match(query('SELECT current_user;',dispatchReader,database).stderr,/not permitted to log in|authentication failed/);
+    assert.equal(query(`ALTER ROLE ${dispatchReader} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+    const readQuote=(patch:Partial<typeof dispatchIdentity>={},login=dispatchReader)=>query(
+      `BEGIN READ ONLY; SELECT orio_gas.read_hosted_base_wallet_settlement_quote('${JSON.stringify({
+        ...dispatchIdentity,contractSetDigest:walletCommand.contractSetDigest,...patch})}'::jsonb); ROLLBACK;`,login,database);
+    assert.match(readQuote().stderr,/requires a recorded dispatch/);
     const claim=claimWallet();
     assert.equal(claim.status,0,claim.stderr);
     assert.deepEqual(JSON.parse(claim.stdout),{status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef:operation,
@@ -317,10 +324,12 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
       expiresAtMs:dispatch.expiresAtMs,submitted:false,financialExecutionEnabled:false});
     const found=readAttempt();
     assert.equal(found.status,0,found.stderr);
-    const dispatchReader='orio_base_wallet_dispatch_reader';
-    assert.match(query('SELECT current_user;',dispatchReader,database).stderr,/not permitted to log in|authentication failed/);
-    assert.equal(query(`ALTER ROLE ${dispatchReader} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
     assert.equal(readAttempt({},dispatchReader).stdout,found.stdout);
+    assert.match(readQuote({},dispatcher).stderr,/permission denied/);
+    assert.match(readQuote({archiveVersion:'other-version'}).stderr,/differs from the retained operation admission/);
+    const returnedQuote=readQuote();
+    assert.equal(returnedQuote.status,0,returnedQuote.stderr);
+    assert.deepEqual(JSON.parse(returnedQuote.stdout),{quote,authorizationDigest:walletCommand.authorizationDigest});
     assert.match(claimWallet({},dispatchReader).stderr,/permission denied/);
     assert.match(bindWallet({},dispatchReader).stderr,/permission denied/);
     assert.match(query('SELECT * FROM orio_gas.hosted_base_wallet_dispatch_claims;',dispatchReader,database).stderr,/permission denied/);
