@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { open, writeFile } from 'node:fs/promises';
+import { retainHostedBaseWalletAdmission } from '../sdk/base-wallet-live-admission.mjs';
 import { walletGasArchiveReadbackCanary } from '../sdk/base-wallet-gas-readback.mjs';
 
 const archiveBucket = 'orio-base-wallet-admission-720232346199-useast1';
@@ -21,6 +22,29 @@ try {
   if (mode === 'canary' && inputs.length === 0) {
     await writeFile(output, bytes, { flag: 'wx', mode: 0o600 });
     console.log(JSON.stringify({ ...archive, ...reference, awsCalls: 0 }));
+  } else if (mode === 'publish-canary' && inputs.length === 2 && inputs[1] === '--apply') {
+    const [encryptionKeyArn] = inputs;
+    if (!keyPattern.test(encryptionKeyArn)) throw Error('Supply the exact private archive KMS key ARN');
+    const file = await open(output, 'wx', 0o600);
+    let retained;
+    try {
+      try {
+        retained = await retainHostedBaseWalletAdmission({ bytes, reference }, { bucket: archiveBucket, encryptionKeyArn });
+      } catch {
+        await file.writeFile(JSON.stringify({
+          status: 'WALLET_GAS_CANARY_PUBLICATION_RECONCILIATION_REQUIRED', ...archive, ...reference, encryptionKeyArn,
+        }, null, 2) + '\n');
+        throw Error('Canary write could not be verified. Reconcile the exact S3 object before retrying.');
+      }
+      const report = {
+        status: 'WALLET_GAS_CANARY_VERSION_ACKNOWLEDGED', ...archive, ...retained, encryptionKeyArn,
+        financialExecutionEnabled: false,
+      };
+      await file.writeFile(JSON.stringify(report, null, 2) + '\n');
+      console.log(JSON.stringify(report));
+    } finally {
+      await file.close();
+    }
   } else if (mode === 'configuration' && inputs.length === 5) {
     const [databaseHost, encryptionKeyArn, versionId, firstProvider, secondProvider] = inputs;
     if (!hostPattern.test(databaseHost) || !keyPattern.test(encryptionKeyArn) ||
@@ -45,7 +69,7 @@ try {
       awsCalls: 0,
     }));
   } else {
-    throw Error('Use canary <output.json> or configuration <output.json> <database-host> <archive-key-arn> <verified-s3-version> <primary-provider-id> <secondary-provider-id>');
+    throw Error('Use canary <output.json>, publish-canary <new-receipt.json> <archive-key-arn> --apply, or configuration <output.json> <database-host> <archive-key-arn> <verified-s3-version> <primary-provider-id> <secondary-provider-id>');
   }
 } catch (error) {
   console.error(error.code === 'EEXIST' ? 'Output already exists' : error.message);
