@@ -1,9 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { HttpsBaseLedgerWriterReader } from './chain-rpc.ts';
+import { baseWalletEntryPoint,HttpsBaseLedgerWriterReader,HttpsBaseWalletOperationHistoryReader } from './chain-rpc.ts';
+import { userOperationEventTopic } from './base-entry-point-event.ts';
 
 const maximumBodyBytes = 8192;
 const maximumConcurrentReads = 8;
 const mainnetChainId = '0x2105';
+type GatewayReader=Pick<HttpsBaseLedgerWriterReader,'request'>;
+const blockQuantity=/^0x[1-9a-f][0-9a-f]{0,15}(?![\s\S])/;
+const operationHash=/^0x(?!0{64}$)[a-f0-9]{64}(?![\s\S])/;
 
 export function baseRpcGatewayReader(env: Readonly<Record<string, string | undefined>>, transport: typeof fetch = fetch) {
   const hostname = env.ORIO_RPC_UPSTREAM_HOST;
@@ -17,8 +21,23 @@ export function baseRpcGatewayReader(env: Readonly<Record<string, string | undef
   catch { throw Error('Invalid Base RPC gateway configuration'); }
   if (url.protocol !== 'https:' || url.hostname !== hostname || url.username || url.password || url.port || url.hash || url.search)
     throw Error('Invalid Base RPC gateway configuration');
-  return new HttpsBaseLedgerWriterReader({ sourceId: hostname, endpoint: url.href, timeoutMs: 4000,
-    headers: bearer ? { Authorization: `Bearer ${bearer}` } : {} }, transport);
+  const config={sourceId:hostname,endpoint:url.href,timeoutMs:4000,headers:bearer?{Authorization:`Bearer ${bearer}`}:{}};
+  const ledgerReader=new HttpsBaseLedgerWriterReader(config,transport);
+  const walletHistory=env.ORIO_RPC_WALLET_HISTORY==='enabled';
+  return {async request(method,params){
+    const filter=params[0] as Record<string,unknown>|undefined;
+    if(walletHistory&&method==='eth_getLogs'&&filter?.address===baseWalletEntryPoint){
+      if(params.length!==1||Object.keys(filter).sort().join(',')!=='address,fromBlock,toBlock,topics'||
+         !Array.isArray(filter.topics)||filter.topics.length!==2||filter.topics[0]!==userOperationEventTopic||
+         typeof filter.topics[1]!=='string'||!operationHash.test(filter.topics[1])||
+         typeof filter.fromBlock!=='string'||!blockQuantity.test(filter.fromBlock)||
+         typeof filter.toBlock!=='string'||!blockQuantity.test(filter.toBlock))
+        throw Error('Out-of-scope wallet RPC history request');
+      const reader=new HttpsBaseWalletOperationHistoryReader(config,filter.topics[1],transport);
+      return reader.logs(BigInt(filter.fromBlock),BigInt(filter.toBlock));
+    }
+    return ledgerReader.request(method,params);
+  }} satisfies GatewayReader;
 }
 
 async function readRpc(req: IncomingMessage) {
@@ -34,7 +53,7 @@ async function readRpc(req: IncomingMessage) {
     throw Error('Invalid JSON-RPC envelope');
   const { id, jsonrpc, method, params } = value as Record<string, unknown>;
   if (id !== 1 || jsonrpc !== '2.0' || typeof method !== 'string' || !Array.isArray(params)) throw Error('Invalid JSON-RPC envelope');
-  return { method: method as Parameters<HttpsBaseLedgerWriterReader['request']>[0], params };
+  return { method: method as Parameters<GatewayReader['request']>[0], params };
 }
 
 function respond(res: ServerResponse, status: number, result: object) {
@@ -43,7 +62,7 @@ function respond(res: ServerResponse, status: number, result: object) {
 }
 
 /** HTTP backend for a dedicated private TLS listener. Each process uses one reviewed upstream. */
-export function createBaseRpcGateway(reader: HttpsBaseLedgerWriterReader) {
+export function createBaseRpcGateway(reader: GatewayReader) {
   let active = 0;
   const server = createServer({ requestTimeout: 6000, headersTimeout: 3000, connectionsCheckingInterval: 1000,
     maxHeaderSize: 8192, keepAliveTimeout: 1000 }, async (req, res) => {
