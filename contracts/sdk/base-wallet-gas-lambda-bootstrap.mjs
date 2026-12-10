@@ -3,6 +3,7 @@ import { HttpsBaseLedgerWriterReader } from '../../services/control-foundation/s
 import { createWalletGasPool } from '../../services/control-foundation/src/base-wallet-gas-pool.ts';
 import { gates } from '../../services/control-foundation/src/release.ts';
 import { createAwsWalletGasApprovalIssuerHandler,createWalletGasApprovalStagerHandler } from './base-wallet-gas-private-runtime.mjs';
+import { createWalletGasReadbackHandler } from './base-wallet-gas-readback.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const digest=/^(?!0{64}$)[a-f0-9]{64}(?![\s\S])/;
@@ -34,9 +35,10 @@ function provider(sourceId,endpoint,authorization){
 export function createWalletGasLambda(mode,env,loadConfiguration,loadCa){
  const functionName=modes[mode];
  if(!functionName)throw invalid();
- if(env.ORIO_WALLET_GAS_MODE!=='ARMED')return async()=>pause;
+ const readback=env.ORIO_WALLET_GAS_MODE==='READBACK';
+ if(!readback&&env.ORIO_WALLET_GAS_MODE!=='ARMED')return async()=>pause;
  if(env.AWS_REGION!=='us-east-1'||env.AWS_LAMBDA_FUNCTION_NAME!==functionName||!version.test(env.AWS_LAMBDA_FUNCTION_VERSION)||
-    !digest.test(env.ORIO_WALLET_GAS_CONFIGURATION_SHA256)||!digest.test(env.ORIO_WALLET_GAS_STAGER_CODE_SHA256)||
+    !digest.test(env.ORIO_WALLET_GAS_CONFIGURATION_SHA256)||(!readback&&!digest.test(env.ORIO_WALLET_GAS_STAGER_CODE_SHA256))||
     env.NODE_TLS_REJECT_UNAUTHORIZED==='0'||
     ['PGHOST','PGHOSTADDR','PGOPTIONS','PGPASSWORD','PGSERVICE','PGSERVICEFILE','PGSSLMODE','DATABASE_URL','ORIO_DATABASE_URL']
      .some(name=>env[name]!==undefined))throw invalid();
@@ -44,6 +46,16 @@ export function createWalletGasLambda(mode,env,loadConfiguration,loadCa){
  const blob=loadConfiguration();
  if(!Buffer.isBuffer(blob)||blob.length>9_000_000||sha(blob)!==env.ORIO_WALLET_GAS_CONFIGURATION_SHA256)throw invalid();
  const config=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(blob));
+ if(readback){
+  if(!exact(config,['databaseHost','archiveScope','canary'])||
+     !exact(config.archiveScope,['bucket','encryptionKeyArn','firstProvider','secondProvider'])||
+     !exact(config.canary,['sha256','bytes','versionId']))throw invalid();
+  const {databaseHost,archiveScope,canary}=config;
+  const first=provider(archiveScope.firstProvider,env.ORIO_WALLET_GAS_RPC_FIRST,env.ORIO_WALLET_GAS_RPC_FIRST_AUTHORIZATION);
+  const second=provider(archiveScope.secondProvider,env.ORIO_WALLET_GAS_RPC_SECOND,env.ORIO_WALLET_GAS_RPC_SECOND_AUTHORIZATION);
+  const pool=createWalletGasPool(databaseHost,'orio_base_wallet_dispatch_reader',loadCa());
+  return createWalletGasReadbackHandler({versionArn,archiveScope,canary,first,second},{connectRead:()=>pool.connect()});
+ }
  if(!exact(config,['databaseHost','databaseResourceId','archiveScope','bundler','chain','release',
    'expectedOpeningEvidenceDigest','feeCoverage','trustKey','trustKeySha256',...(mode==='issuer'?['keyArn']:[])]))
   throw invalid();
