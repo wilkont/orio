@@ -51,6 +51,42 @@ test('Pyth round adapter requires the pinned identity, fresh time and configured
  const wrong=await f.deploy('src/ORIOPythCorePriceFeed.sol','ORIOPythCorePriceFeed',[pyth.address,hash('wrong feed'),8,1000]);
  await assert.rejects(f.read(wrong,'latestRoundData'));
 });
+test('Chronicle adapter feeds the reserve oracle with pinned, fresh observation timestamps',async()=>{
+ const f=await createFixture(artifacts,84532,false),feedId=hash('USDC/USD');
+ const source=await f.deploy('test/ProductionFeedFixture.sol','ChronicleSourceFixture',[]);
+ const independent=await f.deploy('test/AutonomousFixtures.sol','AutonomousTestFeed',[]);
+ const sequencer=await f.deploy('test/AutonomousFixtures.sol','AutonomousTestFeed',[]);
+ const codeHash=(await f.read(source,'codeHash'))[0];
+ const deploy=(code,id,precision)=>f.deploy('src/ORIOChroniclePriceFeed.sol','ORIOChroniclePriceFeed',[source.address,code,id,precision]);
+ ok(await f.call(source,'setIdentity',[feedId,18]));
+ await assert.rejects(deploy(hash('other bytecode'),feedId,18));
+ await assert.rejects(deploy(codeHash,hash('wrong asset'),18));
+ await assert.rejects(deploy(codeHash,feedId,17));
+ const adapter=await deploy(codeHash,feedId,18);
+ const guarded=await f.deploy('src/ORIOBaseSequencerPriceFeed.sol','ORIOBaseSequencerPriceFeed',[adapter.address,sequencer.address,60]);
+ const oracle=await f.deploy('src/ORIORuleReserveOracle.sol','ORIORuleReserveOracle',[guarded.address,independent.address]);
+ const price=997n*10n**15n;
+ ok(await f.call(sequencer,'set',[0,f.time()]));
+ f.advance(61);
+ const stamp=f.time();
+ ok(await f.call(source,'setObservation',[price,stamp,true]));
+ ok(await f.call(independent,'set',[100000000,stamp]));
+ assert.deepEqual([...(await f.read(adapter,'latestRoundData'))],[stamp,price,stamp,stamp,stamp]);
+ assert.deepEqual([...(await f.read(oracle,'read'))],[997n*10n**33n,true]);
+ f.advance(300);
+ assert.equal((await f.read(adapter,'latestRoundData'))[1],price);
+ f.advance(1);
+ await assert.rejects(f.read(oracle,'read'));
+ for(const [value,time,readable] of [[0n,f.time(),true],[1n<<255n,f.time(),true],[price,0n,true],[price,f.time()+1n,true],[price,f.time(),false]]){
+  ok(await f.call(source,'setObservation',[value,time,readable]));
+  await assert.rejects(f.read(adapter,'latestRoundData'));
+ }
+ ok(await f.call(source,'setObservation',[price,f.time(),true]));
+ for(const [id,precision] of [[feedId,17],[hash('new asset'),18]]){
+  ok(await f.call(source,'setIdentity',[id,precision]));
+  await assert.rejects(f.read(adapter,'latestRoundData'));
+ }
+});
 test('Streams adapter admits only verified, fresh, ordered reports for its configured feed',async()=>{
  const f=await createFixture(artifacts,84532,false),feedId='0x0003'+'11'.repeat(30);
  const proxy=await f.deploy('test/ProductionFeedFixture.sol','StreamsVerifierFixture',[]);

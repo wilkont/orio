@@ -2,6 +2,7 @@
 pragma solidity 0.8.38;
 
 import {ORIOPythCore} from "../src/ORIOPythCorePriceFeed.sol";
+import {ORIOChronicleSource} from "../src/ORIOChroniclePriceFeed.sol";
 
 contract StreamsVerifierFixture {
     bytes32 private expectedEnvelope;
@@ -33,5 +34,33 @@ contract PythCoreFixture is ORIOPythCore {
     function getPriceNoOlderThan(bytes32 requested, uint256 age) external view returns (Price memory) {
         require(requested == id && age == 300, "Unexpected Pyth query");
         return observation;
+    }
+}
+
+contract ChronicleSourceFixture is ORIOChronicleSource {
+    bytes32 public wat;
+    uint8 public decimals;
+    uint256 private value;
+    uint256 private observedAt;
+    bool private available;
+
+    function setIdentity(bytes32 id, uint8 precision) external {
+        wat = id;
+        decimals = precision;
+    }
+
+    function setObservation(uint256 price, uint256 observationTime, bool readable) external {
+        value = price;
+        observedAt = observationTime;
+        available = readable;
+    }
+
+    function codeHash() external view returns (bytes32) {
+        return address(this).codehash;
+    }
+
+    function readWithAge() external view returns (uint256, uint256) {
+        require(available, "Source read unavailable");
+        return (value, observedAt);
     }
 }

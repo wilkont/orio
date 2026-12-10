@@ -4,7 +4,7 @@ import solc from 'solc';
 export function compileAutonomousContracts(fixtures=false,rotationRehearsal=false){
  const files=['src/ORIOAutonomousController.sol','src/ORIOBaseLaunchController.sol','src/ORIOAutonomousLocks.sol','src/ORIORuleReserveOracle.sol',
   'src/ORIOWithdrawalClaims.sol','src/ORIOCurrency.sol','src/ORIOReserveVault.sol','src/ORIOBaseSequencerPriceFeed.sol',
-  'src/ORIOPythCorePriceFeed.sol','src/ORIOChainlinkStreamsPriceFeed.sol'];
+  'src/ORIOPythCorePriceFeed.sol','src/ORIOChainlinkStreamsPriceFeed.sol','src/ORIOChroniclePriceFeed.sol'];
  files.push('src/ORIOBaseLaunchTimelock.sol','src/ORIOGovernanceTimelock.sol');
  if(fixtures)files.push('test/AutonomousFixtures.sol','test/ProductionFeedFixture.sol');
  if(rotationRehearsal)files.push('src/ORIOFixedReserveExchangeRoute.sol','src/ORIOBaseRotationController.sol');
