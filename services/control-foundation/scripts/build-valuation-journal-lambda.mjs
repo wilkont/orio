@@ -62,8 +62,24 @@ try{
  const zip=`import os,sys,zipfile\nroot,out=sys.argv[1:]\nwith zipfile.ZipFile(out,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:\n for base,dirs,files in os.walk(root):\n  dirs.sort()\n  for name in sorted(files):\n   path=os.path.join(base,name)\n   if os.path.islink(path): raise RuntimeError('Symlink in artifact')\n   info=zipfile.ZipInfo(os.path.relpath(path,root).replace(os.sep,'/'),(2026,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;info.external_attr=0o100644<<16\n   with open(path,'rb') as f:z.writestr(info,f.read())\n`;
  execFileSync(process.platform==='win32'?'python':'python3',['-c',zip,stage,output],{stdio:'inherit'});
  const bytes=await readFile(output);
+ const inspect=`import hashlib,json,sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+ exact=hashlib.sha256()
+ normalized=hashlib.sha256()
+ names=archive.namelist()
+ if len(names)!=len(set(names)): raise RuntimeError('Duplicate artifact member')
+ for name in sorted(names):
+  payload=archive.read(name)
+  # Only compiled JavaScript can retain source checkout newlines in template strings.
+  comparable=payload.replace(b'\\r\\n',b'\\n') if name.startswith('src/') and name.endswith('.js') else payload
+  for accumulator,data in [(exact,payload),(normalized,comparable)]:
+   accumulator.update(name.encode('utf-8')+b'\\0'+hashlib.sha256(data).digest())
+ print(json.dumps({'memberCount': len(names), 'exactContentSha256': exact.hexdigest(),
+                   'newlineNormalizedContentSha256': normalized.hexdigest()}))
+`;
+ const contents=JSON.parse(execFileSync(process.platform==='win32'?'python':'python3',['-c',inspect,output],{encoding:'utf8'}));
  const receipt={kind:hostedGasCloser?'ORIO_BASE_GAS_HOSTED_CLOSE_LAMBDA_BUILD':ledgerWriter?'ORIO_BASE_LEDGER_WRITER_LAMBDA_BUILD':ledgerInstaller?'ORIO_BASE_LEDGER_INSTALL_LAMBDA_BUILD':gasCloser?'ORIO_BASE_GAS_CLOSE_LAMBDA_BUILD':importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',
-  sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,handler:'src/'+entry+'.handler',
+  sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,...contents,handler:'src/'+entry+'.handler',
   runtime:'nodejs24.x',databaseAuthority:hostedGasCloser?'ONE_BOUND_HOSTED_GAS_CLOSE_FUNCTION':ledgerWriter?'ONE_BOUND_BASE_SETTLEMENT_DEPLOYMENT':ledgerInstaller?'ONE_BOUND_LEDGER_INSTALL_FUNCTION':gasCloser?'ONE_BOUND_QUALIFICATION_FUNCTION':importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',
   financialExecutionEnabled:false,lockSha256:sha(await readFile(join(stage,'package-lock.json')))};
  await writeFile(output+'.json',JSON.stringify(receipt,null,2)+'\n');console.log(JSON.stringify(receipt));
