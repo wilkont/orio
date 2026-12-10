@@ -11,7 +11,7 @@ const noncePattern=/^(0|[1-9][0-9]{0,77})(?![\s\S])/;
 const digest=/^[a-f0-9]{64}(?![\s\S])/;
 const hex=value=>'0x'+value.toString(16);
 
-function readDispatchProof({proofBytes,expectedProofSha256,binding}){
+export function readDispatchProof({proofBytes,expectedProofSha256,binding}){
  if(!Buffer.isBuffer(proofBytes)||proofBytes.length<1||proofBytes.length>16_384||
     typeof expectedProofSha256!=='string'||!digest.test(expectedProofSha256)||
     createHash('sha256').update(proofBytes).digest('hex')!==expectedProofSha256||
