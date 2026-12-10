@@ -12,7 +12,7 @@ import { gates, maximumGateEvidenceBytes } from '../src/release.ts';
 import { maximumRuntimeManifestBytes } from '../src/runtime-contract-evidence.ts';
 import { baseLegalFiles } from '../src/base-launch-legal.ts';
 import type { BaseLaunchLegalDocuments } from '../src/base-launch-legal.ts';
-import {baseProviderFiles} from '../src/base-launch-providers.ts';
+import {baseProviderFilesForOperations} from '../src/base-launch-providers.ts';
 import type {BaseProviderDocuments} from '../src/base-launch-providers.ts';
 import {baseRecoveryFiles,type BaseRecoveryDocuments} from '../src/base-launch-recovery.ts';
 
@@ -61,12 +61,14 @@ if ((process.argv.length!==5&&!timelock&&!signingRequest&&!collect&&!openingRequ
       return headers?{sourceId,endpoint,headers}:{sourceId,endpoint};
     };
     const reader=(slot:'FIRST'|'SECOND')=>new HttpsBaseLaunchReader(config(slot));
+    const operationBytes=await load('operations.manifest');
+    const providerFiles=baseProviderFilesForOperations(operationBytes);
     const [deployment,approvals,trustRegistryBytes,runtimeManifest,entries,documents,providerDocuments,recoveryDocuments]=await Promise.all([
       parse('deployment.json'),signingRequest||collect?undefined:parse('approvals.json'),load('trust-registry.json'),
       load('runtime-contracts.json',maximumRuntimeManifestBytes),
-      Promise.all(gates.map(async gate=>[gate,await load(`${gate}.manifest`)] as const)),
+      Promise.all(gates.map(async gate=>[gate,gate==='operations'?operationBytes:await load(`${gate}.manifest`)] as const)),
       Promise.all(Object.entries(baseLegalFiles).map(async ([role,name])=>[role,await load(name)] as const)),
-      Promise.all(Object.entries(baseProviderFiles).map(async ([role,name])=>[role,await load(name)] as const)),
+      Promise.all(Object.entries(providerFiles).map(async ([role,name])=>[role,await load(name)] as const)),
       Promise.all(Object.entries(baseRecoveryFiles).map(async ([role,name])=>[role,await load(name,8192)] as const)),
     ]);
     const input={deployment,trustRegistryBytes,expectedTrustDigest:trustDigest,
