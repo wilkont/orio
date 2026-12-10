@@ -11,6 +11,9 @@ import { baseGasFundingApprovalBytes,draftBaseGasTreasuryDeposit,verifyBaseGasTr
 import type { BaseGasFundingPermit } from '../src/base-gas-treasury-funding.ts';
 import type { Deployment } from '../src/release.ts';
 import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accounting.ts';
+import { recordHostedBaseTreasuryCredit,stageHostedBaseTreasuryCredit } from '../src/base-gas-treasury-hosted.ts';
+import type { HostedBaseTreasuryTarget } from '../src/base-gas-treasury-hosted.ts';
+import type { PoolClient } from 'pg';
 import { ControlLedger } from '../src/ledger.ts';
 import { reconcileLocalBaseGasTreasuryOpening } from '../src/base-gas-treasury-opening.ts';
 import { classifyBaseGasLiquidity,observeLocalBaseGasLiquidity } from '../src/base-gas-treasury-liquidity.ts';
@@ -160,6 +163,50 @@ test('treasury transport only reads the bound sender nonce and exact receipt/tra
  await assert.rejects(r.request('eth_getTransactionReceipt',[word(8n)]),/Unsupported/);
  await assert.rejects(r.request('eth_sendRawTransaction' as never,['0x01']),/Unsupported/);
  assert.equal(reads,2);
+});
+test('hosted treasury staging proves the deposit before connecting and commits only exact receipts',async()=>{
+ const funding={...fixture({rotation:true,currentDeposit:1000}),transactionHash:txHash,logIndex:'4'};
+ const target:HostedBaseTreasuryTarget={account:'720232346199',region:'us-east-1',
+  databaseHost:'orio-base-ledger-prod.fixture.us-east-1.rds.amazonaws.com',databaseResourceId:'db-FIXTURE100',
+  releaseDigest:funding.deployment.releaseDigest,contractSetDigest:funding.deployment.contractSetDigest,
+  firstProvider:'first',secondProvider:'second'};
+ const queries:string[]=[];
+ const session=(login:string,response:(sql:string,args?:string[])=>unknown)=>async()=>({
+  query:(async(sql:string,args?:string[])=>{
+   queries.push(sql);
+   if(sql.startsWith('SELECT current_database'))return {rows:[{database:'orio_base_ledger',login,effective:login,tls:true,primary:true}]};
+   if(['BEGIN','COMMIT','ROLLBACK'].includes(sql))return {command:sql,rows:[]};
+   return {rows:[response(sql,args)]};
+  }) as PoolClient['query'],
+  release(){queries.push('release');},
+ });
+ const noConnect=async()=>{throw Error('Must verify before issuing a database connection');};
+ await assert.rejects(stageHostedBaseTreasuryCredit(funding,{...target,secondProvider:'first'},noConnect),/Unbound/);
+ await assert.rejects(stageHostedBaseTreasuryCredit({...funding,...fixture({rotation:true,currentDeposit:1001})},target,noConnect),/deposit/);
+ await assert.rejects(stageHostedBaseTreasuryCredit(funding,target,session('other',()=>assert.fail('Wrong login received a command'))),/database session/);
+ assert.deepEqual(queries.splice(-2),['ROLLBACK','release']);
+ const staged=await stageHostedBaseTreasuryCredit(funding,target,session('orio_base_treasury_stage_worker',(sql,args)=>{
+  assert.match(sql,/stage_hosted_base_company_credit/);
+  const command=JSON.parse(args![0]!);
+  assert.equal(command.contractSetDigest,target.contractSetDigest);
+  assert.equal(command.depositBeforeWei,'0');
+  assert.equal(command.depositWei,'1000');
+  return {authorization_id:command.authorizationId};
+ }));
+ assert.equal(staged.ledgerPosted,false);
+ assert.equal(staged.networkFeeWei,'60610');
+ assert.deepEqual(queries.splice(-2),['COMMIT','release']);
+ const receipt={status:'HOSTED_COMPANY_GAS_CREDIT_RECORDED',authorizationId:staged.authorizationId,
+  evidenceDigest:staged.evidenceDigest,depositWei:staged.depositWei,companyNetworkFeeWei:staged.networkFeeWei,
+  journalSequence:'1',financialExecutionEnabled:false};
+ const writer=(value:typeof receipt)=>session('orio_base_treasury_credit_worker',sql=>{
+  assert.match(sql,/apply_bound_base_company_credit\(\)/);
+  return {receipt:value};
+ });
+ await assert.rejects(recordHostedBaseTreasuryCredit(staged,writer({...receipt,companyNetworkFeeWei:'1'})),/exact evidence/);
+ assert.deepEqual(queries.splice(-2),['ROLLBACK','release']);
+ assert.deepEqual(await recordHostedBaseTreasuryCredit(staged,writer(receipt)),receipt);
+ assert.deepEqual(queries.splice(-2),['COMMIT','release']);
 });
 test('liquidity recommendations are capped and suppressed if held ETH alone explains low availability or outcomes are uncertain',()=>{
  const low={availableWei:'50',heldWei:'100',depositWei:'150',uncertainReservations:0,

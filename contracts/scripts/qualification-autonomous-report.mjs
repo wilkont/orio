@@ -44,6 +44,7 @@ const inputs = [
   control + 'scripts/observe-base-network-fees.ts',
   control + 'scripts/preview-base-gas-reconciliation.ts',
   control + 'scripts/prepare-hosted-base-gas-closure.ts',
+  control + 'scripts/prepare-hosted-base-treasury-credit.ts',
   control + 'scripts/verify-hosted-base-gas-closure.ts',
   control + 'scripts/collect-base-ledger-aws-readback.ts',
   control + 'scripts/verify-base-ledger-admission.ts',
