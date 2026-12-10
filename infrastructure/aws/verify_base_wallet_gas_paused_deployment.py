@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import subprocess
 
-from cfnlint.decode import decode_str
 from prepare_base_wallet_gas_paused_deployment import ACCOUNT, REGION, BUCKET, TEMPLATE, COMPONENTS, bounded_file
 
 
@@ -26,6 +25,8 @@ def require(condition, message):
 
 
 def load_scope(path, digest, versions, template_path):
+    from cfnlint.decode import decode_str
+
     data = bounded_file(path, 65_536)
     require(re.fullmatch(HEX, digest) and sha256(data).hexdigest() == digest, 'Offline review SHA-256 differs')
     scope = json.loads(data)
@@ -80,6 +81,8 @@ def verify_object_metadata(component, package, version, response):
 
 
 def verify_template(aws, reviewed, selector, identifier):
+    from cfnlint.decode import decode_str
+
     result = aws('cloudformation', 'get-template', selector, identifier, '--template-stage', 'Original')
     body = result.get('TemplateBody')
     observed, errors = decode_str(body) if isinstance(body, str) else (body, [])
