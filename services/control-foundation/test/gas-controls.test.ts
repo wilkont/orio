@@ -756,7 +756,8 @@ test('native recovery draft durably fences one proposal and one relayer nonce be
  assert.deepEqual((await ledger.verify()).head,pending.head);
 }));
 
-test('failed native recovery refunds the full customer hold and spends only company ETH',async()=>fixture(async(pool,ledger,controls)=>{
+for(const [treasuryWei,expectedAvailable,expectedShortfall] of [['250','0','5'],['1000','745','0']]){
+test(`failed native recovery refunds the full customer hold with ${treasuryWei} wei of recorded company ETH`,async()=>fixture(async(pool,ledger,controls)=>{
  for(const migration of ['028_base_recovery_relay_local_receipts.sql','029_base_recovery_relay_local_prepare.sql'])
   await pool.query(await readFile(new URL('../pending-migrations/'+migration,import.meta.url),'utf8'));
  const account='0x'+'1'.repeat(40),payer='0x'+'2'.repeat(40),time=new Date().toISOString();
@@ -777,7 +778,7 @@ test('failed native recovery refunds the full customer hold and spends only comp
   const bytes=Buffer.from(JSON.stringify(value));
   return controls.rehearseFailedBaseRecoveryReceipt(bytes,createHash('sha256').update(bytes).digest('hex'),archive,policy);
  };
- await fund(ledger,q,'1000','250');
+ await fund(ledger,q,'1000',treasuryWei);
  await controls.reserve(q,a);
  await assert.rejects(close(),/exact recorded native relay/);
  await controls.prepare(q.transactionId,'finalize-recovery',ref,evidence);
@@ -787,29 +788,25 @@ test('failed native recovery refunds the full customer hold and spends only comp
   [q.transactionId,ref,archive,evidence]);
  await assert.rejects(close({...failure,customerChargeAllowed:true}),/nonbillable finalized/);
  await assert.rejects(close({...failure,outsideQuotedFees:false}),/Invalid company recovery expense/);
- const before=await ledger.verify();
- await assert.rejects(close(),/negative|insufficient/i);
- assert.deepEqual((await ledger.verify()).head,before.head);
  for(const relation of ['local_recovery_receipts','costs','closures'])
   assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'0');
- await ledger.post({idempotencyKey:'failed_recovery_company_fixture',externalRef:'fixture-extra-company-eth',
-  description:'Synthetic replenishment of company gas only',postings:[
-   {accountId:gas.ethAvailable,side:'debit',units:'750'},
-   {accountId:'gas_company_capital_test',side:'credit',units:'750'}]});
  const [one,two]=await Promise.all([close(),close()]);
  assert.deepEqual(one,two);
  assert.deepEqual(one,{status:'FAILED_RECOVERY_COMPANY_EXPENSE',actualNetworkWei:'255',
-  chargeUnits:'0',refundUnits:q.maximumPaymentUnits,customerCharged:false});
+  chargeUnits:'0',refundUnits:q.maximumPaymentUnits,customerCharged:false,
+  ...(expectedShortfall==='0'?{}:{unreconciledCompanyWei:expectedShortfall})});
  assert.equal(await balance(ledger,gas.prepaid),'1000');
  assert.equal(await balance(ledger,gas.reimbursement),'0');
  assert.equal(await balance(ledger,gas.held),'0');
  assert.equal(await balance(ledger,gas.ethHeld),'0');
- assert.equal(await balance(ledger,gas.ethAvailable),'745');
+ assert.equal(await balance(ledger,gas.ethAvailable),expectedAvailable);
+ assert.equal(await balance(ledger,gas.recoveryEthUnreconciled),expectedShortfall);
  assert.equal(await balance(ledger,gas.expense),'255');
  for(const relation of ['local_recovery_receipts','costs','closures'])
   assert.equal((await pool.query('SELECT count(*)::text AS n FROM orio_gas.'+relation)).rows[0].n,'1');
  assert.equal((await ledger.verify()).ok,true);
 }));
+}
 
 test('disposable Base gas closer selects immutable approvals for one login without exposing table privileges',async()=>fixture(async(pool,ledger,controls)=>{
  const source=await readFile(new URL('../pending-migrations/024_bound_base_gas_close.sql',import.meta.url),'utf8');

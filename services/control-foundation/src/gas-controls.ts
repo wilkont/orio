@@ -31,14 +31,17 @@ export function gasAccounts(quote: Pick<GasQuote, 'ownerRef' | 'paymentAsset' | 
     reimbursement: 'gas_reimbursement_' + gasDigest(quote.paymentAsset),
     ethAvailable: 'gas_eth_available_' + quote.chainId, ethHeld: 'gas_eth_held_' + transaction,
     expense: 'gas_network_expense_' + quote.chainId,
+    recoveryEthUnreconciled: 'gas_recovery_eth_unreconciled_' + transaction,
   };
 }
 interface Reservation { quote: GasQuote; authorization_digest: string; reserve_sequence: string }
 type CompanyBundleRevertClosure = {status:'COMPANY_PAID_BUNDLE_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
 type WalletEnrollmentRevertClosure = {status:'COMPANY_PAID_WALLET_ENROLLMENT_REVERT';actualNetworkWei:string;chargeUnits:'0';refundUnits:string;customerCharged:false};
+type RecoveryFailureClosure = {status:'FAILED_RECOVERY_COMPANY_EXPENSE';actualNetworkWei:string;chargeUnits:'0';
+  refundUnits:string;customerCharged:false;unreconciledCompanyWei?:string};
 type CompanyOuterRevertPolicy = {mode:'COMPANY_PAYS_OUTER_REVERT';expectedPaymasterRuntimeSha256:string;
   nonceCheckpoint:{blockNumber:string;blockHash:string}};
-interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure | WalletEnrollmentRevertClosure; policy_digest: string | null; journal_sequence: string }
+interface Closure { kind: 'SETTLED' | 'CANCELLED'; result: ReturnType<typeof reconcileGas> | { refundUnits: string } | CompanyBundleRevertClosure | WalletEnrollmentRevertClosure | RecoveryFailureClosure; policy_digest: string | null; journal_sequence: string }
 function unbookedExpense(quote: GasQuote, item: { evidence: GasCost; expense_sequence: string | null }): boolean {
   return !item.expense_sequence && validateGasCost(quote, item.evidence) > 0n;
 }
@@ -940,11 +943,17 @@ export class GasControls {
         r.outsideQuotedFees!==(actual>held||gasUnits(cost.l1DataWei)>gasUnits(operation.l1DataFeeCapWei)||
           gasUnits(cost.otherNetworkWei)>gasUnits(operation.otherNetworkFeeCapWei)))
         throw Error('Invalid company recovery expense evidence');
-      const result={status:'FAILED_RECOVERY_COMPANY_EXPENSE' as const,actualNetworkWei:String(actual),chargeUnits:'0',
+      const overrun=actual>held?actual-held:0n;
+      const result:RecoveryFailureClosure={status:'FAILED_RECOVERY_COMPANY_EXPENSE',actualNetworkWei:String(actual),chargeUnits:'0',
         refundUnits:q.maximumPaymentUnits,customerCharged:false};
       const previous=await this.closure(client,id);
       if(previous){
         const fingerprint=(await client.query('SELECT * FROM orio_gas.local_recovery_receipts WHERE execution_ref=$1',[cost.executionRef])).rows[0];
+        if('unreconciledCompanyWei' in previous.result){
+          const shortfall=previous.result.unreconciledCompanyWei;
+          if(typeof shortfall!=='string'||gasUnits(shortfall,true)>overrun)throw Error('Invalid recorded recovery ETH shortfall');
+          result.unreconciledCompanyWei=shortfall;
+        }
         if(previous.kind!=='SETTLED'||previous.policy_digest!==policyDigest||gasDigest(previous.result)!==gasDigest(result)||
           fingerprint?.transaction_id!==id||fingerprint.report_digest!==expectedReportDigest||fingerprint.archive_digest!==expectedArchiveDigest)
           throw Error('Conflicting native recovery failure closure');
@@ -952,6 +961,23 @@ export class GasControls {
       }
       const accounts=gasAccounts(q);
       await this.account(client,accounts.expense,'native:8453:ETH','debit');
+      let availableDebit=0n;
+      let unreconciled=0n;
+      if(overrun>0n){
+        // Use the same lock as post_journal so another posting cannot spend the balance we read.
+        await client.query('SELECT sequence FROM orio_ledger.chain_head WHERE singleton FOR UPDATE');
+        const balance=(await client.query<{units:string}>(`SELECT
+          COALESCE(sum(CASE side WHEN 'debit' THEN units ELSE -units END),0)::text AS units
+          FROM orio_ledger.postings WHERE account_id=$1`,[accounts.ethAvailable])).rows[0]!;
+        const available=gasUnits(balance.units);
+        availableDebit=available<overrun?available:overrun;
+        unreconciled=overrun-availableDebit;
+        if(unreconciled>0n){
+          // This credit marks an unreconciled company expense. It cannot fund a gas reservation.
+          await this.account(client,accounts.recoveryEthUnreconciled,'native:8453:ETH','credit');
+          result.unreconciledCompanyWei=String(unreconciled);
+        }
+      }
       await client.query('INSERT INTO orio_gas.local_recovery_receipts VALUES($1,$2,$3,$4)',
         [cost.executionRef,id,expectedReportDigest,expectedArchiveDigest]);
       const receipt=await this.journal(client,'gas_failed_recovery:'+gasDigest(id),'Company-paid failed recovery and full gas prepayment release',[
@@ -959,7 +985,8 @@ export class GasControls {
         {accountId:accounts.prepaid,side:'credit',units:q.maximumPaymentUnits},
         {accountId:accounts.ethHeld,side:'credit',units:String(held)},
         {accountId:accounts.expense,side:'debit',units:String(actual)},
-        {accountId:accounts.ethAvailable,side:actual>held?'credit':'debit',units:String(actual>held?actual-held:held-actual)},
+        {accountId:accounts.ethAvailable,side:overrun>0n?'credit':'debit',units:String(overrun>0n?availableDebit:held-actual)},
+        {accountId:accounts.recoveryEthUnreconciled,side:'credit',units:String(unreconciled)},
       ]);
       await client.query('INSERT INTO orio_gas.costs VALUES($1,$2,$3::jsonb,$4)',[id,cost.operationId,JSON.stringify(cost),receipt.sequence]);
       await client.query('INSERT INTO orio_gas.closures VALUES($1,$2,$3::jsonb,$4,$5)',
