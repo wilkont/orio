@@ -1,3 +1,5 @@
+from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,6 +11,69 @@ import verify_base_wallet_gas_readback as verifier
 
 
 class VerifyWalletGasReadbackTest(unittest.TestCase):
+    def test_proof_archive_rejects_policy_drift_and_bucket_keys(self):
+        directory = Path(__file__).parent
+        archive, archive_errors = decode(str(directory / 'base-wallet-admission-artifacts.yaml'))
+        key, key_errors = decode(str(directory / 'base-wallet-admission-archive-key.yaml'))
+        self.assertFalse(archive_errors or key_errors)
+        bucket = 'orio-base-wallet-admission-720232346199-useast1'
+        key_arn = 'arn:aws:kms:us-east-1:720232346199:key/01234567-0123-0123-0123-0123456789ab'
+        scope = {'bucket': bucket, 'encryptionKeyArn': key_arn}
+        policy = deepcopy(archive['Resources']['ArchivePolicy']['Properties']['PolicyDocument'])
+        bucket_arn = f'arn:aws:s3:::{bucket}'
+        insecure, wrong_key, conditional_put = policy['Statement']
+        insecure['Resource'] = [bucket_arn, f'{bucket_arn}/*']
+        for item in (wrong_key, conditional_put):
+            item['Resource'] = item['Resource']['Fn::Sub'].replace('${Archive.Arn}', bucket_arn)
+        wrong_key['Condition']['ArnNotEqualsIfExists']['s3:x-amz-server-side-encryption-aws-kms-key-id'] = key_arn
+        key_policy = deepcopy(key['Resources']['ArchiveKey']['Properties']['KeyPolicy'])
+        key_policy['Statement'] = key_policy['Statement'][:3] + [
+            item['Fn::If'][1] for item in key_policy['Statement'][3:] if item['Fn::If'][0] != 'SettlementAccess'
+        ]
+        for item in key_policy['Statement']:
+            context = item.get('Condition', {}).get('StringLike', {})
+            if 'kms:EncryptionContext:aws:s3:arn' in context:
+                context['kms:EncryptionContext:aws:s3:arn'] = context['kms:EncryptionContext:aws:s3:arn']['Fn::If'][2]
+        rule = {
+            'BucketKeyEnabled': False,
+            'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'aws:kms', 'KMSMasterKeyID': key_arn},
+        }
+        key_metadata = {
+            'Arn': key_arn, 'AWSAccountId': verifier.ACCOUNT, 'KeySpec': 'SYMMETRIC_DEFAULT',
+            'KeyUsage': 'ENCRYPT_DECRYPT', 'KeyManager': 'CUSTOMER', 'Origin': 'AWS_KMS', 'KeyState': 'Enabled',
+            'Enabled': True, 'MultiRegion': False,
+        }
+
+        def aws(service, action, *args):
+            if service == 's3api':
+                self.assertEqual(args[:4], ('--bucket', bucket, '--expected-bucket-owner', verifier.ACCOUNT))
+            return {
+                'get-public-access-block': {'PublicAccessBlockConfiguration':
+                    dict.fromkeys(('BlockPublicAcls', 'BlockPublicPolicy', 'IgnorePublicAcls', 'RestrictPublicBuckets'), True)},
+                'get-bucket-policy-status': {'PolicyStatus': {'IsPublic': False}},
+                'get-bucket-versioning': {'Status': 'Enabled'},
+                'get-bucket-ownership-controls': {'OwnershipControls': {'Rules': [{'ObjectOwnership': 'BucketOwnerEnforced'}]}},
+                'get-bucket-encryption': {'ServerSideEncryptionConfiguration': {'Rules': [rule]}},
+                'get-bucket-policy': {'Policy': json.dumps(policy)},
+                'describe-key': {'KeyMetadata': key_metadata},
+                'get-key-rotation-status': {'KeyRotationEnabled': True},
+                'list-grants': {'Grants': []},
+                'get-key-policy': {'Policy': json.dumps(key_policy)},
+            }[action]
+
+        self.assertEqual(verifier.verify_proof_archive(aws, (archive, key), scope)['encryptionKeyArn'], key_arn)
+        key_policy['Statement'].append({'Sid': 'Unexpected', 'Effect': 'Allow'})
+        with self.assertRaisesRegex(ValueError, 'Archive key policy differs'):
+            verifier.verify_proof_archive(aws, (archive, key), scope)
+        key_policy['Statement'].pop()
+        policy['Statement'].pop()
+        with self.assertRaisesRegex(ValueError, 'bucket policy differs'):
+            verifier.verify_proof_archive(aws, (archive, key), scope)
+        policy['Statement'].append(conditional_put)
+        rule['BucketKeyEnabled'] = True
+        with self.assertRaisesRegex(ValueError, 'object-level KMS context differs'):
+            verifier.verify_proof_archive(aws, (archive, key), scope)
+
     def test_only_the_configuration_and_component_pinned_to_the_zip_are_accepted(self):
         config = b'{"fixture":true}\n'
         with TemporaryDirectory() as directory:

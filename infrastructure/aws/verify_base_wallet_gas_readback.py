@@ -15,7 +15,7 @@ from prepare_base_wallet_gas_paused_deployment import bounded_file
 from prepare_base_wallet_gas_readback_deployment import render_readback
 from verify_base_wallet_gas_paused_deployment import (
     ACCOUNT, CFN_ARN, COMPONENTS, REGION, STACK_NAME, TEMPLATE, UUID, VERSION,
-    parameter_map, read_aws, require, stack_state, verify_objects, verify_template,
+    parameter_map, read_aws, require, stack_state, verify_objects, verify_private_bucket, verify_template,
 )
 
 
@@ -43,20 +43,58 @@ def archive_scope(configuration, packages):
     return scope, parameters
 
 
-def resolve_policy(value, parameters):
+def resolve_policy(value, parameters, conditions=None):
+    if conditions is None:
+        conditions = {'ReadScope': True, 'SettlementScope': False}
     if isinstance(value, list):
-        items = [resolve_policy(item, parameters) for item in value]
+        items = [resolve_policy(item, parameters, conditions) for item in value]
         return [item for item in items if item is not None]
     if not isinstance(value, dict):
         return value
     if 'Fn::If' in value:
         condition, yes, no = value['Fn::If']
-        return resolve_policy(yes if {'ReadScope': True, 'SettlementScope': False}[condition] else no, parameters)
+        return resolve_policy(yes if conditions[condition] else no, parameters, conditions)
     if 'Fn::Sub' in value:
         return re.sub(r'\$\{([^}]+)\}', lambda match: parameters[match[1]], value['Fn::Sub'])
+    if 'Fn::GetAtt' in value:
+        return parameters['.'.join(value['Fn::GetAtt'])]
     if 'Ref' in value:
         return None if value['Ref'] == 'AWS::NoValue' else parameters[value['Ref']]
-    return {key: resolve_policy(item, parameters) for key, item in value.items()}
+    return {key: resolve_policy(item, parameters, conditions) for key, item in value.items()}
+
+
+def verify_proof_archive(aws, templates, scope):
+    archive_template, key_template = templates
+    archive_resource = archive_template['Resources']['Archive']['Properties']
+    bucket = archive_resource['BucketName']
+    key_arn = scope['encryptionKeyArn']
+    require(scope['bucket'] == bucket
+            and re.fullmatch(rf'arn:aws:kms:{REGION}:{ACCOUNT}:key/{UUID}', key_arn),
+            'Unexpected diagnostic proof archive or key')
+    verify_private_bucket(aws, bucket)
+    bucket_args = ('--bucket', bucket, '--expected-bucket-owner', ACCOUNT)
+    encryption, = aws('s3api', 'get-bucket-encryption', *bucket_args)['ServerSideEncryptionConfiguration']['Rules']
+    require(encryption.get('BucketKeyEnabled', False) is False
+            and encryption['ApplyServerSideEncryptionByDefault'] == {'SSEAlgorithm': 'aws:kms', 'KMSMasterKeyID': key_arn},
+            'Archive bucket encryption or object-level KMS context differs')
+    bucket_policy = resolve_policy(archive_template['Resources']['ArchivePolicy']['Properties']['PolicyDocument'],
+                                   {'Archive.Arn': f'arn:aws:s3:::{bucket}', 'ArchiveKeyArn': key_arn})
+    actual_bucket_policy = json.loads(aws('s3api', 'get-bucket-policy', *bucket_args)['Policy'])
+    require(actual_bucket_policy == bucket_policy, 'Proof archive bucket policy differs')
+    alias = key_template['Resources']['ArchiveAlias']['Properties']['AliasName']
+    key = aws('kms', 'describe-key', '--key-id', alias)['KeyMetadata']
+    require((key['Arn'], key['AWSAccountId'], key['KeySpec'], key['KeyUsage'], key['KeyManager'], key['Origin'],
+             key['KeyState'], key['Enabled'], key['MultiRegion']) ==
+            (key_arn, ACCOUNT, 'SYMMETRIC_DEFAULT', 'ENCRYPT_DECRYPT', 'CUSTOMER', 'AWS_KMS', 'Enabled', True, False),
+            'Archive key metadata or alias differs')
+    require(aws('kms', 'get-key-rotation-status', '--key-id', key_arn).get('KeyRotationEnabled') is True
+            and aws('kms', 'list-grants', '--key-id', key_arn).get('Grants') == [],
+            'Archive key rotation must be enabled and no grants may exist')
+    key_policy = resolve_policy(key_template['Resources']['ArchiveKey']['Properties']['KeyPolicy'], {},
+                                {'ArchiveAccess': True, 'SettlementAccess': False, 'ReadbackAccess': True})
+    actual_key_policy = json.loads(aws('kms', 'get-key-policy', '--key-id', key_arn, '--policy-name', 'default')['Policy'])
+    require(actual_key_policy == key_policy, 'Archive key policy differs from reviewed readback scope')
+    return {'bucket': bucket, 'encryptionKeyArn': key_arn, 'keyAlias': alias}
 
 
 def verify_roles(aws, template, role_stack, archive_key, network_group):
@@ -165,13 +203,20 @@ def main():
         require(not errors and role_template, 'Invalid reviewed wallet gas role template')
         require(read_aws('sts', 'get-caller-identity').get('Account') == ACCOUNT, 'Unexpected AWS account')
         verify_objects(read_aws, scope, {name: parameters[f'{name.capitalize()}ArtifactVersion'] for name in COMPONENTS})
-        verify_roles(read_aws, role_template, args.role_stack, json.loads(configuration)['archiveScope']['encryptionKeyArn'],
-                     args.security_group)
+        archive_scope_config = json.loads(configuration)['archiveScope']
+        proof_templates = []
+        for name in ('base-wallet-admission-artifacts.yaml', 'base-wallet-admission-archive-key.yaml'):
+            reviewed, errors = decode(str(directory / name))
+            require(not errors and reviewed, f'Invalid reviewed archive template {name}')
+            proof_templates.append(reviewed)
+        proof_archive = verify_proof_archive(read_aws, proof_templates, archive_scope_config)
+        verify_roles(read_aws, role_template, args.role_stack, proof_archive['encryptionKeyArn'], args.security_group)
         outputs = verify_versions(read_aws, template, parameters, args.stack)
         report = {
             'status': 'PRIVATE_WALLET_GAS_READBACK_DEPLOYMENT_MATCHES',
             'awsAccount': ACCOUNT, 'awsRegion': REGION, 'stackArn': args.stack, 'roleStackArn': args.role_stack,
             'configurationSha256': pinned_digest, 'publishedVersions': outputs, 'verifiedDeploymentParameters': parameters,
+            'proofArchive': proof_archive,
             'awsMutations': False, 'diagnosticsInvoked': False, 'financialExecutionEnabled': False,
         }
         with args.new_report.open('x', encoding='utf-8') as file:
