@@ -13,10 +13,13 @@ const readbackGrantsQuery=`SELECT
   has_function_privilege(current_user,'orio_gas.stage_hosted_wallet_close(jsonb)','EXECUTE') AS stage,
   has_function_privilege(current_user,'orio_gas.apply_hosted_wallet_close(text)','EXECUTE') AS post,
   has_function_privilege(current_user,'orio_gas.apply_bound_base_close(text)','EXECUTE') AS direct_post,
-  EXISTS(SELECT FROM (VALUES ('orio_gas.base_close_commands'),('orio_gas.hosted_wallet_close_evidence'),
-   ('orio_gas.closures'),('orio_ledger.journals')) AS t(name)
-   WHERE has_table_privilege(current_user,t.name,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-      OR has_any_column_privilege(current_user,t.name,'SELECT,INSERT,UPDATE,REFERENCES')) AS direct_close_access,
+  EXISTS(SELECT FROM (VALUES ('orio_gas','base_close_commands'),('orio_gas','hosted_wallet_close_evidence'),
+   ('orio_gas','closures'),('orio_ledger','journals')) AS t(schema_name,table_name)
+   LEFT JOIN pg_catalog.pg_namespace n ON n.nspname=t.schema_name
+   LEFT JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=t.table_name
+   WHERE c.oid IS NULL
+      OR has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES')) AS direct_close_access,
   current_setting('transaction_read_only')='on' AS read_only`;
 
 export function walletGasArchiveReadbackCanary(){

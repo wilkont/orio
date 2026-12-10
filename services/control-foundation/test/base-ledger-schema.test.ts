@@ -470,6 +470,46 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(query(walletCloseSql,owner,database,'disable').stderr,/paused private ledger owner over TLS/);
     const walletCloseInstalled=query(walletCloseSql,owner,database);
     assert.equal(walletCloseInstalled.status,0,walletCloseInstalled.stderr);
+    // Run the packaged diagnostic's SQL against the migrated TLS database and isolate its other checks.
+    const { createWalletGasReadbackHandler, walletGasArchiveReadbackCanary } = await import(
+      new URL('../../../contracts/sdk/base-wallet-gas-readback.mjs', import.meta.url).href);
+    const readbackArn='arn:aws:lambda:us-east-1:720232346199:function:orio-base-wallet-gas-approval-prod:1';
+    const diagnosticRows:unknown[]=[];
+    const diagnostic=createWalletGasReadbackHandler({
+      versionArn:readbackArn,
+      archiveScope:{bucket:'orio-base-wallet-admission-720232346199-useast1',
+        encryptionKeyArn:'arn:aws:kms:us-east-1:720232346199:key/11111111-1111-1111-1111-111111111111',
+        firstProvider:'fixture-primary',secondProvider:'fixture-secondary'},
+      canary:{...walletGasArchiveReadbackCanary().reference,versionId:'fixture-version'},
+      first:{sourceId:'fixture-primary',endpoint:'https://primary.example/'},
+      second:{sourceId:'fixture-secondary',endpoint:'https://secondary.example/'},
+    },{
+      connectRead:async()=>({
+        query:async(sql:string)=>{
+          if(sql==='BEGIN READ ONLY'||sql==='ROLLBACK')return {rows:[]};
+          const result=query(`BEGIN READ ONLY; SELECT row_to_json(probe) FROM (${sql}) AS probe; ROLLBACK;`,dispatchReader,database);
+          const row=result.status===0?JSON.parse(result.stdout.trim()):{error:result.stderr};
+          diagnosticRows.push(row);
+          assert.equal(result.status,0,result.stderr);
+          return {rows:[row]};
+        },
+        release(){},
+      }),
+      fetchImplementation:async()=>{throw Error('RPC is outside the SQL fixture');},
+      archiveClient:{send:async()=>{throw Error('S3 is outside the SQL fixture');}},
+    });
+    const observeLedger=async()=>{
+      const result=await diagnostic({action:'check-wallet-gas-readback'},{invokedFunctionArn:readbackArn});
+      assert.equal(result.error,'WALLET_GAS_READBACK_FAILED');
+      assert.equal(result.checks.rpc,false);
+      assert.equal(result.checks.archive,false);
+      return result.checks.ledger;
+    };
+    assert.equal(await observeLedger(),true,JSON.stringify(diagnosticRows));
+    assert.equal(query(`GRANT SELECT (sequence) ON orio_ledger.journals TO ${dispatchReader};`,owner,database).status,0);
+    assert.equal(await observeLedger(),false);
+    assert.equal(query(`REVOKE SELECT (sequence) ON orio_ledger.journals FROM ${dispatchReader};`,owner,database).status,0);
+    assert.equal(await observeLedger(),true);
     assert.equal(query('SELECT count(*) FROM orio_gas.hosted_close_native_receipts;',owner,database).stdout.trim(),'3');
     const walletStager='orio_base_wallet_gas_stager',walletCloser='orio_base_wallet_gas_worker';
     for(const role of [walletStager,walletCloser]){
