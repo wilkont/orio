@@ -14,6 +14,7 @@ import { attachGasConsents } from '../sdk/gas-permit.mjs';
 import { bindHostedBaseWalletAdmission,prepareHostedBaseWalletAdmission,retainHostedBaseWalletAdmission,
  verifyBaseWalletReadyForBundlerCheck } from '../sdk/base-wallet-live-admission.mjs';
 import { verifyBaseWalletBundlerEstimate } from '../sdk/base-wallet-bundler-estimate.mjs';
+import { dispatchAuthorizedHostedBaseWalletOperation,rehearseHostedBaseWalletDispatchSender } from '../sdk/base-wallet-dispatch-sender.mjs';
 import { consumeHostedBaseWalletDispatchAttempt,prepareHostedBaseWalletDispatch }
  from '../sdk/base-wallet-dispatch-preparation.mjs';
 import { observePimlicoBaseWalletFees } from '../sdk/base-wallet-pimlico-fees.mjs';
@@ -34,14 +35,14 @@ test('dispatch access inspection uses a read-only transaction and rejects excess
  const connect=(change={})=>async()=>({async query(sql){
   calls.push(sql);
   if(sql.startsWith('SELECT current_database'))return {rows:[{db:'orio_base_ledger',login:role,effective:role,tls:true,primary:true}]};
-  if(sql.startsWith('SELECT'))return {rows:[{claim:true,bind:false,create_schema_objects:false,elevated:false,direct_table_access:false,...change}]};
+  if(sql.startsWith('SELECT'))return {rows:[{claim:true,read_attempt:true,bind:false,create_schema_objects:false,elevated:false,direct_table_access:false,...change}]};
   return {command:sql};
  },release(){calls.push('release');}});
  assert.deepEqual(await inspectHostedBaseWalletDispatchSession(connect()),{status:'HOSTED_BASE_WALLET_DISPATCH_ACCESS_VERIFIED',
   claimExecuted:false,submitted:false,financialExecutionEnabled:false});
  assert.equal(calls[0],'BEGIN READ ONLY');
  assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
- for(const change of [{claim:false},{bind:true},{direct_table_access:true},{create_schema_objects:true},{elevated:true}]){
+ for(const change of [{claim:false},{read_attempt:false},{bind:true},{direct_table_access:true},{create_schema_objects:true},{elevated:true}]){
   await assert.rejects(inspectHostedBaseWalletDispatchSession(connect(change)),/unexpected permissions/);
   assert.deepEqual(calls.slice(-2),['ROLLBACK','release']);
  }
@@ -793,6 +794,46 @@ test('signed operation verifies separate signatures and canonical nonce, owner a
  await assert.rejects(consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection('ROLLBACK')),/commit must be reconciled/);
  await assert.rejects(consumeHostedBaseWalletDispatchAttempt(dispatch,dispatchConnection('COMMIT','orio_base_wallet_admission_worker')),
   /Unexpected private hosted wallet dispatch session/);
+ const contractSetDigest=bindings.quoteInput.verified.runtime.contractSetDigest;
+ const sendFixture=(overrides={},target=bundler)=>rehearseHostedBaseWalletDispatchSender(
+  dispatch,operation,target,contractSetDigest,{connect:dispatchConnection(),clock:bindings.clock,
+   exchange:async()=>assert.fail('No wallet dispatch request expected'),...overrides});
+ await assert.rejects(dispatchAuthorizedHostedBaseWalletOperation(null,null,null,null,null),/dispatch is paused/);
+ const acknowledgment=()=>Response.json({jsonrpc:'2.0',id:1,result:hash});
+ let posts=0;
+ const accepted=await sendFixture({async exchange(url,init){
+  posts++;
+  assert.deepEqual(dispatchStatements.slice(-2),['COMMIT','release']);
+  assert.equal(url,bundler.endpoint);
+  assert.equal(init.redirect,'error');
+  assert.equal(init.credentials,'omit');
+  const wire=JSON.parse(init.body);
+  assert.equal(wire.method,'eth_sendUserOperation');
+  assert.equal(wire.params[0].signature,operation.signature);
+  assert.equal(wire.params[1],entryPoint);
+  assert.equal(gasDigest(['ORIO-BASE-WALLET-DISPATCH-WIRE/v1',wire.method,...wire.params]),dispatch.claim.signedRequestDigest);
+  return acknowledgment();
+ }});
+ assert.equal(posts,1);
+ assert.equal(accepted.userOperationHash,hash);
+ assert.equal(accepted.submitted,true);
+ assert.equal(accepted.finalized,false);
+ assert.equal(accepted.ledgerPosted,false);
+ assert(!JSON.stringify(accepted).includes(operation.signature));
+
+ await assert.rejects(sendFixture({connect:dispatchConnection('ROLLBACK')}),/commit must be reconciled/);
+ const expired=Number(dispatch.claim.expiresAtMs);
+ const ticks=[bindings.clock(),expired];
+ await assert.rejects(sendFixture({clock:()=>ticks.shift()}),/expired after the attempt was recorded/);
+ await assert.rejects(sendFixture({}, {...bundler,headers:{cookie:'fixture-auth-secret'}}),/Unsupported wallet dispatch HTTP header/);
+ const declined=[async()=>{throw Error('fixture response lost');},
+  async()=>Response.json({jsonrpc:'2.0',id:1,result:'0x'+'c'.repeat(64)}),
+  async()=>Response.redirect('https://other.example/'),async()=>new Response('x'.repeat(4097))];
+ for(const respond of declined){
+  let attempts=0;
+  await assert.rejects(sendFixture({exchange:async()=>{attempts++;return respond();}}),/outcome is uncertain/);
+  assert.equal(attempts,1);
+ }
  const pimlico={...bundler,pimlicoFeeTier:'standard'};
  await assert.rejects(verifyBaseWalletBundlerEstimate(bindings,pimlico,estimateTransport()),/fee observation in the authorized quote/);
  const observation=await observePimlicoBaseWalletFees(pimlico,{clock:()=>Date.parse(f.estimate.estimatedAt),

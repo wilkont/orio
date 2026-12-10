@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 
 export const dispatchGrantsQuery=`SELECT
     has_function_privilege(current_user,'orio_gas.claim_hosted_base_wallet_dispatch(jsonb)','EXECUTE') AS claim,
+    has_function_privilege(current_user,'orio_gas.read_hosted_base_wallet_dispatch(jsonb)','EXECUTE') AS read_attempt,
     has_function_privilege(current_user,'orio_gas.bind_hosted_base_wallet_admission(jsonb)','EXECUTE') AS bind,
     has_schema_privilege(current_user,'orio_gas','CREATE') AS create_schema_objects,
     EXISTS(SELECT FROM pg_catalog.pg_roles WHERE rolname=current_user
@@ -29,7 +30,7 @@ export async function inspectHostedBaseWalletDispatchSession(connect:()=>Promise
   const {rows:[identity]}=await client.query(dispatchIdentityQuery);
   verifyDispatchIdentity(identity);
   const {rows:[grants]}=await client.query(dispatchGrantsQuery);
-  if(grants?.claim!==true||grants.bind!==false||grants.create_schema_objects!==false||
+  if(grants?.claim!==true||grants.read_attempt!==true||grants.bind!==false||grants.create_schema_objects!==false||
      grants.elevated!==false||grants.direct_table_access!==false)
    throw Error('Hosted wallet dispatch login has unexpected permissions');
   return {status:'HOSTED_BASE_WALLET_DISPATCH_ACCESS_VERIFIED',claimExecuted:false,

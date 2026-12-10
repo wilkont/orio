@@ -299,11 +299,30 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     assert.match(claimWallet({},walletWorker).stderr,/permission denied/);
     assert.match(claimWallet({archiveVersion:'other-version'}).stderr,/retained operation admission/);
     assert.match(claimWallet({expiresAtMs:'1'}).stderr,/stale, expired or closed/);
+    const {signedRequestDigest:_request,bundlerScopeDigest:_scope,expiresAtMs:_expiry,...dispatchIdentity}=dispatch;
+    const readAttempt=(changes:Partial<typeof dispatchIdentity>={},login=dispatcher)=>query(
+      `BEGIN READ ONLY; SELECT orio_gas.read_hosted_base_wallet_dispatch('${JSON.stringify({
+        ...dispatchIdentity,contractSetDigest:walletCommand.contractSetDigest,...changes})}'::jsonb); ROLLBACK;`,login,database);
+    assert.match(readAttempt({},walletWorker).stderr,/permission denied/);
+    assert.match(readAttempt({archiveVersion:'changed-version'}).stderr,/differs from the retained operation admission/);
+    const missing=readAttempt();
+    assert.equal(missing.status,0,missing.stderr);
+    assert.deepEqual(JSON.parse(missing.stdout),{status:'WALLET_DISPATCH_ATTEMPT_NOT_RECORDED',
+      executionRef:operation,admissionDigest:walletCommand.admissionDigest,signedRequestDigest:null,bundlerScopeDigest:null,
+      claimedAtMs:null,expiresAtMs:null,submissionObserved:false,retryAuthorized:false});
     const claim=claimWallet();
     assert.equal(claim.status,0,claim.stderr);
     assert.deepEqual(JSON.parse(claim.stdout),{status:'HOSTED_BASE_WALLET_DISPATCH_ATTEMPT_CONSUMED',executionRef:operation,
       signedRequestDigest:dispatch.signedRequestDigest,bundlerScopeDigest:dispatch.bundlerScopeDigest,
       expiresAtMs:dispatch.expiresAtMs,submitted:false,financialExecutionEnabled:false});
+    const found=readAttempt();
+    assert.equal(found.status,0,found.stderr);
+    const {claimedAtMs,...recovered}=JSON.parse(found.stdout);
+    assert(BigInt(claimedAtMs)<BigInt(dispatch.expiresAtMs));
+    assert.deepEqual(recovered,{status:'WALLET_DISPATCH_ATTEMPT_RECORDED',executionRef:operation,
+      admissionDigest:walletCommand.admissionDigest,signedRequestDigest:dispatch.signedRequestDigest,
+      bundlerScopeDigest:dispatch.bundlerScopeDigest,expiresAtMs:dispatch.expiresAtMs,
+      submissionObserved:false,retryAuthorized:false});
     assert.match(claimWallet().stderr,/attempt already consumed/);
     assert.match(claimWallet({signedRequestDigest:'f'.repeat(64)}).stderr,/attempt already consumed/);
     assert.equal(query('SELECT sequence FROM orio_ledger.chain_head;',owner,database).stdout.trim(),'1');
