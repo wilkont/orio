@@ -48,12 +48,20 @@ export async function prepareAuthorizedHostedBaseWalletDispatch(input,binding,ar
  const retainedBinding=structuredClone(binding),retainedArchive=structuredClone(archive);
  const {configuration,runtime,approvalSetDigest,openingEvidenceDigest}=request.quoteInput.verified;
  const bundlerScopeDigest=baseWalletDispatchScopeDigest(runtime.contractSetDigest,target);
- const {verified}=await verifyHostedBaseWalletDispatchRelease({...authority,expectedBundlerScopeDigest:bundlerScopeDigest});
+ const {verified,feeRoute}=await verifyHostedBaseWalletDispatchRelease({...authority,expectedBundlerScopeDigest:bundlerScopeDigest});
  if(runtime.contractSetDigest!==verified.runtime.contractSetDigest||approvalSetDigest!==verified.approvalSetDigest||
     openingEvidenceDigest!==verified.openingEvidenceDigest||gasDigest(configuration)!==gasDigest(verified.configuration)||
     gasDigest(runtime.contracts)!==gasDigest(verified.runtime.contracts)||gasDigest(runtime.sources)!==gasDigest(verified.runtime.sources))
   throw Error('Wallet quote differs from the currently verified release');
- return prepareHostedBaseWalletDispatch(request,retainedBinding,retainedArchive,target,bundlerScopeDigest,transports);
+ const quotedFeePolicy=request.quoteInput.estimate.feePolicy;
+ if(quotedFeePolicy?.bundleOperationCount!==feeRoute.bundleOperationCount||
+    quotedFeePolicy?.attribution?.mode!==feeRoute.attribution||quotedFeePolicy?.policyDigest!==feeRoute.policyDigest||
+    quotedFeePolicy?.coverageDigest!==feeRoute.coverageDigest||request.quoteInput.companyRelayer!==undefined||
+    configuration.controller===feeRoute.relayer||
+    runtime.contracts.some(contract=>contract.address===feeRoute.relayer)||request.operation.sender===feeRoute.relayer)
+  throw Error('Wallet quote differs from the signed dedicated bundler fee route');
+ const prepared=await prepareHostedBaseWalletDispatch(request,retainedBinding,retainedArchive,target,bundlerScopeDigest,transports);
+ return {...prepared,feeRoute};
 }
 
 /** Spend the local dispatch attempt before transport. An uncertain commit needs reconciliation. */

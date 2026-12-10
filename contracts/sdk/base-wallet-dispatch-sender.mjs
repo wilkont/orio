@@ -91,7 +91,8 @@ export async function dispatchAuthorizedHostedBaseWalletOperation(input,binding,
  const request={...structuredClone({...input,clock:undefined}),clock};
  const target=structuredClone(bundler);
  const prepared=await prepareAuthorizedHostedBaseWalletDispatch(request,binding,archive,target,authority,readTransports);
- return submitOnce(prepared,request.operation,target,request.quoteInput.verified.runtime.contractSetDigest,connect,clock,fetchImplementation);
+ const receipt=await submitOnce(prepared,request.operation,target,request.quoteInput.verified.runtime.contractSetDigest,connect,clock,fetchImplementation);
+ return {...receipt,feeRoute:prepared.feeRoute};
 }
 
 /** Exercise the sender with disconnected fixture ports. Requires an explicit stub for the HTTP exchange. */
