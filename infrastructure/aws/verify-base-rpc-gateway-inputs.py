@@ -23,6 +23,9 @@ def verify_egress(aws, stack_arn):
     stack, = aws("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
     require(stack["StackId"] == stack_arn and stack["StackStatus"] in FOUNDATION["LIFECYCLE_COMPLETE"],
             "The reviewed egress stack is not ready")
+    parameters = {item["ParameterKey"]: item["ParameterValue"] for item in stack["Parameters"]}
+    require(all(parameters[f"{slot.title()}ProviderHostname"] == provider for slot, provider in PROVIDERS.items()),
+            "The egress stack provider hostnames differ from the gateway pair")
     outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
     vpc = outputs["EgressVpc"]
     subnet_ids = outputs["InspectedPrivateSubnets"].split(",")
@@ -43,15 +46,21 @@ def verify_egress(aws, stack_arn):
                     and item["State"] == "available" and item["MapPublicIpOnLaunch"] is False
                     and not item.get("Ipv6CidrBlockAssociationSet") for item in subnets.values()),
             "The two private IPv4 compute subnets must belong to the target VPC in distinct zones")
+    firewall_prefix = f"arn:aws:network-firewall:{REGION}:{ACCOUNT}"
+    policy_name = "orio-base-rpc-filtered-egress"
+    policy_arn = f"{firewall_prefix}:firewall-policy/{policy_name}"
+    require(physical["InspectionPolicy"] in {policy_name, policy_arn}, "Unexpected stack firewall policy")
     for slot, subnet_id in zip("AB", subnet_ids):
         zone = subnets[subnet_id]["AvailabilityZone"]
-        firewall_arn = physical[f"Firewall{slot}"]
+        firewall_name = f"orio-base-rpc-egress-{slot.lower()}"
+        firewall_arn = f"{firewall_prefix}:firewall/{firewall_name}"
+        require(physical[f"Firewall{slot}"] in {firewall_name, firewall_arn}, f"Unexpected stack firewall {slot}")
         response = aws("network-firewall", "describe-firewall", "--firewall-arn", firewall_arn)
         firewall, status = response["Firewall"], response["FirewallStatus"]
         attachment = status["SyncStates"][zone]["Attachment"]
         endpoint = attachment["EndpointId"]
         require(firewall["FirewallArn"] == firewall_arn and firewall["VpcId"] == vpc
-                and firewall["FirewallPolicyArn"] == physical["InspectionPolicy"]
+                and firewall["FirewallPolicyArn"] == policy_arn
                 and status["Status"] == "READY" and status["ConfigurationSyncStateSummary"] == "IN_SYNC"
                 and attachment["Status"] == "READY" and attachment["SubnetId"] == physical[f"Inspection{slot}"]
                 and re.fullmatch(r"vpce-[a-f0-9]{17}", endpoint),

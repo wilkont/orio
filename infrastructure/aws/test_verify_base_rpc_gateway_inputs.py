@@ -18,7 +18,10 @@ CERTIFICATES = {slot: f"arn:aws:acm:us-east-1:{ACCOUNT}:certificate/{letter * 8}
 class GatewayInputsTests(unittest.TestCase):
     def setUp(self):
         self.reads = {}
-        self.resources = {"Network": VPC, "InspectionPolicy": "policy-arn"}
+        firewall_prefix = f"arn:aws:network-firewall:us-east-1:{ACCOUNT}"
+        policy_name = "orio-base-rpc-filtered-egress"
+        policy_arn = f"{firewall_prefix}:firewall-policy/{policy_name}"
+        self.resources = {"Network": VPC, "InspectionPolicy": policy_name}
         self.subnet_ids = []
         subnets = []
         for slot, letter, suffix in zip(SLOTS, "ab", "AB"):
@@ -27,15 +30,17 @@ class GatewayInputsTests(unittest.TestCase):
             endpoint_id = "vpce-" + letter * 17
             route_id = "rtb-" + letter * 17
             zone = "us-east-1" + letter
-            firewall_arn = "firewall-arn-" + letter
+            firewall_name = f"orio-base-rpc-egress-{letter}"
+            firewall_arn = f"{firewall_prefix}:firewall/{firewall_name}"
             self.resources.update({f"Compute{suffix}": subnet_id, f"Inspection{suffix}": inspection_id,
-                                   f"Firewall{suffix}": firewall_arn, f"ComputeRoutes{suffix}": route_id})
+                                   f"Firewall{suffix}": firewall_name if slot == "primary" else firewall_arn,
+                                   f"ComputeRoutes{suffix}": route_id})
             self.subnet_ids.append(subnet_id)
             subnets.append({"SubnetId": subnet_id, "VpcId": VPC, "OwnerId": ACCOUNT, "State": "available",
                             "MapPublicIpOnLaunch": False, "AvailabilityZoneId": "zone-" + letter,
                             "AvailabilityZone": zone})
             self.add("network-firewall", "describe-firewall", "--firewall-arn", firewall_arn, response={
-                "Firewall": {"FirewallArn": firewall_arn, "VpcId": VPC, "FirewallPolicyArn": "policy-arn"},
+                "Firewall": {"FirewallArn": firewall_arn, "VpcId": VPC, "FirewallPolicyArn": policy_arn},
                 "FirewallStatus": {"Status": "READY", "ConfigurationSyncStateSummary": "IN_SYNC",
                                    "SyncStates": {zone: {"Attachment": {"SubnetId": inspection_id,
                                                                          "EndpointId": endpoint_id,
@@ -58,7 +63,9 @@ class GatewayInputsTests(unittest.TestCase):
                                "VersionIdsToStages": {"version": ["AWSCURRENT"]}})
         self.add("ec2", "describe-subnets", "--subnet-ids", *self.subnet_ids, response={"Subnets": subnets})
         self.add("cloudformation", "describe-stacks", "--stack-name", STACK, response={
-            "Stacks": [{"StackId": STACK, "StackStatus": "CREATE_COMPLETE", "Outputs": [
+            "Stacks": [{"StackId": STACK, "StackStatus": "CREATE_COMPLETE",
+                        "Parameters": [{"ParameterKey": f"{slot.title()}ProviderHostname", "ParameterValue": host}
+                                       for slot, host in PREFLIGHT["PROVIDERS"].items()], "Outputs": [
                 {"OutputKey": "EgressVpc", "OutputValue": VPC},
                 {"OutputKey": "InspectedPrivateSubnets", "OutputValue": ",".join(self.subnet_ids)}]}]})
         self.add("cloudformation", "list-stack-resources", "--stack-name", STACK, response={
@@ -91,6 +98,12 @@ class GatewayInputsTests(unittest.TestCase):
                              f"Name=association.subnet-id,Values={self.subnet_ids[0]}")]
         routes["RouteTables"][0]["Routes"][0]["GatewayId"] = "igw-" + "a" * 17
         with self.assertRaisesRegex(ValueError, "default"):
+            self.verify()
+
+    def test_rejects_provider_hostname_drift(self):
+        stack = self.reads[("cloudformation", "describe-stacks", "--stack-name", STACK)]["Stacks"][0]
+        stack["Parameters"][0]["ParameterValue"] = "mainnet.base.org"
+        with self.assertRaisesRegex(ValueError, "provider hostnames"):
             self.verify()
 
     def test_rejects_pending_certificate(self):
