@@ -14,6 +14,7 @@ import { prepareBaseCompanyGasAccounting } from '../src/base-gas-treasury-accoun
 import { recordHostedBaseTreasuryCredit,stageHostedBaseTreasuryCredit } from '../src/base-gas-treasury-hosted.ts';
 import type { HostedBaseTreasuryTarget } from '../src/base-gas-treasury-hosted.ts';
 import type { PoolClient } from 'pg';
+import { hostedTreasuryConnection,readHostedTreasuryTarget,readPinnedTreasuryArtifact,treasuryStageLogin,verifyHostedTreasuryDatabase } from '../src/base-gas-treasury-runtime.ts';
 import { ControlLedger } from '../src/ledger.ts';
 import { reconcileLocalBaseGasTreasuryOpening } from '../src/base-gas-treasury-opening.ts';
 import { classifyBaseGasLiquidity,observeLocalBaseGasLiquidity } from '../src/base-gas-treasury-liquidity.ts';
@@ -208,6 +209,32 @@ test('hosted treasury staging proves the deposit before connecting and commits o
  assert.deepEqual(await recordHostedBaseTreasuryCredit(staged,writer(receipt)),receipt);
  assert.deepEqual(queries.splice(-2),['COMMIT','release']);
 });
+test('treasury runner requires exact pinned artifacts and the private IAM-enabled AWS instance',()=>{
+ const draft={account:'720232346199',region:'us-east-1',databaseHost:'orio-base-ledger-prod.fixture.us-east-1.rds.amazonaws.com',
+  databaseResourceId:'db-FIXTURE100',releaseDigest:'a'.repeat(64),contractSetDigest:'b'.repeat(64),
+  firstProvider:'first.example',secondProvider:'second.example'};
+ const bytes=Buffer.from(JSON.stringify(draft));
+ const target=readHostedTreasuryTarget(bytes,sha(bytes));
+ assert.deepEqual(target,draft);
+ assert.throws(()=>readPinnedTreasuryArtifact(bytes,'0'.repeat(64)),/Untrusted/);
+ const extra=Buffer.from(JSON.stringify({...draft,user:'orio_base_admin'}));
+ assert.throws(()=>readHostedTreasuryTarget(extra,sha(extra)),/Invalid hosted/);
+ const db={DBInstanceArn:'arn:aws:rds:us-east-1:720232346199:db:orio-base-ledger-prod',DbiResourceId:target.databaseResourceId,
+  DBName:'orio_base_ledger',DBInstanceStatus:'available',Engine:'postgres',Endpoint:{Address:target.databaseHost,Port:5432},
+  StorageEncrypted:true,PubliclyAccessible:false,IAMDatabaseAuthenticationEnabled:true};
+ const lookup=(changes:Partial<typeof db>={},account:string=target.account,role='orio-base-treasury-stager')=>(...args:string[])=>{
+  if(args[0]==='sts')return {Account:account,Arn:`arn:aws:sts::${account}:assumed-role/${role}/fixture`};
+  assert.deepEqual(args,['rds','describe-db-instances','--db-instance-identifier','orio-base-ledger-prod']);
+  return {DBInstances:[{...db,...changes}]};
+ };
+ verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup());
+ assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},'710096437887')),/Unexpected Treasury AWS account/);
+ assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup({},target.account,'orio-base-treasury-poster')),/Unexpected Treasury AWS role/);
+ for(const changes of [{PubliclyAccessible:true},{IAMDatabaseAuthenticationEnabled:false},{DbiResourceId:'db-OTHER100'}])
+  assert.throws(()=>verifyHostedTreasuryDatabase(target,treasuryStageLogin,lookup(changes)),/Unexpected physical/);
+ assert.throws(()=>hostedTreasuryConnection(target,treasuryStageLogin,Buffer.from('untrusted'),{}),/Invalid private Treasury transport/);
+});
+
 test('liquidity recommendations are capped and suppressed if held ETH alone explains low availability or outcomes are uncertain',()=>{
  const low={availableWei:'50',heldWei:'100',depositWei:'150',uncertainReservations:0,
   lowWaterAvailableWei:'75',targetDepositWei:'150',maxAdvisoryTopUpWei:'20'};
