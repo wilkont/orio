@@ -228,21 +228,31 @@ test('hosted wallet dispatch binds the approved bundler and readers to the final
  const contractSetDigest=sha(runtimeManifest);
  const endpoint={sourceId:'fixture-bundler',endpoint:'https://bundler.example/'};
  const bundlerScopeDigest=baseWalletDispatchScopeDigest(contractSetDigest,endpoint);
- const walletDispatch={bundlerScopeDigest,baseReaders:['first','second']};
+ const feeCoverageBytes=Buffer.from('Fixture provider attestation for one Base operation per bundle');
+ const feePolicy={bundleOperationCount:1,relayer:address(99),attribution:'SEPARATE',policyDigest:'d'.repeat(64),
+  coverageDigest:sha(feeCoverageBytes)};
+ const walletDispatch={bundlerScopeDigest,baseReaders:['first','second'],feePolicy};
  const {input,observed}=await admittedFixture(911000,hash(24),walletDispatch);
  const release={deployment:input.deployment,approvals:input.approvals,gateEvidence:input.gateEvidence,
   trustRegistryBytes:input.launchTrustBytes,expectedTrustDigest:input.expectedLaunchTrustDigest};
- const request={chain:observed,release,expectedBundlerScopeDigest:bundlerScopeDigest,expectedOpeningEvidenceDigest:hash(24)};
+ const request={chain:observed,release,expectedBundlerScopeDigest:bundlerScopeDigest,expectedOpeningEvidenceDigest:hash(24),feeCoverageBytes};
  const verified=await verifyHostedBaseWalletDispatchRelease(request);
  assert.equal(verified.status,'BASE_WALLET_DISPATCH_RELEASE_VERIFIED');
  assert.equal(verified.verified.openingEvidenceDigest,hash(24));
  assert.equal(verified.bundlerScopeDigest,bundlerScopeDigest);
+ assert.deepEqual(verified.feeRoute,feePolicy);
  assert.equal(verified.submitted,false);
 
  const unused={sourceId:'first',request:async()=>assert.fail('RPC must remain unused on scope mismatch')};
  await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:{...observed,first:unused},
   expectedBundlerScopeDigest:baseWalletDispatchScopeDigest(contractSetDigest,{...endpoint,endpoint:'https://other.example/'})}),
   /signed operations scope/);
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:{...observed,first:unused},
+  feeCoverageBytes:Buffer.from('changed provider evidence')}),/dedicated bundle fee coverage/);
+ const sharedOperations=Buffer.from(JSON.stringify({schemaVersion:1,walletDispatch:{...walletDispatch,
+  feePolicy:{...feePolicy,bundleOperationCount:2}}}));
+ await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:{...observed,first:unused},
+  release:{...release,gateEvidence:{...release.gateEvidence,operations:sharedOperations}}}),/dedicated bundle fee coverage/);
  await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,chain:{...observed,first:observed.second,second:unused}}),
   /signed operations scope/);
  await assert.rejects(verifyHostedBaseWalletDispatchRelease({...request,expectedOpeningEvidenceDigest:hash(25)}),
