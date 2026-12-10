@@ -1,4 +1,7 @@
+from base64 import b64encode
+from hashlib import sha256
 from ipaddress import ip_network
+import json
 from pathlib import Path
 import unittest
 
@@ -69,7 +72,16 @@ class WalletGasPrivateNetworkTest(unittest.TestCase):
                       'PrivateDnsEnabled': True, 'State': 'available', 'Groups': [{'GroupId': rpc_group}],
                       'ServiceName': 'com.amazonaws.vpce.us-east-1.vpce-svc-' + digit * 17} for digit in '12']
         key_metadata = {'Arn': key, 'AWSAccountId': network.ACCOUNT, 'KeySpec': 'ECC_NIST_EDWARDS25519',
-                        'KeyUsage': 'SIGN_VERIFY', 'KeyManager': 'CUSTOMER', 'KeyState': 'Disabled'}
+                        'KeyUsage': 'SIGN_VERIFY', 'KeyManager': 'CUSTOMER', 'KeyState': 'Disabled',
+                        'Enabled': False, 'Origin': 'AWS_KMS', 'MultiRegion': False}
+        alias_metadata = {'Arn': key}
+        policy = {'Statement': [
+            {'Sid': sid, 'Effect': 'Deny', 'Principal': '*', 'Action': actions, 'Resource': '*'}
+            for sid, actions in (('DenyAllSigningWhilePaused', 'kms:Sign'),
+                                 ('DenyVerificationAndGrantDelegation', ['kms:Verify', 'kms:CreateGrant']))
+        ]}
+        grants = []
+        public_der = bytes.fromhex('302a300506032b6570032100') + bytes(range(32))
         replies = {
             ('sts', 'get-caller-identity'): {'Account': network.ACCOUNT},
             ('ec2', 'describe-vpcs'): {'Vpcs': [{'VpcId': vpc, 'OwnerId': network.ACCOUNT,
@@ -87,16 +99,28 @@ class WalletGasPrivateNetworkTest(unittest.TestCase):
                 'VPCSecurityGroups': [{'VpcSecurityGroupId': db_group, 'Status': 'active'}],
             }]},
             ('kms', 'describe-key'): {'KeyMetadata': key_metadata},
+            ('kms', 'list-resource-tags'): {'Tags': [
+                {'TagKey': 'Purpose', 'TagValue': 'orio-base-wallet-gas-admission'}]},
+            ('kms', 'list-grants'): {'Grants': grants},
+            ('kms', 'get-public-key'): {
+                'KeyId': key, 'KeySpec': 'ECC_NIST_EDWARDS25519', 'KeyUsage': 'SIGN_VERIFY',
+                'SigningAlgorithms': ['ED25519_SHA_512'], 'PublicKey': b64encode(public_der).decode(),
+            },
         }
 
         def aws(service, action, *args):
             if action == 'describe-vpc-attribute':
                 return {'EnableDnsSupport': {'Value': True}, 'EnableDnsHostnames': {'Value': True}}
+            if action == 'describe-key' and args[-1] == network.APPROVAL_ALIAS:
+                return {'KeyMetadata': alias_metadata}
+            if action == 'get-key-policy':
+                return {'Policy': json.dumps(policy)}
             return replies[(service, action)]
 
         report = network.preflight(aws, vpc, db_group, rpc_group, key)
         self.assertEqual(report['deploymentParameters']['S3PrefixListId'], 'pl-12345678')
         self.assertEqual(report['approvalKeyState'], 'Disabled')
+        self.assertEqual(report['approvalPublicKeyDerSha256'], sha256(public_der).hexdigest())
         self.assertFalse(report['awsMutations'])
         subnets.append({'CidrBlock': '10.79.0.128/28'})
         with self.assertRaisesRegex(ValueError, 'overlap'):
@@ -106,6 +130,22 @@ class WalletGasPrivateNetworkTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'already owns private DNS'):
             network.preflight(aws, vpc, db_group, rpc_group, key)
         endpoints.pop()
+        key_metadata['Enabled'] = True
+        with self.assertRaisesRegex(ValueError, 'must be disabled'):
+            network.preflight(aws, vpc, db_group, rpc_group, key)
+        key_metadata['Enabled'] = False
+        alias_metadata['Arn'] = 'wrong'
+        with self.assertRaisesRegex(ValueError, 'alias points to a different key'):
+            network.preflight(aws, vpc, db_group, rpc_group, key)
+        alias_metadata['Arn'] = key
+        grants.append({'GrantId': 'unexpected'})
+        with self.assertRaisesRegex(ValueError, 'has grants'):
+            network.preflight(aws, vpc, db_group, rpc_group, key)
+        grants.clear()
+        policy['Statement'][0]['Principal'] = {'AWS': 'arn:aws:iam::720232346199:root'}
+        with self.assertRaisesRegex(ValueError, 'signing or grant denial differs'):
+            network.preflight(aws, vpc, db_group, rpc_group, key)
+        policy['Statement'][0]['Principal'] = '*'
         key_metadata['KeySpec'] = 'ECC_SECG_P256K1'
         with self.assertRaisesRegex(ValueError, 'reviewed Ed25519 scope'):
             network.preflight(aws, vpc, db_group, rpc_group, key)

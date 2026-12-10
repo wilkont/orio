@@ -1,6 +1,7 @@
 """Read-only preflight for the private ORIO wallet gas network."""
 
 import argparse
+from base64 import b64decode
 from hashlib import sha256
 from ipaddress import ip_network
 import json
@@ -15,6 +16,7 @@ REGION = 'us-east-1'
 VPC_NETWORK = '10.79.0.0/24'
 WALLET_NETWORKS = ('10.79.0.128/27', '10.79.0.160/27')
 TEMPLATE = 'base-wallet-gas-private-network.yaml'
+APPROVAL_ALIAS = 'alias/orio-spc-3/base-wallet-gas-approval'
 KEY = rf'arn:aws:kms:{REGION}:{ACCOUNT}:key/[a-f0-9]{{8}}(?:-[a-f0-9]{{4}}){{3}}-[a-f0-9]{{12}}'
 SERVICE = rf'com.amazonaws.vpce.{re.escape(REGION)}.vpce-svc-[a-f0-9]{{17}}'
 
@@ -22,6 +24,32 @@ SERVICE = rf'com.amazonaws.vpce.{re.escape(REGION)}.vpce-svc-[a-f0-9]{{17}}'
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def verify_paused_approval_key(aws, key_arn):
+    key = aws('kms', 'describe-key', '--key-id', key_arn)['KeyMetadata']
+    require((key['Arn'], key['AWSAccountId'], key['KeySpec'], key['KeyUsage'], key['KeyManager'], key['Origin']) ==
+            (key_arn, ACCOUNT, 'ECC_NIST_EDWARDS25519', 'SIGN_VERIFY', 'CUSTOMER', 'AWS_KMS')
+            and key['MultiRegion'] is False, 'KMS approval key does not match the reviewed Ed25519 scope')
+    require(key['KeyState'] == 'Disabled' and key['Enabled'] is False, 'Wallet gas approval key must be disabled')
+    alias = aws('kms', 'describe-key', '--key-id', APPROVAL_ALIAS)['KeyMetadata']
+    require(alias['Arn'] == key_arn, 'Wallet gas approval alias points to a different key')
+    tags = aws('kms', 'list-resource-tags', '--key-id', key_arn)['Tags']
+    require({tag['TagKey']: tag['TagValue'] for tag in tags}.get('Purpose') == 'orio-base-wallet-gas-admission',
+            'Wallet gas approval key purpose tag differs')
+    policy = json.loads(aws('kms', 'get-key-policy', '--key-id', key_arn, '--policy-name', 'default')['Policy'])
+    for sid, actions in (('DenyAllSigningWhilePaused', 'kms:Sign'),
+                         ('DenyVerificationAndGrantDelegation', ['kms:Verify', 'kms:CreateGrant'])):
+        require({'Sid': sid, 'Effect': 'Deny', 'Principal': '*', 'Action': actions, 'Resource': '*'}
+                in policy['Statement'], 'Wallet gas approval key signing or grant denial differs')
+    require(not aws('kms', 'list-grants', '--key-id', key_arn)['Grants'], 'Wallet gas approval key has grants')
+    public_key = aws('kms', 'get-public-key', '--key-id', key_arn)
+    require((public_key['KeyId'], public_key['KeySpec'], public_key['KeyUsage']) ==
+            (key_arn, 'ECC_NIST_EDWARDS25519', 'SIGN_VERIFY')
+            and 'ED25519_SHA_512' in public_key['SigningAlgorithms'], 'Wallet gas public key metadata differs')
+    public_key_der = b64decode(public_key['PublicKey'], validate=True)
+    require(public_key_der, 'Wallet gas public key response is empty')
+    return sha256(public_key_der).hexdigest()
 
 
 def preflight(aws, vpc, database_group, rpc_group, key_arn):
@@ -64,17 +92,15 @@ def preflight(aws, vpc, database_group, rpc_group, key_arn):
                   f'Name=prefix-list-name,Values=com.amazonaws.{REGION}.s3')['PrefixLists']
     require(prefix['OwnerId'] == 'AWS' and prefix['AddressFamily'] == 'IPv4' and prefix['State'] in {'create-complete', 'modify-complete'},
             'Unexpected regional S3 prefix list')
-    key = aws('kms', 'describe-key', '--key-id', key_arn)['KeyMetadata']
-    require((key['Arn'], key['AWSAccountId'], key['KeySpec'], key['KeyUsage'], key['KeyManager']) ==
-            (key_arn, ACCOUNT, 'ECC_NIST_EDWARDS25519', 'SIGN_VERIFY', 'CUSTOMER')
-            and key['KeyState'] in {'Enabled', 'Disabled'}, 'KMS approval key does not match the reviewed Ed25519 scope')
+    public_key_sha256 = verify_paused_approval_key(aws, key_arn)
     return {
         'status': 'WALLET_GAS_PRIVATE_NETWORK_PREFLIGHT_MATCHES',
         'awsAccount': ACCOUNT, 'awsRegion': REGION,
         'deploymentParameters': {'LedgerVpc': vpc, 'DatabaseGroup': database_group, 'RpcEndpointGroup': rpc_group,
                                  'S3PrefixListId': prefix['PrefixListId'], 'ApprovalKeyArn': key_arn},
         'walletSubnets': WALLET_NETWORKS, 'rpcEndpointIds': sorted(endpoint['VpcEndpointId'] for endpoint in rpc),
-        'approvalKeyState': key['KeyState'], 'awsMutations': False, 'financialExecutionEnabled': False,
+        'approvalKeyState': 'Disabled', 'approvalPublicKeyDerSha256': public_key_sha256,
+        'awsMutations': False, 'financialExecutionEnabled': False,
     }
 
 
