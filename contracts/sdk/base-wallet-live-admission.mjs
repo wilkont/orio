@@ -139,7 +139,8 @@ export async function prepareHostedBaseWalletAdmission(input,transports={}){
     !Array.isArray(sources)||sources.length!==2||sources[0]!==firstProvider||sources[1]!==secondProvider)
    throw Error('Hosted wallet admission requires the release-bound Base readers');
  const report=await verifyBaseWalletReadyForBundlerCheck(bound,transports);
- const bytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider,secondProvider,report})+'\n');
+ const operation={nonce:bound.operation.nonce,paymaster:bound.operation.paymasterAndData.slice(0,42)};
+ const bytes=Buffer.from(JSON.stringify({schemaVersion:1,contractSetDigest,firstProvider,secondProvider,operation,report})+'\n');
  return {bytes,reference:{sha256:sha(bytes),bytes:bytes.length}};
 }
 

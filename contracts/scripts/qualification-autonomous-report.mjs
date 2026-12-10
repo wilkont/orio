@@ -30,6 +30,7 @@ const inputs = [
   'contracts/scripts/observe-base-wallet-recovery.mjs',
   'contracts/scripts/observe-base-wallet-receipt.mjs',
   'contracts/scripts/bind-hosted-base-wallet-admission.mjs',
+  'contracts/scripts/observe-hosted-base-wallet-dispatch.mjs',
   control + 'src', control + 'migrations', control + 'pending-migrations',
   control + 'package.json', control + 'package-lock.json', control + 'tsconfig.json',
   control + 'config/approved-monetary-policy.json', control + 'config/approved-reserve-risk-policy.json',
