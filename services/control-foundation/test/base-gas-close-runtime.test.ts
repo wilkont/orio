@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import type { PoolClient } from 'pg';
-import { baseGasCloserScope,baseGasCloserConfiguration,baseGasTokenPassword,createBaseGasCloseHandler } from '../src/base-gas-close-runtime.ts';
+import { baseGasCloserScope,baseGasCloserConfiguration,baseGasTokenPassword,createBaseGasCloseHandler,
+ createHostedGasCloseHandler,hostedGasCloserScope } from '../src/base-gas-close-runtime.ts';
 import { gasDigest } from '../src/gas-policy.ts';
 
 const scope=baseGasCloserScope,request={action:'close-bound-qualification'};
@@ -76,4 +77,52 @@ test('AWS worker draft is paused, published by digest, database-only and has no 
  assert.equal(JSON.stringify(t).includes('0.0.0.0/0'),false);
  const explicitlyDenied=s.find((line:{Action:unknown})=>Array.isArray(line.Action)&&line.Action.includes('kms:Sign'));
  assert.equal(explicitlyDenied.Effect,'Deny');assert.ok(explicitlyDenied.Action.includes('secretsmanager:GetSecretValue'));
+});
+
+test('hosted closer admits only the exact published version and one approval digest',async()=>{
+ const versionArn='arn:aws:lambda:us-east-1:720232346199:function:'+hostedGasCloserScope.functionName+':17';
+ const request={action:'close-approved-base-gas',approvalDigest:'f'.repeat(64)};
+ const statements:string[]=[];
+ let tls=true;
+ const client={query:async(sql:string,params?:unknown[])=>{
+  statements.push(sql);
+  if(sql.includes('current_database'))return {rows:[{database:hostedGasCloserScope.database,
+    login:hostedGasCloserScope.user,active:hostedGasCloserScope.user,tls,primary:true}]};
+  if(sql.includes('apply_bound_base_close')){
+   assert.deepEqual(params,[request.approvalDigest]);
+   return {rows:[{result:results}]};
+  }
+  return {rows:[]};
+ },release() {}} as unknown as Pick<PoolClient,'query'|'release'>;
+ const handler=createHostedGasCloseHandler(versionArn,async()=>client);
+ assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn.replace(':17',':$LATEST')}),rejected);
+ assert.deepEqual(await handler({action:request.action},{invokedFunctionArn:versionArn}),rejected);
+ assert.deepEqual(await handler({...request,amount:'1'},{invokedFunctionArn:versionArn}),rejected);
+ assert.equal(statements.length,0);
+ tls=false;
+ assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),rejected);
+ assert.equal(statements.at(-1),'ROLLBACK');
+ assert.ok(statements.every(sql=>!sql.includes('apply_bound_base_close')));
+ tls=true;
+ assert.deepEqual(await handler(request,{invokedFunctionArn:versionArn}),{ok:true,closureDigest:gasDigest(results),
+  financialExecutionEnabledByWorker:false});
+ assert.equal(statements.at(-1),'COMMIT');
+});
+
+test('hosted gas worker has only versioned code, PostgreSQL access and zero concurrency',async()=>{
+ const t=JSON.parse(await readFile(new URL('../../../infrastructure/aws/base-gas-close-hosted-worker.json',import.meta.url),'utf8'));
+ assert.deepEqual(Object.keys(t.Resources).sort(),['DatabaseIngress','Logs','Role','Version','Worker','WorkerGroup']);
+ const props=t.Resources.Worker.Properties,scope=hostedGasCloserScope;
+ assert.equal(props.FunctionName,scope.functionName);
+ assert.equal(props.Handler,'src/base-gas-hosted-close-lambda-entry.handler');
+ assert.equal(props.ReservedConcurrentExecutions,0);
+ assert.equal(props.Environment.Variables.ORIO_DATABASE_NAME,scope.database);
+ assert.equal(props.Environment.Variables.ORIO_DATABASE_USER,scope.user);
+ assert.deepEqual(props.Code.S3ObjectVersion,{Ref:'ArtifactVersion'});
+ assert.deepEqual(t.Resources.Version.Properties.CodeSha256,{Ref:'CodeSha256'});
+ assert.deepEqual(t.Resources.WorkerGroup.Properties.SecurityGroupEgress,[{IpProtocol:'tcp',FromPort:5432,ToPort:5432,DestinationSecurityGroupId:{Ref:'DatabaseGroup'}}]);
+ const grants=t.Resources.Role.Properties.Policies[0].PolicyDocument.Statement;
+ assert.deepEqual(grants.find((line:{Action:unknown})=>line.Action==='rds-db:connect').Resource,
+  {'Fn::Sub':'arn:aws:rds-db:us-east-1:720232346199:dbuser:${DatabaseResourceId}/orio_base_gas_close_worker'});
+ assert.ok(grants.find((line:{Sid:string})=>line.Sid==='DenySensitiveControlPlane').Action.includes('kms:Sign'));
 });

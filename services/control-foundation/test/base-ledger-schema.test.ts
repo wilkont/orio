@@ -5,6 +5,7 @@ import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import { prepareBaseLedgerSchema } from '../scripts/prepare-base-ledger-schema.ts';
 import { prepareBaseLedgerAccess } from '../scripts/prepare-base-ledger-access.ts';
+import { prepareHostedBaseGasClosure } from '../scripts/prepare-hosted-base-gas-closure.ts';
 import { initialMonetaryState } from '../src/monetary-engine.ts';
 
 const image = 'postgres@sha256:3b0cda93be7c8dba2ed484d19393d93845dc3dafb88973e248ba8e6d99d784e1';
@@ -37,6 +38,7 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     const owner = 'orio_base_admin', database = 'orio_base_ledger';
     const setup = query(`CREATE ROLE rds_iam NOLOGIN;
       CREATE ROLE orio_base_admin LOGIN CREATEROLE CREATEDB PASSWORD 'orio-local-test-only';
+      GRANT rds_iam TO orio_base_admin WITH ADMIN OPTION;
       CREATE DATABASE orio_base_ledger OWNER orio_base_admin;
       CREATE DATABASE orio_fixture_other OWNER orio_base_admin;`, 'postgres', 'postgres');
     assert.equal(setup.status, 0, setup.stderr);
@@ -69,6 +71,22 @@ test('fresh production SQL runs atomically in an isolated PostgreSQL 17 TLS fixt
     const duplicate = query(sql, owner, database);
     assert.notEqual(duplicate.status, 0);
     assert.match(duplicate.stderr, /Fresh private Base ledger preflight rejected/);
+
+    const gasSql=await prepareHostedBaseGasClosure();
+    for(const invalid of [query(gasSql,owner,'orio_fixture_other'),query(gasSql,owner,database,'disable')]){
+      assert.notEqual(invalid.status,0);
+      assert.match(invalid.stderr,/requires the production owner over TLS/);
+    }
+    const gasAccess=query(gasSql,owner,database);
+    assert.equal(gasAccess.status,0,gasAccess.stderr);
+    const gasWorker='orio_base_gas_close_worker';
+    assert.match(query('SELECT current_user;',gasWorker,database).stderr,/not permitted to log in|authentication failed/);
+    assert.equal(query(`ALTER ROLE ${gasWorker} LOGIN PASSWORD 'orio-local-test-only';`,owner,database).status,0);
+    for(const statement of ['SELECT * FROM orio_gas.base_close_commands;','SELECT * FROM orio_gas.reservations;',
+      'SELECT * FROM orio_gas.costs;','SELECT * FROM orio_ledger.journals;'])
+      assert.match(query(statement,gasWorker,database).stderr,/permission denied/);
+    assert.match(query("SELECT orio_gas.apply_bound_base_close(repeat('a',64));",gasWorker,database).stderr,/No current bound/);
+    assert.match(query(gasSql,owner,database).stderr,/requires a paused unopened ledger/);
 
     const access = await prepareBaseLedgerAccess();
     assert.equal(access.receipt.sha256, createHash('sha256').update(access.sql).digest('hex'));
