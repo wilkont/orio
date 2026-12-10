@@ -1,0 +1,149 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Publish the private ORIO wallet gas issuer and stager with zero concurrency and no financial access.
+Parameters:
+  IssuerArtifactSha256:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+  IssuerCodeSha256:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9+/]{43}='
+  IssuerArtifactVersion:
+    Type: String
+    MinLength: 1
+    MaxLength: 1024
+    AllowedPattern: '(?!null$)[A-Za-z0-9._~+/=-]+'
+  StagerArtifactSha256:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+  StagerCodeSha256:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9+/]{43}='
+  StagerArtifactVersion:
+    Type: String
+    MinLength: 1
+    MaxLength: 1024
+    AllowedPattern: '(?!null$)[A-Za-z0-9._~+/=-]+'
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  IssuerLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: Target
+    Properties:
+      LogGroupName: /aws/lambda/orio-base-wallet-gas-approval-prod
+      RetentionInDays: 30
+  StagerLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: Target
+    Properties:
+      LogGroupName: /aws/lambda/orio-base-wallet-gas-stage-prod
+      RetentionInDays: 30
+  IssuerRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      RoleName: orio-base-wallet-gas-approval-prod-paused
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PausedWalletGasIssuer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteExactFunctionLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-wallet-gas-approval-prod:log-stream:*
+              - Sid: DenyFinancialAndAccessOperations
+                Effect: Deny
+                Action: ['kms:*', 'rds:*', 'rds-db:connect', 's3:*', 'secretsmanager:*', 'lambda:*', 'iam:*', 'sts:AssumeRole*']
+                Resource: '*'
+  StagerRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      RoleName: orio-base-wallet-gas-stage-prod-paused
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PausedWalletGasStager
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteExactFunctionLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-wallet-gas-stage-prod:log-stream:*
+              - Sid: DenyFinancialAndAccessOperations
+                Effect: Deny
+                Action: ['kms:*', 'rds:*', 'rds-db:connect', 's3:*', 'secretsmanager:*', 'lambda:*', 'iam:*', 'sts:AssumeRole*']
+                Resource: '*'
+  Issuer:
+    Type: AWS::Lambda::Function
+    Condition: Target
+    DependsOn: IssuerLogs
+    Properties:
+      FunctionName: orio-base-wallet-gas-approval-prod
+      Runtime: nodejs24.x
+      Architectures: [x86_64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      ReservedConcurrentExecutions: 0
+      Role: !GetAtt IssuerRole.Arn
+      Code:
+        S3Bucket: orio-base-ledger-artifacts-720232346199-useast1
+        S3Key: !Sub 'base-wallet-gas-issuer/${IssuerArtifactSha256}.zip'
+        S3ObjectVersion: !Ref IssuerArtifactVersion
+      Environment:
+        Variables: {ORIO_WALLET_GAS_MODE: PAUSED}
+  Stager:
+    Type: AWS::Lambda::Function
+    Condition: Target
+    DependsOn: StagerLogs
+    Properties:
+      FunctionName: orio-base-wallet-gas-stage-prod
+      Runtime: nodejs24.x
+      Architectures: [x86_64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      ReservedConcurrentExecutions: 0
+      Role: !GetAtt StagerRole.Arn
+      Code:
+        S3Bucket: orio-base-ledger-artifacts-720232346199-useast1
+        S3Key: !Sub 'base-wallet-gas-stager/${StagerArtifactSha256}.zip'
+        S3ObjectVersion: !Ref StagerArtifactVersion
+      Environment:
+        Variables: {ORIO_WALLET_GAS_MODE: PAUSED}
+  IssuerVersion:
+    Type: AWS::Lambda::Version
+    Condition: Target
+    Properties:
+      FunctionName: !Ref Issuer
+      CodeSha256: !Ref IssuerCodeSha256
+      Description: Paused ORIO wallet gas approval issuer
+  StagerVersion:
+    Type: AWS::Lambda::Version
+    Condition: Target
+    Properties:
+      FunctionName: !Ref Stager
+      CodeSha256: !Ref StagerCodeSha256
+      Description: Paused ORIO wallet gas approval stager
+Outputs:
+  IssuerVersionArn:
+    Condition: Target
+    Value: !Ref IssuerVersion
+  StagerVersionArn:
+    Condition: Target
+    Value: !Ref StagerVersion
