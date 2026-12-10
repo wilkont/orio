@@ -17,6 +17,43 @@ PROVIDERS = {
     "primary": "base-mainnet.g.alchemy.com",
     "secondary": "base-mainnet.infura.io",
 }
+FIREWALL_PREFIX = f"arn:aws:network-firewall:{REGION}:{ACCOUNT}"
+
+
+def verify_firewall_policy(aws, physical):
+    policy_name = "orio-base-rpc-filtered-egress"
+    policy_arn = f"{FIREWALL_PREFIX}:firewall-policy/{policy_name}"
+    group_name = "orio-base-rpc-provider-tls"
+    group_arn = f"{FIREWALL_PREFIX}:stateful-rulegroup/{group_name}"
+    require(physical["InspectionPolicy"] in {policy_name, policy_arn}
+            and physical["ProviderTls"] in {group_name, group_arn}, "Unexpected stack firewall policy or rule group")
+
+    response = aws("network-firewall", "describe-firewall-policy", "--firewall-policy-arn", policy_arn)
+    metadata, policy = response["FirewallPolicyResponse"], response["FirewallPolicy"]
+    refs = policy["StatefulRuleGroupReferences"]
+    engine = policy["StatefulEngineOptions"]
+    require(metadata["FirewallPolicyArn"] == policy_arn and metadata["FirewallPolicyStatus"] == "ACTIVE"
+            and policy["StatelessDefaultActions"] == ["aws:forward_to_sfe"]
+            and policy["StatelessFragmentDefaultActions"] == ["aws:drop"]
+            and not policy.get("StatelessRuleGroupReferences")
+            and policy["StatefulDefaultActions"] == ["aws:drop_established_app_layer"]
+            and engine["RuleOrder"] == "STRICT_ORDER" and engine.get("StreamExceptionPolicy", "DROP") == "DROP"
+            and len(refs) == 1 and refs[0]["ResourceArn"] == group_arn and refs[0]["Priority"] == 10
+            and not refs[0].get("Override"),
+            "The live firewall policy differs from the reviewed strict default-deny policy")
+
+    response = aws("network-firewall", "describe-rule-group", "--rule-group-arn", group_arn, "--type", "STATEFUL")
+    metadata, group = response["RuleGroupResponse"], response["RuleGroup"]
+    rules = group["RulesSource"]
+    domains = rules["RulesSourceList"]
+    require(metadata["RuleGroupArn"] == group_arn and metadata["RuleGroupStatus"] == "ACTIVE"
+            and group["StatefulRuleOptions"]["RuleOrder"] == "STRICT_ORDER"
+            and all(not value for key, value in rules.items() if key != "RulesSourceList")
+            and not group.get("RuleVariables") and not group.get("ReferenceSets")
+            and domains["GeneratedRulesType"] == "ALLOWLIST" and domains["TargetTypes"] == ["TLS_SNI"]
+            and sorted(domains["Targets"]) == sorted(PROVIDERS.values()),
+            "The live firewall rules must allow only the two reviewed provider TLS names")
+    return policy_arn
 
 
 def verify_egress(aws, stack_arn):
@@ -46,14 +83,11 @@ def verify_egress(aws, stack_arn):
                     and item["State"] == "available" and item["MapPublicIpOnLaunch"] is False
                     and not item.get("Ipv6CidrBlockAssociationSet") for item in subnets.values()),
             "The two private IPv4 compute subnets must belong to the target VPC in distinct zones")
-    firewall_prefix = f"arn:aws:network-firewall:{REGION}:{ACCOUNT}"
-    policy_name = "orio-base-rpc-filtered-egress"
-    policy_arn = f"{firewall_prefix}:firewall-policy/{policy_name}"
-    require(physical["InspectionPolicy"] in {policy_name, policy_arn}, "Unexpected stack firewall policy")
+    policy_arn = verify_firewall_policy(aws, physical)
     for slot, subnet_id in zip("AB", subnet_ids):
         zone = subnets[subnet_id]["AvailabilityZone"]
         firewall_name = f"orio-base-rpc-egress-{slot.lower()}"
-        firewall_arn = f"{firewall_prefix}:firewall/{firewall_name}"
+        firewall_arn = f"{FIREWALL_PREFIX}:firewall/{firewall_name}"
         require(physical[f"Firewall{slot}"] in {firewall_name, firewall_arn}, f"Unexpected stack firewall {slot}")
         response = aws("network-firewall", "describe-firewall", "--firewall-arn", firewall_arn)
         firewall, status = response["Firewall"], response["FirewallStatus"]

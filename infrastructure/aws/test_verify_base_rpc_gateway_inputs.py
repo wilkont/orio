@@ -21,7 +21,26 @@ class GatewayInputsTests(unittest.TestCase):
         firewall_prefix = f"arn:aws:network-firewall:us-east-1:{ACCOUNT}"
         policy_name = "orio-base-rpc-filtered-egress"
         policy_arn = f"{firewall_prefix}:firewall-policy/{policy_name}"
-        self.resources = {"Network": VPC, "InspectionPolicy": policy_name}
+        group_name = "orio-base-rpc-provider-tls"
+        group_arn = f"{firewall_prefix}:stateful-rulegroup/{group_name}"
+        self.resources = {"Network": VPC, "InspectionPolicy": policy_name, "ProviderTls": group_arn}
+        self.policy = {
+            "StatelessDefaultActions": ["aws:forward_to_sfe"],
+            "StatelessFragmentDefaultActions": ["aws:drop"],
+            "StatefulDefaultActions": ["aws:drop_established_app_layer"],
+            "StatefulEngineOptions": {"RuleOrder": "STRICT_ORDER", "StreamExceptionPolicy": "DROP"},
+            "StatefulRuleGroupReferences": [{"ResourceArn": group_arn, "Priority": 10}],
+        }
+        self.domains = {"GeneratedRulesType": "ALLOWLIST", "TargetTypes": ["TLS_SNI"],
+                        "Targets": list(PREFLIGHT["PROVIDERS"].values())}
+        self.add("network-firewall", "describe-firewall-policy", "--firewall-policy-arn", policy_arn, response={
+            "FirewallPolicyResponse": {"FirewallPolicyArn": policy_arn, "FirewallPolicyStatus": "ACTIVE"},
+            "FirewallPolicy": self.policy,
+        })
+        self.add("network-firewall", "describe-rule-group", "--rule-group-arn", group_arn, "--type", "STATEFUL",
+                 response={"RuleGroupResponse": {"RuleGroupArn": group_arn, "RuleGroupStatus": "ACTIVE"},
+                           "RuleGroup": {"RulesSource": {"RulesSourceList": self.domains},
+                                         "StatefulRuleOptions": {"RuleOrder": "STRICT_ORDER"}}})
         self.subnet_ids = []
         subnets = []
         for slot, letter, suffix in zip(SLOTS, "ab", "AB"):
@@ -104,6 +123,16 @@ class GatewayInputsTests(unittest.TestCase):
         stack = self.reads[("cloudformation", "describe-stacks", "--stack-name", STACK)]["Stacks"][0]
         stack["Parameters"][0]["ParameterValue"] = "mainnet.base.org"
         with self.assertRaisesRegex(ValueError, "provider hostnames"):
+            self.verify()
+
+    def test_rejects_stateless_inspection_bypass(self):
+        self.policy["StatelessDefaultActions"] = ["aws:pass"]
+        with self.assertRaisesRegex(ValueError, "default-deny"):
+            self.verify()
+
+    def test_rejects_live_rule_group_allowlist_drift(self):
+        self.domains["Targets"].append(".alchemy.com")
+        with self.assertRaisesRegex(ValueError, "provider TLS names"):
             self.verify()
 
     def test_rejects_pending_certificate(self):
