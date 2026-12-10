@@ -63,4 +63,21 @@ class WalletAdmissionArchiveKeyTest(unittest.TestCase):
             for policy in (reader, retainer):
                 self.assertEqual(policy["Condition"]["StringEquals"], {"kms:ViaService": "s3.us-east-1.amazonaws.com"})
                 self.assertEqual(policy["Condition"]["StringLike"], {"kms:EncryptionContext:aws:s3:arn": object_scope})
-            self.assertEqual("AllowVersionScopedBinderToDecryptThroughS3" in policies, phase == "settlement")
+            self.assertEqual("AllowVersionScopedBinderToReadChecksumsThroughS3" in policies, phase == "settlement")
+
+    def test_binder_checksum_read_is_version_scoped_and_has_no_archive_write(self):
+        archive_key = load("base-wallet-admission-archive-key.yaml")["Resources"]["ArchiveKey"]["Properties"]
+        binder = load("base-wallet-admission-access.yaml")["Resources"]["WalletBinder"]["Properties"]
+        statements = binder["Policies"][0]["PolicyDocument"]["Statement"]
+        s3 = [item for item in statements if item["Action"] == "s3:GetObjectVersion"]
+        self.assertEqual(len(s3), 1)
+        self.assertEqual(s3[0]["Condition"]["StringEquals"]["s3:VersionId"], {"Ref": "RetainedVersionId"})
+        self.assertEqual([item["Action"] for item in statements if isinstance(item["Action"], str)
+                          and item["Action"].startswith("s3:")], ["s3:GetObjectVersion"])
+        identity_grant = next(item for item in statements if isinstance(item["Action"], list))
+        key_grant = next(item for item in resolve(archive_key["KeyPolicy"]["Statement"], "settlement")
+                         if item["Sid"] == "AllowVersionScopedBinderToReadChecksumsThroughS3")
+        self.assertEqual(identity_grant["Action"], key_grant["Action"])
+        self.assertEqual(key_grant["Action"], ["kms:Decrypt", "kms:GenerateDataKey"])
+        self.assertEqual(identity_grant["Condition"]["StringEquals"]["kms:ViaService"], "s3.us-east-1.amazonaws.com")
+        self.assertEqual(identity_grant["Condition"]["StringEquals"]["kms:EncryptionContext:aws:s3:arn"], s3[0]["Resource"])

@@ -99,10 +99,10 @@ Resources:
             - !Ref AWS::NoValue
           - !If
             - SettlementAccess
-            - Sid: AllowVersionScopedBinderToDecryptThroughS3
+            - Sid: AllowVersionScopedBinderToReadChecksumsThroughS3
               Effect: Allow
               Principal: {AWS: 'arn:aws:iam::720232346199:root'}
-              Action: kms:Decrypt
+              Action: [kms:Decrypt, kms:GenerateDataKey]
               Resource: '*'
               Condition:
                 ArnEquals:
