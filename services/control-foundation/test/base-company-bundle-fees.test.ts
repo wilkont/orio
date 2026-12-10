@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
+import type { PoolClient } from 'pg';
 import { bindCompanyBaseBundleQuote,observeFinalizedCompanyOuterRevert,previewFinalizedCompanyBaseGas } from '../src/base-company-bundle-fees.ts';
 import { chainObject } from '../src/chain-evidence.ts';
 import { quoteGas } from '../src/gas-policy.ts';
 import { address,fixture,packCompanyRevertBundle,source,time } from './fixtures/base-final-fee.ts';
+import { hostedGasClosureApprovalBytes,hostedGasStager,prepareHostedGasClosureCommand,
+ stageHostedGasClosureCommand } from '../src/base-gas-hosted-admission.ts';
 
 const hashData=(data:string)=>createHash('sha256').update(Buffer.from(data.slice(2),'hex')).digest('hex');
 const word=(value:bigint)=>value.toString(16).padStart(64,'0');
@@ -35,6 +38,102 @@ test('company-funded bundle bills only actual network fees and keeps EntryPoint 
   relayerNetworkExpenseWei:'1120',relayerNetChangeWei:'81'});
  assert.equal(result.chargeAuthorized,false);
  assert.equal(result.ledgerPosted,false);
+});
+
+test('hosted gas admission binds the exact published release, providers, runtime and company fee evidence',async()=>{
+ const initial=await previewFinalizedCompanyBaseGas(reader('first'),reader('second'),approval);
+ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:[
+  {role:'entry-point',address:approval.operation.entryPointAddress,runtimeSha256:hashData('0x6011')},
+  {role:'paymaster',address:approval.operation.paymasterAddress,runtimeSha256:hashData('0x6022')},
+ ]}));
+ const key=generateKeyPairSync('ed25519');
+ const publicKeyPem=Buffer.from(key.publicKey.export({type:'spki',format:'pem'}));
+ const target={releaseDigest:'1'.repeat(64),contractSetDigest:createHash('sha256').update(runtimeManifest).digest('hex'),
+  databaseResourceId:'db-ABCD1234',databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
+  functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-prod:5',
+  codeSha256:'2'.repeat(64),policyDigest:'3'.repeat(64),firstProvider:'first',secondProvider:'second',settlementKind:'SUCCESS' as const};
+ const now=(time+30)*1000;
+ const body={...target,transactionId:approval.quote.transactionId,operationId:approval.operationId,
+  transactionHash:approval.operation.transactionHash,executionRef:initial.cost.executionRef,quoteDigest:approval.quote.digest,
+  evidenceDigest:initial.cost.evidenceDigest,signedPayloadDigest:'4'.repeat(64),issuedAt:now,expiresAt:now+60_000};
+ const authorize=(fields=body)=>({...fields,signature:sign(null,hostedGasClosureApprovalBytes(fields),key.privateKey).toString('base64')});
+ let observations=0;
+ const peer=(label:string,wrongCode=false,reverted=false)=>{
+  const underlying=reader(label,{}, {reverted});
+  return {sourceId:label,async request(method:string,params:unknown[]){
+   observations++;
+   if(method!=='eth_getCode')return underlying.request(method,params);
+   const [account,pin]=params;
+   assert.deepEqual(pin,{blockHash:initial.finalizedBlockHash,requireCanonical:true});
+   return account===approval.operation.entryPointAddress?'0x6011':wrongCode?'0x6023':'0x6022';
+  }};
+ };
+ const request={first:peer('first'),second:peer('second'),receipt:approval,approval:authorize(),target,publicKeyPem,
+  expectedTrustSha256:createHash('sha256').update(publicKeyPem).digest('hex'),runtimeManifest,clock:()=>now};
+ for(const altered of [
+  {...request,first:peer('wrong')},
+  {...request,approval:authorize({...body,issuedAt:now-60_001,expiresAt:now-1})},
+  {...request,target:{...target,functionVersionArn:target.functionVersionArn.replace(':5',':6')}},
+  {...request,target:{...target,databaseHost:'orio-base-ledger-prod.unapproved.us-east-1.rds.amazonaws.com'}},
+  {...request,target:{...target,policyDigest:'9'.repeat(64)}},
+  {...request,runtimeManifest:Buffer.from('{}')},
+ ])await assert.rejects(prepareHostedGasClosureCommand(altered),/Untrusted or expired/);
+ assert.equal(observations,0);
+ await assert.rejects(prepareHostedGasClosureCommand({...request,approval:{...authorize(),signature:Buffer.alloc(64).toString('base64')}}),
+  /signature/);
+ assert.equal(observations,0);
+ await assert.rejects(prepareHostedGasClosureCommand({...request,approval:authorize({...body,evidenceDigest:'9'.repeat(64)})}),
+  /eligible finalized evidence/);
+ await assert.rejects(prepareHostedGasClosureCommand({...request,second:peer('second',true)}),/runtime differs/);
+ let reads=0;
+ await assert.rejects(prepareHostedGasClosureCommand({...request,clock:()=>reads++===0?now:body.expiresAt}),/expired during observation/);
+ const verified=await prepareHostedGasClosureCommand(request);
+ assert.equal(verified.login,'orio_base_gas_close_worker');
+ assert.equal(verified.cost.executionWei,'1000');
+ assert.equal(verified.treasury.relayerNetChangeWei,'81');
+ assert.equal(verified.ledgerPosted,false);
+ assert.equal(verified.nativeTransactionHash,body.transactionHash);
+ assert.match(verified.approvalDigest,/^[a-f0-9]{64}$/);
+ const statements:string[]=[];
+ let login=hostedGasStager as string;
+ const client={query:async(sql:string,params?:string[])=>{
+  statements.push(sql);
+  if(sql.includes('current_database'))return {rows:[{database:'orio_base_ledger',login,effective:login,tls:true,primary:true}]};
+  if(sql.includes('stage_hosted_company_close')){
+   assert.equal(params?.length,1);
+   const message=JSON.parse(params![0]!);
+   assert.equal(message.approvalDigest,verified.approvalDigest);
+   assert.deepEqual(message.cost,verified.cost);
+   assert.equal(message.entryPointDebitWei,'1201');
+   assert.equal(message.networkExpenseWei,'1120');
+   assert.equal(message.nativeTransactionHash,approval.operation.transactionHash);
+   return {rows:[{digest:verified.approvalDigest}]};
+  }
+  return {rows:[]};
+ },release(){}} as unknown as Pick<PoolClient,'query'|'release'>;
+ const connect=async()=>client;
+ await assert.rejects(stageHostedGasClosureCommand({...request,connect,approval:authorize({...body,quoteDigest:'9'.repeat(64)})}),
+  /Untrusted or expired/);
+ assert.equal(statements.length,0);
+ login='orio_base_gas_close_worker';
+ await assert.rejects(stageHostedGasClosureCommand({...request,connect}),/Unexpected hosted gas staging session/);
+ assert.equal(statements.at(-1),'ROLLBACK');
+ assert.ok(statements.every(sql=>!sql.includes('stage_hosted_company_close')));
+ login=hostedGasStager;
+ assert.deepEqual(await stageHostedGasClosureCommand({...request,connect}),{
+  status:'HOSTED_BASE_GAS_COMMAND_STAGED',approvalDigest:verified.approvalDigest,ledgerPosted:false});
+ assert.equal(statements.at(-1),'COMMIT');
+ const inner=await previewFinalizedCompanyBaseGas(reader('first',{}, {reverted:true}),reader('second',{}, {reverted:true}),approval);
+ const innerTarget={...target,settlementKind:'COMPANY_PAID_USEROP_REVERT' as const};
+ const innerBody={...body,...innerTarget,evidenceDigest:inner.cost.evidenceDigest};
+ const innerRequest={...request,first:peer('first',false,true),second:peer('second',false,true),target:innerTarget,
+  approval:{...innerBody,signature:sign(null,hostedGasClosureApprovalBytes(innerBody),key.privateKey).toString('base64')}};
+ const admitted=await prepareHostedGasClosureCommand(innerRequest);
+ assert.equal(admitted.cost.outcome,'REVERT');
+ assert.equal(admitted.treasury.entryPointDecreaseWei,'1201');
+ assert.equal(admitted.treasury.relayerNetChangeWei,'81');
+ await assert.rejects(prepareHostedGasClosureCommand({...request,first:innerRequest.first,second:innerRequest.second}),/eligible finalized/);
+ await assert.rejects(prepareHostedGasClosureCommand({...innerRequest,first:request.first,second:request.second}),/eligible finalized/);
 });
 
 test('beneficiary, bundle, exact bytes, canonical transaction and a dedicated quote must match independently',async()=>{
@@ -89,6 +188,7 @@ test('late failed enclosing bundle reports company expense and requires a common
     return {number:'0xb',hash:'0x'+'e'.repeat(64),timestamp:'0x'+config.finalizedTime.toString(16)};
    }
    if(method==='eth_getCode'){
+    if(params[0]===approval.operation.entryPointAddress)return '0x6011';
     assert.equal(params[0],approval.operation.paymasterAddress);
     return config.paymasterCode;
    }
@@ -109,6 +209,32 @@ test('late failed enclosing bundle reports company expense and requires a common
  assert.equal(observed.holdReleaseEvidence,'NONCE_UNCHANGED_AFTER_EXPIRY');
  assert.equal(observed.chargeAuthorized,false);
  assert.equal(observed.ledgerPosted,false);
+
+ const key=generateKeyPairSync('ed25519'),publicKeyPem=Buffer.from(key.publicKey.export({type:'spki',format:'pem'}));
+ const runtimeManifest=Buffer.from(JSON.stringify({schemaVersion:1,chainId:'8453',contracts:[
+  {role:'entry-point',address:approval.operation.entryPointAddress,runtimeSha256:hashData('0x6011')},
+  {role:'paymaster',address:approval.operation.paymasterAddress,runtimeSha256:hashData(code)},
+ ]}));
+ const now=Number(expiry+20n)*1000;
+ const target={releaseDigest:'1'.repeat(64),contractSetDigest:createHash('sha256').update(runtimeManifest).digest('hex'),
+  databaseResourceId:'db-ABCD1234',databaseHost:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
+  functionVersionArn:'arn:aws:lambda:us-east-1:720232346199:function:orio-base-gas-close-prod:5',
+  codeSha256:'2'.repeat(64),policyDigest:'3'.repeat(64),firstProvider:'one',secondProvider:'two',
+  settlementKind:'COMPANY_PAID_OUTER_REVERT' as const};
+ const body={...target,transactionId:approval.quote.transactionId,operationId:approval.operationId,
+  transactionHash:observed.transactionHash,executionRef:'eip155:8453:userop:'+observed.operationHash.slice(2),
+  quoteDigest:approval.quote.digest,evidenceDigest:observed.evidenceDigest,signedPayloadDigest:'4'.repeat(64),
+  issuedAt:now,expiresAt:now+60_000};
+ const request={first:reverted('one'),second:reverted('two'),receipt:quoteScope,target,publicKeyPem,runtimeManifest,
+  expectedTrustSha256:createHash('sha256').update(publicKeyPem).digest('hex'),clock:()=>now,
+  approval:{...body,signature:sign(null,hostedGasClosureApprovalBytes(body),key.privateKey).toString('base64')}};
+ const companyPaid=await prepareHostedGasClosureCommand(request);
+ assert.equal(companyPaid.cost.outcome,'REVERT');
+ assert.equal(companyPaid.treasury.entryPointDecreaseWei,'0');
+ assert.equal(companyPaid.treasury.relayerNetworkExpenseWei,'1120');
+ await assert.rejects(prepareHostedGasClosureCommand({...request,first:reverted('one',{nonce:8n}),second:reverted('two',{nonce:8n})}),
+  /unchanged nonce/);
+ await assert.rejects(prepareHostedGasClosureCommand({...request,target:{...target,settlementKind:'SUCCESS'}}),/Untrusted or expired/);
  const early={spentAt:expiry-1n,finalizedTime:expiry};
  assert.equal((await observeFinalizedCompanyOuterRevert(reverted('one',early),reverted('two',early),quoteScope))
   .holdReleaseEvidence,'REVIEW_REQUIRED');

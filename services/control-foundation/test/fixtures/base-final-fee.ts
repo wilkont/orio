@@ -34,9 +34,10 @@ export function packCompanyRevertBundle(input:ReturnType<typeof fixture>,validUn
   word(BigInt(input.operation.accountAddress))+word(BigInt(input.operation.nonce))+word(288n)+word(320n)+word(0n)+
   word(1n)+word(0n)+word(352n)+word(BigInt(352+paymasterTail.length/2))+word(0n)+word(0n)+paymasterTail+word(0n);
 }
-export function source(sourceId:string,opts:{shared?:boolean;l1?:number;operator?:number;from?:string;time?:number;debit?:number;reverted?:boolean}={}){
- const identity={transactionHash:tx,blockHash:block,blockNumber:'0xa',removed:false,address:entry};
- const log={...identity,logIndex:'0x2',topics:[event,userOp,'0x'+'0'.repeat(24)+account.slice(2),'0x'+'0'.repeat(24)+paymaster.slice(2)],
+export function source(sourceId:string,opts:{shared?:boolean;l1?:number;operator?:number;from?:string;time?:number;debit?:number;reverted?:boolean;
+ transactionHash?:string;userOperationHash?:string}={}){
+ const identity={transactionHash:opts.transactionHash??tx,blockHash:block,blockNumber:'0xa',removed:false,address:entry};
+ const log={...identity,logIndex:'0x2',topics:[event,opts.userOperationHash??userOp,'0x'+'0'.repeat(24)+account.slice(2),'0x'+'0'.repeat(24)+paymaster.slice(2)],
   data:'0x'+[7,opts.reverted?0:1,opts.debit??700,150].map(word).join('')};
  const logs=[{...identity,logIndex:'0x1',topics:[before],data:'0x'},log];
  if(opts.shared)logs.push({...log,logIndex:'0x3'});

@@ -7,24 +7,25 @@ DO $$ BEGIN
 END $$;
 
 CREATE ROLE orio_base_gas_closer NOLOGIN;
--- Private preparer only. A worker login can execute only its own admitted
--- immutable command; no public caller supplies amounts or selects a reservation.
+-- A worker can select an admitted command for its login by approval digest.
+-- The private preparer binds all receipt evidence and amounts before invocation.
 CREATE TABLE orio_gas.base_close_commands(
- login_role name PRIMARY KEY,
- transaction_id text NOT NULL UNIQUE REFERENCES orio_gas.reservations,
+ login_role name NOT NULL,
+ transaction_id text PRIMARY KEY REFERENCES orio_gas.reservations,
  quote_digest text NOT NULL CHECK(quote_digest ~ '^[a-f0-9]{64}$'),
  signed_payload_digest text NOT NULL CHECK(signed_payload_digest ~ '^[a-f0-9]{64}$'),
  policy_digest text NOT NULL CHECK(policy_digest ~ '^[a-f0-9]{64}$'),
  cost jsonb NOT NULL,
  expires_at timestamptz NOT NULL,
- approval_digest text NOT NULL CHECK(approval_digest ~ '^[a-f0-9]{64}$')
+ approval_digest text NOT NULL UNIQUE CHECK(approval_digest ~ '^[a-f0-9]{64}$')
 );
+CREATE INDEX base_close_commands_login ON orio_gas.base_close_commands(login_role);
 CREATE TRIGGER immutable_base_close_command BEFORE UPDATE OR DELETE ON orio_gas.base_close_commands
  FOR EACH ROW EXECUTE FUNCTION orio_ledger.reject_mutation();
 CREATE TRIGGER immutable_base_close_commands_truncate BEFORE TRUNCATE ON orio_gas.base_close_commands
  FOR EACH STATEMENT EXECUTE FUNCTION orio_ledger.reject_mutation();
 
-CREATE FUNCTION orio_gas.apply_bound_base_close() RETURNS jsonb
+CREATE FUNCTION orio_gas.apply_bound_base_close(p_approval_digest text DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE
  cmd orio_gas.base_close_commands;
@@ -33,10 +34,16 @@ DECLARE
  reimbursement numeric; refund numeric; remainder numeric; numerator numeric; denominator numeric;
  tid text; ownerasset text; reimb_account text; expense_ref text; result jsonb; expense_seq bigint; closure_seq bigint; entries jsonb;
 BEGIN
- SELECT * INTO cmd FROM orio_gas.base_close_commands WHERE login_role=session_user;
- IF NOT FOUND OR cmd.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'No current bound Base gas command'; END IF;
+ IF p_approval_digest IS NOT NULL AND p_approval_digest !~ '^[a-f0-9]{64}$'
+ THEN RAISE EXCEPTION 'Invalid Base gas command identity'; END IF;
+ BEGIN
+  SELECT * INTO STRICT cmd FROM orio_gas.base_close_commands WHERE login_role=session_user
+    AND (p_approval_digest IS NULL OR approval_digest=p_approval_digest);
+ EXCEPTION
+  WHEN no_data_found THEN RAISE EXCEPTION 'No current bound Base gas command';
+  WHEN too_many_rows THEN RAISE EXCEPTION 'Exact Base gas approval digest is required';
+ END;
  SELECT quote INTO STRICT q FROM orio_gas.reservations WHERE transaction_id=cmd.transaction_id FOR UPDATE;
- IF cmd.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'Bound Base gas command expired waiting for lock'; END IF;
  IF q->>'chainId' IS DISTINCT FROM '8453' OR q->>'digest' IS DISTINCT FROM cmd.quote_digest
    OR q->>'paymentMethod' IS DISTINCT FROM 'PREPAID' OR jsonb_typeof(q->'operations') IS DISTINCT FROM 'array'
    OR jsonb_array_length(q->'operations')<>1 OR q->>'transactionId' IS DISTINCT FROM cmd.transaction_id
@@ -91,6 +98,8 @@ BEGIN
    END IF;
    RETURN result;
  END IF;
+ -- An expired command may confirm a matching prior commit, but cannot post.
+ IF cmd.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'Bound Base gas command expired before posting'; END IF;
  tid:=encode(sha256(convert_to(to_jsonb(cmd.transaction_id)::text,'UTF8')),'hex');
  ownerasset:=encode(sha256(convert_to(replace(jsonb_build_array(q->>'ownerRef',q->>'paymentAsset')::text,', ',','),'UTF8')),'hex');
  reimb_account:='gas_reimbursement_'||encode(sha256(convert_to(to_jsonb(q->>'paymentAsset')::text,'UTF8')),'hex');
@@ -114,7 +123,7 @@ BEGIN
  RETURN result;
 END $$;
 REVOKE ALL ON orio_gas.base_close_commands FROM PUBLIC;
-REVOKE ALL ON FUNCTION orio_gas.apply_bound_base_close() FROM PUBLIC;
+REVOKE ALL ON FUNCTION orio_gas.apply_bound_base_close(text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA orio_gas TO orio_base_gas_closer;
-GRANT EXECUTE ON FUNCTION orio_gas.apply_bound_base_close() TO orio_base_gas_closer;
+GRANT EXECUTE ON FUNCTION orio_gas.apply_bound_base_close(text) TO orio_base_gas_closer;
 COMMIT;
