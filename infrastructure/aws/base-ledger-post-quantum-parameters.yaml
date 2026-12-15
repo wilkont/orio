@@ -1,0 +1,21 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Hybrid post-quantum TLS parameter group for ORIO PostgreSQL 18 qualification.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  LedgerTlsParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Condition: Target
+    Properties:
+      Description: Require TLS 1.3 with hybrid X25519 and ML-KEM-768 key exchange
+      Family: postgres18
+      Parameters:
+        rds.force_ssl: '1'
+        ssl_min_protocol_version: TLSv1.3
+        ssl_groups: X25519MLKEM768
+Outputs:
+  ParameterGroupName:
+    Condition: Target
+    Value: !Ref LedgerTlsParameters
