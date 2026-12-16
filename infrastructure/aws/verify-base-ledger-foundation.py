@@ -41,6 +41,18 @@ def aws_read(service, operation, *args):
     return json.loads(result.stdout)
 
 
+def require_orderable_ledger_engine(aws, postgres_version):
+    choices = aws("rds", "describe-orderable-db-instance-options", "--engine", "postgres", "--engine-version", postgres_version,
+                  "--db-instance-class", "db.t4g.medium", "--vpc")["OrderableDBInstanceOptions"]
+    require(any(option["Engine"] == "postgres" and option["EngineVersion"] == postgres_version
+                and option["DBInstanceClass"] == "db.t4g.medium" and option["StorageType"] == "gp3"
+                and all(option[field] is True for field in ("Vpc", "MultiAZCapable", "SupportsStorageEncryption",
+                                                            "SupportsIAMDatabaseAuthentication"))
+                and option["MinStorageSize"] <= 20 <= option["MaxStorageSize"]
+                and len({az["Name"] for az in option["AvailabilityZones"]}) >= 2 for option in choices),
+            "Exact PostgreSQL minor version is not orderable with the reviewed RDS requirements")
+
+
 def verify_foundation_change_set(stack_arn, change_set_arn, template_sha256, postgres_version, aws=aws_read):
     require(re.fullmatch(rf"{CF_PREFIX}:stack/{STACK}/{UUID}", stack_arn)
             and re.fullmatch(rf"{CF_PREFIX}:changeSet/[A-Za-z][A-Za-z0-9-]{{0,127}}/{UUID}", change_set_arn),
@@ -60,9 +72,13 @@ def verify_foundation_change_set(stack_arn, change_set_arn, template_sha256, pos
                                                       "Capabilities", "NotificationARNs", "ImportExistingResources", "DeploymentMode"))
             and plan.get("OnStackFailure", "ROLLBACK") == "ROLLBACK", "Change set is incomplete, executed or outside the approved scope")
     parameters = plan["Parameters"]
-    require(len(parameters) == 1 and parameters[0]["ParameterKey"] == "PostgresMinorVersion"
-            and parameters[0]["ParameterValue"] == postgres_version and not parameters[0].get("UsePreviousValue")
-            and not parameters[0].get("ResolvedValue"), "Unexpected foundation parameter")
+    expected = {"PostgresMinorVersion": postgres_version}
+    if any(row["ParameterKey"] == "HybridPostgresVersion" for row in parameters):
+        expected["HybridPostgresVersion"] = "disabled"
+    require(len(parameters) == len(expected)
+            and {row["ParameterKey"]: row["ParameterValue"] for row in parameters} == expected
+            and all(not row.get("UsePreviousValue") and not row.get("ResolvedValue") for row in parameters),
+            "Unexpected foundation parameter")
     resources = {}
     for change in plan["Changes"]:
         resource = change["ResourceChange"]
@@ -75,15 +91,7 @@ def verify_foundation_change_set(stack_arn, change_set_arn, template_sha256, pos
     body = aws("cloudformation", "get-template", *scope, "--template-stage", "Original")["TemplateBody"]
     require(isinstance(body, str) and sha256(body.encode("utf-8")).hexdigest() == template_sha256,
             "AWS original template does not match the approved bytes")
-    choices = aws("rds", "describe-orderable-db-instance-options", "--engine", "postgres", "--engine-version", postgres_version,
-                  "--db-instance-class", "db.t4g.medium", "--vpc")["OrderableDBInstanceOptions"]
-    require(any(option["Engine"] == "postgres" and option["EngineVersion"] == postgres_version
-                and option["DBInstanceClass"] == "db.t4g.medium" and option["StorageType"] == "gp3"
-                and all(option[field] is True for field in ("Vpc", "MultiAZCapable", "SupportsStorageEncryption",
-                                                            "SupportsIAMDatabaseAuthentication"))
-                and option["MinStorageSize"] <= 20 <= option["MaxStorageSize"]
-                and len({az["Name"] for az in option["AvailabilityZones"]}) >= 2 for option in choices),
-            "Exact PostgreSQL minor version is not orderable with the reviewed RDS requirements")
+    require_orderable_ledger_engine(aws, postgres_version)
     return {"status": "PRIVATE_BASE_LEDGER_CHANGE_SET_VERIFIED", "observedAt": datetime.now(timezone.utc).isoformat(),
             "account": ACCOUNT, "region": REGION, "stackArn": stack_arn, "changeSetArn": change_set_arn,
             "templateSha256": template_sha256, "postgresVersion": postgres_version, "resourceCount": len(resources),
@@ -104,9 +112,14 @@ def verify_foundation(stack_arn, aws=aws_read, *, hybrid_parameter_group=None):
             and stacks[0]["StackStatus"] in LIFECYCLE_COMPLETE, "Exact foundation stack is unavailable")
     rows = aws("cloudformation", "list-stack-resources", "--stack-name", stack_arn)["StackResourceSummaries"]
     resources = {item["LogicalResourceId"]: item for item in rows}
-    require(len(rows) == len(resources) and resources.keys() == RESOURCE_TYPES.keys()
+    expected_types = dict(RESOURCE_TYPES)
+    if hybrid_parameter_group and "DatabaseHybridParameters" in resources:
+        expected_types["DatabaseHybridParameters"] = "AWS::RDS::DBParameterGroup"
+        require(resources["DatabaseHybridParameters"]["PhysicalResourceId"] == hybrid_parameter_group,
+                "Hybrid TLS group differs from the production stack resource")
+    require(len(rows) == len(resources) and resources.keys() == expected_types.keys()
             and all(resources[name]["ResourceType"] == kind and resources[name]["ResourceStatus"] in LIFECYCLE_COMPLETE
-                    for name, kind in RESOURCE_TYPES.items()), "Foundation has unexpected or incomplete resources")
+                    for name, kind in expected_types.items()), "Foundation has unexpected or incomplete resources")
     ids = {name: item["PhysicalResourceId"] for name, item in resources.items()}
     require(ids["Database"] == DATABASE, "Database identity differs from the production foundation")
     vpc = ids["Network"]
@@ -202,6 +215,63 @@ def verify_foundation(stack_arn, aws=aws_read, *, hybrid_parameter_group=None):
         "ledgerSchemaVerified": False, "financialExecutionEnabled": False,
         **hybrid_policy,
     }
+
+
+def verify_hybrid_upgrade_change_set(stack_arn, change_set_arn, template_sha256, resource_id, aws=aws_read):
+    require(re.fullmatch(rf"{CF_PREFIX}:changeSet/[A-Za-z][A-Za-z0-9-]{{0,127}}/{UUID}", change_set_arn)
+            and re.fullmatch(r"[a-f0-9]{64}", template_sha256) and re.fullmatch(r"db-[A-Z0-9]{8,64}", resource_id),
+            "Expected exact upgrade review identifiers")
+    source = verify_foundation(stack_arn, aws)
+    require(source["databaseResourceId"] == resource_id and source["databaseEngineVersion"] == "17.12",
+            "Source database differs from the rehearsed PostgreSQL 17.12 instance")
+    db, = aws("rds", "describe-db-instances", "--db-instance-identifier", DATABASE)["DBInstances"]
+    require(db["DbiResourceId"] == resource_id and db["EngineVersion"] == "17.12"
+            and db["DBInstanceStatus"] == "available" and db["PendingModifiedValues"] == {},
+            "Source database changed or has pending instance modifications")
+    stack, = aws("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
+    current = {row["ParameterKey"]: row["ParameterValue"] for row in stack["Parameters"]}
+    previous_version = current["PostgresMinorVersion"]
+    require(stack["StackId"] == stack_arn and stack["StackStatus"] in LIFECYCLE_COMPLETE
+            and re.fullmatch(r"17\.[0-9]+", previous_version) and current.get("HybridPostgresVersion", "disabled") == "disabled",
+            "Source stack parameters differ from the expected PostgreSQL 17 foundation")
+    scope = ("--stack-name", stack_arn, "--change-set-name", change_set_arn)
+    plan = aws("cloudformation", "describe-change-set", *scope, "--no-paginate")
+    require(plan["StackId"] == stack_arn and plan["StackName"] == STACK and plan["ChangeSetId"] == change_set_arn
+            and plan["Status"] == "CREATE_COMPLETE" and plan["ExecutionStatus"] == "AVAILABLE"
+            and not any(plan.get(field) for field in ("NextToken", "IncludeNestedStacks", "ParentChangeSetId", "RootChangeSetId",
+                                                      "Capabilities", "NotificationARNs", "ImportExistingResources", "DeploymentMode")),
+            "Upgrade change set is incomplete, executed or outside the reviewed scope")
+    parameters = plan["Parameters"]
+    require(len(parameters) == 2 and all(not row.get("ResolvedValue") for row in parameters)
+            and {row["ParameterKey"]: row["ParameterValue"] for row in parameters}
+            == {"PostgresMinorVersion": previous_version, "HybridPostgresVersion": "18.7"},
+            "Upgrade parameters differ from the reviewed versions")
+    changes = plan["Changes"]
+    resources = {row["ResourceChange"]["LogicalResourceId"]: row["ResourceChange"] for row in changes}
+    require(len(changes) == 2 and all(row["Type"] == "Resource" for row in changes)
+            and set(resources) == {"Database", "DatabaseHybridParameters"},
+            "Upgrade must change only the database and add its hybrid TLS group")
+    database, group = resources["Database"], resources["DatabaseHybridParameters"]
+    require(database["Action"] == "Modify" and database["ResourceType"] == "AWS::RDS::DBInstance"
+            and database.get("PhysicalResourceId") == DATABASE and database.get("Replacement") == "False"
+            and group["Action"] == "Add" and group["ResourceType"] == "AWS::RDS::DBParameterGroup"
+            and not group.get("PhysicalResourceId") and group.get("Replacement") in (None, "False"),
+            "Change set would replace the ledger or differs from the reviewed resource scope")
+    body = aws("cloudformation", "get-template", *scope, "--template-stage", "Original")["TemplateBody"]
+    require(isinstance(body, str) and sha256(body.encode("utf-8")).hexdigest() == template_sha256,
+            "AWS original upgrade template does not match the reviewed bytes")
+    versions = aws("rds", "describe-db-engine-versions", "--engine", "postgres", "--engine-version",
+                   "17.12")["DBEngineVersions"]
+    require(len(versions) == 1 and versions[0]["EngineVersion"] == "17.12"
+            and any(row["EngineVersion"] == "18.7" and row["IsMajorVersionUpgrade"] is True
+                    for row in versions[0]["ValidUpgradeTarget"]),
+            "RDS did not confirm PostgreSQL 18.7 as an available major upgrade")
+    require_orderable_ledger_engine(aws, "18.7")
+    return {"status": "PRIVATE_BASE_LEDGER_HYBRID_UPGRADE_CHANGE_SET_VERIFIED",
+            "observedAt": datetime.now(timezone.utc).isoformat(), "account": ACCOUNT, "region": REGION,
+            "stackArn": stack_arn, "changeSetArn": change_set_arn, "templateSha256": template_sha256,
+            "databaseResourceId": resource_id, "sourceVersion": "17.12", "targetVersion": "18.7",
+            "databaseReplacement": False, "deploymentExecuted": False, "financialExecutionEnabled": False}
 
 
 def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read, *, hybrid_parameter_group=None):
@@ -408,6 +478,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--review-change-set", nargs=3, metavar=("ARN", "TEMPLATE_SHA256", "POSTGRES_MINOR"),
                        help="Verify an available, unexecuted foundation change set")
+    modes.add_argument("--review-hybrid-upgrade", nargs=3, metavar=("ARN", "TEMPLATE_SHA256", "DB_RESOURCE_ID"),
+                       help="Verify the unexecuted in-place PostgreSQL 18.7 change set")
     modes.add_argument("--prepare-restore", nargs=3, metavar=("CHECKPOINT_ARN", "RUN_ID", "NEW_TEMPLATE"),
                        help="Prepare an isolated restore template from an existing verified checkpoint")
     modes.add_argument("--verify-restore", nargs=4, metavar=("RESTORE_STACK_ARN", "CHECKPOINT_ARN", "RUN_ID", "TEMPLATE_SHA256"),
@@ -416,7 +488,7 @@ def main():
                        metavar=("RESTORE_RECEIPT", "RECEIPT_SHA256", "RESTORE_AUDIT", "AUDIT_SHA256"),
                        help="Read back completed teardown for the exact previously inspected restore")
     args = parser.parse_args()
-    if args.hybrid_parameter_group is not None and (args.review_change_set or args.verify_restore_teardown):
+    if args.hybrid_parameter_group is not None and (args.review_change_set or args.review_hybrid_upgrade or args.verify_restore_teardown):
         parser.error("--hybrid-parameter-group applies to foundation readback, restore preparation and restore verification")
     profile = {"hybrid_parameter_group": args.hybrid_parameter_group}
     try:
@@ -427,6 +499,8 @@ def main():
                 template.write(body)
         elif args.review_change_set:
             result = verify_foundation_change_set(args.stack_arn, *args.review_change_set)
+        elif args.review_hybrid_upgrade:
+            result = verify_hybrid_upgrade_change_set(args.stack_arn, *args.review_hybrid_upgrade)
         elif args.verify_restore:
             result = verify_foundation_restore(args.stack_arn, *args.verify_restore, **profile)
         elif args.verify_restore_teardown:

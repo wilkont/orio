@@ -5,7 +5,14 @@ Parameters:
     Type: String
     AllowedPattern: '17\.[0-9]+'
     Description: Exact PostgreSQL 17 minor version verified for the target RDS class and region.
+  HybridPostgresVersion:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, '18.7']
+    Description: Select the rehearsed PostgreSQL 18 version during a separately approved upgrade.
 Conditions:
+  UseHybridPostgres: !Equals [!Ref HybridPostgresVersion, '18.7']
+  DeployHybridPostgres: !And [!Condition Target, !Condition UseHybridPostgres]
   Target: !And
     - !Equals [!Ref 'AWS::AccountId', '720232346199']
     - !Equals [!Ref 'AWS::Region', us-east-1]
@@ -111,6 +118,16 @@ Resources:
       Family: postgres17
       Parameters:
         rds.force_ssl: '1'
+  DatabaseHybridParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Condition: DeployHybridPostgres
+    Properties:
+      Description: Require hybrid post-quantum TLS for the ORIO Base ledger
+      Family: postgres18
+      Parameters:
+        rds.force_ssl: '1'
+        ssl_min_protocol_version: TLSv1.3
+        ssl_groups: X25519MLKEM768
   Database:
     Type: AWS::RDS::DBInstance
     Condition: Target
@@ -120,7 +137,8 @@ Resources:
       DBInstanceIdentifier: orio-base-ledger-prod
       DBName: orio_base_ledger
       Engine: postgres
-      EngineVersion: !Ref PostgresMinorVersion
+      EngineVersion: !If [UseHybridPostgres, !Ref HybridPostgresVersion, !Ref PostgresMinorVersion]
+      AllowMajorVersionUpgrade: !If [UseHybridPostgres, true, !Ref 'AWS::NoValue']
       EngineLifecycleSupport: open-source-rds-extended-support-disabled
       DBInstanceClass: db.t4g.medium
       AllocatedStorage: '20'
@@ -136,11 +154,14 @@ Resources:
       MasterUsername: orio_base_admin
       AutoMinorVersionUpgrade: true
       DBSubnetGroupName: !Ref DatabaseSubnets
-      DBParameterGroupName: !Ref DatabaseParameters
+      DBParameterGroupName: !If [UseHybridPostgres, !Ref DatabaseHybridParameters, !Ref DatabaseParameters]
       VPCSecurityGroups: [!Ref DatabaseSecurity]
       Tags:
         - {Key: Purpose, Value: orio-base-ledger-production}
 Outputs:
+  HybridDatabaseParameterGroup:
+    Condition: DeployHybridPostgres
+    Value: !Ref DatabaseHybridParameters
   Vpc:
     Condition: Target
     Value: !Ref Network
