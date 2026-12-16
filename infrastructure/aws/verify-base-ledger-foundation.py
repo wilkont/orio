@@ -38,6 +38,8 @@ def aws_read(service, operation, *args):
         capture_output=True, check=True, timeout=35,
         env={**os.environ, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"},
     )
+    if (service, operation) == ("cloudformation", "get-stack-policy") and not result.stdout.strip():
+        return {}
     return json.loads(result.stdout)
 
 

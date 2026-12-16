@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from cfnlint.decode import decode
 
@@ -180,6 +181,12 @@ def inspect_teardown(body, audit, fixture, secret_error=b"(ResourceNotFoundExcep
 
 
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_empty_stack_policy_response_is_treated_as_no_policy(self):
+        with patch.object(FOUNDATION.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"")):
+            self.assertEqual(FOUNDATION.aws_read("cloudformation", "get-stack-policy"), {})
+            with self.assertRaises(ValueError):
+                FOUNDATION.aws_read("rds", "describe-db-instances")
+
     def test_hybrid_update_preserves_the_default_resource_and_matches_the_rehearsed_group(self):
         folder = Path(__file__).parent
         production, errors = decode(str(folder / "base-ledger-production-foundation.yaml"))
