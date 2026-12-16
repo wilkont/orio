@@ -48,6 +48,15 @@ try{
   (capture?host!==evidence.databaseHost:db.KmsKeyId!==evidence.encryptionKeyArn||db.BackupRetentionPeriod!==0||db.MultiAZ!==false))
   throw Error('Unexpected physical restore audit target');
 
+ const engineVersion=capture?evidence.databaseEngineVersion:evidence.postgresVersion;
+ const hybrid=evidence.databaseTlsProfile==='TLS1.3_X25519MLKEM768';
+ if(typeof engineVersion!=='string'||!new RegExp(hybrid?'^18[.][0-9]+$':'^17[.][0-9]+$').test(engineVersion)||
+  db.EngineVersion!==engineVersion||(!hybrid&&evidence.databaseTlsProfile!==undefined)||
+  (hybrid&&(typeof evidence.databaseParameterGroup!=='string'||
+   !/^[a-z][a-z0-9-]{0,254}(?![\s\S])/.test(evidence.databaseParameterGroup)||
+   db.DBParameterGroups?.length!==1||db.DBParameterGroups[0]?.DBParameterGroupName!==evidence.databaseParameterGroup||
+   db.DBParameterGroups[0]?.ParameterApplyStatus!=='in-sync')))
+  throw Error('Unexpected restore audit engine or TLS profile');
  const credential=requireBaseLedgerManagedCredential(db.MasterUserSecret,baseline?.sourceCredentialArnSha256);
  const response=aws('secretsmanager','get-secret-value','--secret-id',credential.arn,'--version-stage','AWSCURRENT');
  if(response.ARN!==credential.arn||!Array.isArray(response.VersionStages)||!response.VersionStages.includes('AWSCURRENT'))
@@ -56,7 +65,8 @@ try{
  if(secret?.username!=='orio_base_admin'||typeof secret.password!=='string'||!secret.password)
   throw Error('Unexpected managed administrator identity');
  pool=new Pool({host,port:5432,user:'orio_base_admin',password:secret.password,database:'orio_base_ledger',max:1,connectionTimeoutMillis:5000,
-  query_timeout:60000,ssl:{ca:ca.toString('utf8'),rejectUnauthorized:true},options:'-c default_transaction_read_only=on'});
+  query_timeout:60000,ssl:{ca:ca.toString('utf8'),rejectUnauthorized:true,
+   ...(hybrid?{minVersion:'TLSv1.3' as const,ecdhCurve:'X25519MLKEM768'}:{})},options:'-c default_transaction_read_only=on'});
  const client=await pool.connect();
  let snapshot;
  try{
@@ -65,8 +75,10 @@ try{
   await client.query("SET LOCAL statement_timeout='55000ms'");
   await client.query("SET LOCAL lock_timeout='2000ms'");
   const session=(await client.query(`SELECT current_database() AS db,session_user AS role,current_user AS active_role,
-   COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls`)).rows[0];
-  if(session?.db!=='orio_base_ledger'||session.role!=='orio_base_admin'||session.active_role!==session.role||session.tls!==true)
+   COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()),false) AS tls,
+   (SELECT version FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()) AS tls_version`)).rows[0];
+  if(session?.db!=='orio_base_ledger'||session.role!=='orio_base_admin'||session.active_role!==session.role||session.tls!==true||
+   (hybrid&&session.tls_version!=='TLSv1.3'))
    throw Error('Unexpected restore audit SQL session');
   snapshot=await observeBaseLedgerRestoreSnapshot(client,baseline?.snapshot);
  }finally{
@@ -76,6 +88,7 @@ try{
  const report={status,sourceResourceId,checkpointArn:checkpointArg,metadataSha256:metadataDigest,checkedAt:new Date().toISOString(),snapshot,
   sourceCredentialArnSha256:baseline?.sourceCredentialArnSha256??credential.arnSha256,
   ...(baseline?{cloneResourceId:expectedResourceId,baselineSha256:baselineDigest,cloneManagedSecretArn:credential.arn}:{}),
+  ...(hybrid?{databaseTlsProfile:evidence.databaseTlsProfile}:{}),
   financialExecutionEnabled:false};
  await writeFile(output,JSON.stringify(report,null,2)+'\n',{flag:'wx',mode:0o600});
  console.log(JSON.stringify({status,financialExecutionEnabled:false}));

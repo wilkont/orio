@@ -178,6 +178,46 @@ def inspect_teardown(body, audit, fixture, secret_error=b"(ResourceNotFoundExcep
 
 
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_hybrid_foundation_and_restore_template_bind_exact_group(self):
+        group = "orio-base-ledger-hybrid"
+        fixture = restore_fixture()
+        db = fixture[("rds", "describe-db-instances")]["DBInstances"][0]
+        db["EngineVersion"] = "18.7"
+        db["DBParameterGroups"][0]["DBParameterGroupName"] = group
+        fixture[("rds", "describe-db-snapshots")]["DBSnapshots"][0]["EngineVersion"] = "18.7"
+        fixture[("rds", "describe-db-parameter-groups", "--db-parameter-group-name", group)] = {
+            "DBParameterGroups": [{"DBParameterGroupName": group, "DBParameterGroupFamily": "postgres18",
+                                   "DBParameterGroupArn": f"arn:aws:rds:us-east-1:{ACCOUNT}:pg:{group}"}]}
+        parameters = fixture.pop(("rds", "describe-db-parameters"))
+        fixture[("rds", "describe-db-parameters", "--db-parameter-group-name", group)] = parameters
+        parameters["Parameters"] += [
+            dict(ParameterName="ssl_min_protocol_version", ParameterValue="TLSv1.3", Source="user"),
+            dict(ParameterName="ssl_groups", ParameterValue="X25519MLKEM768", Source="user")]
+
+        def readback(service, operation, *args):
+            key = (service, operation, *args)
+            return fixture[key] if key in fixture else fixture[(service, operation)]
+
+        with self.assertRaises(ValueError):
+            FOUNDATION.verify_foundation(STACK, readback)
+        observe = lambda: FOUNDATION.verify_foundation(STACK, readback, hybrid_parameter_group=group)
+        self.assertEqual(observe()["databaseTlsProfile"], "TLS1.3_X25519MLKEM768")
+        body, receipt = FOUNDATION.prepare_foundation_restore(STACK, SNAPSHOT, RUN_ID, readback,
+                                                               hybrid_parameter_group=group)
+        self.assertEqual(receipt["databaseTlsProfile"], "TLS1.3_X25519MLKEM768")
+        self.assertEqual(json.loads(body)["Resources"]["RestoreDatabase"]["Properties"]["DBParameterGroupName"], group)
+        for setting, key, bad in (
+                (db["DBParameterGroups"][0], "ParameterApplyStatus", "pending-reboot"),
+                (db["DBParameterGroups"][0], "DBParameterGroupName", "another-group"),
+                (parameters["Parameters"][1], "ParameterValue", "TLSv1.2"),
+                (parameters["Parameters"][2], "ParameterValue", "X25519MLKEM768:X25519"),
+                (parameters["Parameters"][2], "Source", "system")):
+            with self.subTest(key=key, bad=bad):
+                original = setting[key]
+                setting[key] = bad
+                with self.assertRaises(ValueError):
+                    observe()
+                setting[key] = original
     def test_teardown_checks_stack_and_physical_absence_and_source_availability(self):
         body, audit, fixture = restore_teardown_fixture()
         report = inspect_teardown(body, audit, fixture)
