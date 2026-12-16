@@ -73,6 +73,7 @@ const inputs = [
   'infrastructure/aws/verify_base_wallet_gas_paused_deployment.py',
   'infrastructure/aws/verify-base-ledger-artifact-transfer.py',
   'infrastructure/aws/base-ledger-production-foundation.yaml',
+  'infrastructure/aws/base-ledger-production-stack-policy.json',
   'infrastructure/aws/base-ledger-post-quantum-parameters.yaml',
   'infrastructure/aws/base-ledger-recovery-api.yaml',
   'infrastructure/aws/base-ledger-install-worker.json',

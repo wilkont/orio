@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
+from unittest.mock import patch
+
+from cfnlint.decode import decode
 
 
 SPEC = importlib.util.spec_from_file_location("foundation", Path(__file__).with_name("verify-base-ledger-foundation.py"))
@@ -178,6 +181,103 @@ def inspect_teardown(body, audit, fixture, secret_error=b"(ResourceNotFoundExcep
 
 
 class BaseLedgerFoundationTest(unittest.TestCase):
+    def test_empty_stack_policy_response_is_treated_as_no_policy(self):
+        with patch.object(FOUNDATION.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"")):
+            self.assertEqual(FOUNDATION.aws_read("cloudformation", "get-stack-policy"), {})
+            with self.assertRaises(ValueError):
+                FOUNDATION.aws_read("rds", "describe-db-instances")
+
+    def test_hybrid_update_preserves_the_default_resource_and_matches_the_rehearsed_group(self):
+        folder = Path(__file__).parent
+        production, errors = decode(str(folder / "base-ledger-production-foundation.yaml"))
+        self.assertFalse(errors)
+        rehearsal, errors = decode(str(folder / "base-ledger-post-quantum-parameters.yaml"))
+        self.assertFalse(errors)
+        self.assertEqual(production["Parameters"]["HybridPostgresVersion"]["Default"], "disabled")
+        self.assertEqual(production["Parameters"]["HybridPostgresVersion"]["AllowedValues"], ["disabled", "18.7"])
+        resources = production["Resources"]
+        self.assertEqual(resources["DatabaseParameters"]["Properties"]["Family"], "postgres17")
+        hybrid = resources["DatabaseHybridParameters"]
+        self.assertEqual(hybrid["Condition"], "DeployHybridPostgres")
+        self.assertEqual(hybrid["Properties"]["Family"], "postgres18")
+        rehearsal_group, = rehearsal["Resources"].values()
+        self.assertEqual(hybrid["Properties"]["Parameters"], rehearsal_group["Properties"]["Parameters"])
+        database = resources["Database"]
+        self.assertEqual(database["UpdateReplacePolicy"], "Retain")
+        self.assertEqual(database["Properties"]["DBInstanceIdentifier"], DATABASE)
+        self.assertEqual(database["Properties"]["DBParameterGroupName"],
+                         {"Fn::If": ["UseHybridPostgres", {"Ref": "DatabaseHybridParameters"},
+                                      {"Ref": "DatabaseParameters"}]})
+        self.assertEqual(database["Properties"]["AllowMajorVersionUpgrade"],
+                         {"Fn::If": ["UseHybridPostgres", True, {"Ref": "AWS::NoValue"}]})
+
+    def test_hybrid_upgrade_review_rejects_replacement_drift_and_pending_changes(self):
+        fixture = aws_fixture()
+        db = fixture[("rds", "describe-db-instances")]["DBInstances"][0]
+        db.update(EngineVersion="17.12", PendingModifiedValues={})
+        stack = fixture[("cloudformation", "describe-stacks")]["Stacks"][0]
+        stack["Parameters"] = [{"ParameterKey": "PostgresMinorVersion", "ParameterValue": "17.5"}]
+        plan = {"StackId": STACK, "StackName": FOUNDATION.STACK, "ChangeSetId": CHANGE_SET,
+                "Status": "CREATE_COMPLETE", "ExecutionStatus": "AVAILABLE",
+                "Parameters": [*stack["Parameters"], {"ParameterKey": "HybridPostgresVersion", "ParameterValue": "18.7"}],
+                "Changes": [
+                    {"Type": "Resource", "ResourceChange": {"LogicalResourceId": "Database", "Action": "Modify",
+                                                           "ResourceType": "AWS::RDS::DBInstance",
+                                                           "PhysicalResourceId": DATABASE, "Replacement": "False"}},
+                    {"Type": "Resource", "ResourceChange": {"LogicalResourceId": "DatabaseHybridParameters",
+                                                           "Action": "Add", "ResourceType": "AWS::RDS::DBParameterGroup"}},
+                ]}
+        fixture[("cloudformation", "describe-change-set")] = plan
+        fixture[("cloudformation", "get-template")] = {"TemplateBody": TEMPLATE.decode()}
+        fixture[("rds", "describe-db-engine-versions")] = {"DBEngineVersions": [
+            {"EngineVersion": "17.12", "ValidUpgradeTarget": [{"EngineVersion": "18.7", "IsMajorVersionUpgrade": True}]}]}
+        orderable = preview_fixture()[("rds", "describe-orderable-db-instance-options")]
+        orderable["OrderableDBInstanceOptions"][0]["EngineVersion"] = "18.7"
+        fixture[("rds", "describe-orderable-db-instance-options")] = orderable
+
+        def verify():
+            return FOUNDATION.verify_hybrid_upgrade_change_set(STACK, CHANGE_SET, sha256(TEMPLATE).hexdigest(),
+                                                               "db-EXACT123", lambda s, o, *_: fixture[(s, o)])
+
+        report = verify()
+        self.assertFalse(report["databaseReplacement"])
+        self.assertFalse(report["deploymentExecuted"])
+        bad_cases = (
+            (plan["Changes"][0]["ResourceChange"], "Replacement", "Conditional"),
+            (plan["Changes"][1]["ResourceChange"], "Action", "Modify"),
+            (plan["Parameters"][1], "ParameterValue", "18.6"),
+            (db, "PendingModifiedValues", {"EngineVersion": "17.13"}),
+            (plan, "ExecutionStatus", "EXECUTE_COMPLETE"),
+        )
+        for target, key, bad in bad_cases:
+            with self.subTest(key=key, bad=bad):
+                prior = target[key]
+                target[key] = bad
+                with self.assertRaises(ValueError):
+                    verify()
+                target[key] = prior
+
+        change = plan["Changes"][0]["ResourceChange"]
+        change["Replacement"] = "Conditional"
+        change["Details"] = [{"Target": {"Name": name, "Attribute": "Properties", "RequiresRecreation": mode}}
+                             for name, mode in (("EngineVersion", "Never"), ("AllowMajorVersionUpgrade", "Never"),
+                                                ("DBParameterGroupName", "Conditionally"))]
+        policy_key = ("cloudformation", "get-stack-policy")
+        fixture[policy_key] = {}
+        with self.assertRaisesRegex(ValueError, "requires a live stack policy"):
+            verify()
+        policy = json.loads(Path(__file__).with_name("base-ledger-production-stack-policy.json").read_bytes())
+        policy["Statement"][0]["Action"].remove("Update:Delete")
+        fixture[policy_key] = {"StackPolicyBody": json.dumps(policy)}
+        with self.assertRaisesRegex(ValueError, "requires a live stack policy"):
+            verify()
+        policy["Statement"][0]["Action"].append("Update:Delete")
+        fixture[policy_key] = {"StackPolicyBody": json.dumps(policy)}
+        self.assertTrue(verify()["replacementBlockedByStackPolicy"])
+        change["Details"][0]["Target"]["RequiresRecreation"] = "Always"
+        with self.assertRaisesRegex(ValueError, "parameter group switch"):
+            verify()
+
     def test_hybrid_foundation_and_restore_template_bind_exact_group(self):
         group = "orio-base-ledger-hybrid"
         fixture = restore_fixture()
