@@ -14,9 +14,10 @@ const hostedGasCloser=process.argv[3]==='--base-gas-hosted-close';
 const walletGasCloser=process.argv[3]==='--base-wallet-gas-hosted-close';
 const ledgerInstaller=process.argv[3]==='--base-ledger-install';
 const ledgerWriter=process.argv[3]==='--base-ledger-writer';
-if(process.argv.length>4||(process.argv[3]&&!importer&&!gasCloser&&!hostedGasCloser&&!walletGasCloser&&!ledgerInstaller&&!ledgerWriter))
+const hybridIamCanary=process.argv[3]==='--base-ledger-hybrid-iam-canary';
+if(process.argv.length>4||(process.argv[3]&&!importer&&!gasCloser&&!hostedGasCloser&&!walletGasCloser&&!ledgerInstaller&&!ledgerWriter&&!hybridIamCanary))
  throw new Error('Invalid package selection');
-const entry=walletGasCloser?'base-wallet-gas-hosted-close-lambda-entry':hostedGasCloser?'base-gas-hosted-close-lambda-entry':
+const entry=hybridIamCanary?'base-ledger-hybrid-iam-canary-lambda-entry':walletGasCloser?'base-wallet-gas-hosted-close-lambda-entry':hostedGasCloser?'base-gas-hosted-close-lambda-entry':
  ledgerWriter?'base-ledger-writer-lambda-entry':ledgerInstaller?'base-ledger-install-lambda-entry':
  gasCloser?'base-gas-close-lambda-entry':importer?'autonomous-import-lambda-entry':'valuation-journal-lambda-entry';
 const build=await mkdtemp(join(tmpdir(),'orio-valuation-journal-build-'));
@@ -38,7 +39,10 @@ try{
  execFileSync(process.execPath,[npmCli,'ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/','--userconfig='+userConfig,'--globalconfig='+globalConfig],{cwd:stage,stdio:'inherit'});
  // Import the actual compiled entry with pinned CA and production-only modules.
  // Rejected routes cannot reach token generation, AWS or the database.
- const env=hostedGasCloser||walletGasCloser?{
+ const env=hybridIamCanary?{
+  AWS_REGION:'us-east-1',AWS_LAMBDA_FUNCTION_NAME:'orio-base-ledger-pq-iam-1234abcd',AWS_LAMBDA_FUNCTION_VERSION:'1',
+  ORIO_DATABASE_HOST:'orio-base-ledger-pq-iam-1234abcd.abc123.us-east-1.rds.amazonaws.com',
+ }:hostedGasCloser||walletGasCloser?{
   AWS_REGION:'us-east-1',AWS_LAMBDA_FUNCTION_NAME:walletGasCloser?'orio-base-wallet-gas-close-prod':'orio-base-gas-close-prod',
   AWS_LAMBDA_FUNCTION_VERSION:'1',ORIO_GAS_CLOSE_MODE:walletGasCloser?'BASE_WALLET_GAS_CLOSURE_BOUND':'BASE_GAS_CLOSURE_BOUND',
   ORIO_DATABASE_HOST:'orio-base-ledger-prod.abc123.us-east-1.rds.amazonaws.com',
@@ -83,9 +87,9 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
                    'newlineNormalizedContentSha256': normalized.hexdigest()}))
 `;
  const contents=JSON.parse(execFileSync(process.platform==='win32'?'python':'python3',['-c',inspect,output],{encoding:'utf8'}));
- const receipt={kind:walletGasCloser?'ORIO_BASE_WALLET_GAS_HOSTED_CLOSE_LAMBDA_BUILD':hostedGasCloser?'ORIO_BASE_GAS_HOSTED_CLOSE_LAMBDA_BUILD':ledgerWriter?'ORIO_BASE_LEDGER_WRITER_LAMBDA_BUILD':ledgerInstaller?'ORIO_BASE_LEDGER_INSTALL_LAMBDA_BUILD':gasCloser?'ORIO_BASE_GAS_CLOSE_LAMBDA_BUILD':importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',
+ const receipt={kind:hybridIamCanary?'ORIO_BASE_LEDGER_HYBRID_IAM_CANARY_BUILD':walletGasCloser?'ORIO_BASE_WALLET_GAS_HOSTED_CLOSE_LAMBDA_BUILD':hostedGasCloser?'ORIO_BASE_GAS_HOSTED_CLOSE_LAMBDA_BUILD':ledgerWriter?'ORIO_BASE_LEDGER_WRITER_LAMBDA_BUILD':ledgerInstaller?'ORIO_BASE_LEDGER_INSTALL_LAMBDA_BUILD':gasCloser?'ORIO_BASE_GAS_CLOSE_LAMBDA_BUILD':importer?'ORIO_AUTONOMOUS_IMPORT_LAMBDA_BUILD':'ORIO_VALUATION_JOURNAL_LAMBDA_BUILD',
   sha256:sha(bytes),codeSha256Base64:createHash('sha256').update(bytes).digest('base64'),bytes:bytes.length,...contents,handler:'src/'+entry+'.handler',
-  runtime:'nodejs24.x',databaseAuthority:walletGasCloser?'ONE_BOUND_HOSTED_WALLET_GAS_CLOSE_FUNCTION':hostedGasCloser?'ONE_BOUND_HOSTED_GAS_CLOSE_FUNCTION':ledgerWriter?'ONE_BOUND_BASE_SETTLEMENT_DEPLOYMENT':ledgerInstaller?'ONE_BOUND_LEDGER_INSTALL_FUNCTION':gasCloser?'ONE_BOUND_QUALIFICATION_FUNCTION':importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',
+  runtime:'nodejs24.x',databaseAuthority:hybridIamCanary?'ONE_ISOLATED_READ_ONLY_IAM_ROLE':walletGasCloser?'ONE_BOUND_HOSTED_WALLET_GAS_CLOSE_FUNCTION':hostedGasCloser?'ONE_BOUND_HOSTED_GAS_CLOSE_FUNCTION':ledgerWriter?'ONE_BOUND_BASE_SETTLEMENT_DEPLOYMENT':ledgerInstaller?'ONE_BOUND_LEDGER_INSTALL_FUNCTION':gasCloser?'ONE_BOUND_QUALIFICATION_FUNCTION':importer?'BOUND_QUALIFICATION_DEPLOYMENT':'THREE_AUTHORITY_SCOPED_FUNCTIONS_ONLY',
   financialExecutionEnabled:false,lockSha256:sha(await readFile(join(stage,'package-lock.json')))};
  await writeFile(output+'.json',JSON.stringify(receipt,null,2)+'\n');console.log(JSON.stringify(receipt));
 }finally{await rm(build,{recursive:true,force:true});}

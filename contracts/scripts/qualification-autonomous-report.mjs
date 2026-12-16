@@ -75,6 +75,7 @@ const inputs = [
   'infrastructure/aws/base-ledger-production-foundation.yaml',
   'infrastructure/aws/base-ledger-production-stack-policy.json',
   'infrastructure/aws/base-ledger-post-quantum-parameters.yaml',
+  'infrastructure/aws/base-ledger-hybrid-iam-canary.yaml',
   'infrastructure/aws/base-ledger-recovery-api.yaml',
   'infrastructure/aws/base-ledger-install-worker.json',
   'infrastructure/aws/base-ledger-writer.json',

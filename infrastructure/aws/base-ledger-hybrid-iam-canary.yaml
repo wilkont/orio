@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Paused read-only hybrid TLS and IAM connection probe for one temporary ORIO RDS restore.
+Parameters:
+  RunId:
+    Type: String
+    AllowedPattern: '[a-f0-9]{8}'
+  CloneResourceId:
+    Type: String
+    AllowedPattern: 'db-[A-Z0-9]{8,64}'
+  CloneHost:
+    Type: String
+    AllowedPattern: 'orio-base-ledger-pq-iam-[a-f0-9]{8}\.[a-z0-9]+\.us-east-1\.rds\.amazonaws\.com'
+  CloneVpc:
+    Type: AWS::EC2::VPC::Id
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet::Id
+  CloneSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  CodeKey:
+    Type: String
+    AllowedPattern: 'base-ledger-hybrid-iam-canary/[a-f0-9]{64}\.zip'
+  CodeVersion:
+    Type: String
+    MinLength: 1
+  CodeSha256:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9+/]{43}='
+Rules:
+  RejectProductionDatabase:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CloneResourceId, db-55IAG52KASAQVBJG27S3NAKUZM]]
+        AssertDescription: The production ledger is outside this canary scope.
+Conditions:
+  Target: !And
+    - !Equals [!Ref 'AWS::AccountId', '720232346199']
+    - !Equals [!Ref 'AWS::Region', us-east-1]
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Condition: Target
+    Properties:
+      LogGroupName: !Sub /aws/lambda/orio-base-ledger-pq-iam-${RunId}
+      RetentionInDays: 1
+  ProbeNetwork:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Target
+    Properties:
+      GroupDescription: Egress to the exact disposable database group on PostgreSQL only
+      VpcId: !Ref CloneVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          DestinationSecurityGroupId: !Ref CloneSecurityGroup
+  ProbeRole:
+    Type: AWS::IAM::Role
+    Condition: Target
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadOneIsolatedIamSession
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: rds-db:connect
+                Resource: !Sub arn:aws:rds-db:us-east-1:720232346199:dbuser:${CloneResourceId}/orio_base_pq_iam_probe
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:us-east-1:720232346199:log-group:/aws/lambda/orio-base-ledger-pq-iam-${RunId}:log-stream:*
+              - Effect: Allow
+                Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
+                Resource: '*'
+              - Effect: Deny
+                Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
+                Resource: '*'
+                Condition:
+                  ArnEquals:
+                    lambda:SourceFunctionArn: !Sub arn:aws:lambda:us-east-1:720232346199:function:orio-base-ledger-pq-iam-${RunId}
+              - Effect: Deny
+                Action: ['secretsmanager:*', 'kms:Sign', 'rds:*', 'rds-data:*', 'lambda:InvokeFunction', 'sts:AssumeRole', 'iam:*']
+                Resource: '*'
+  Probe:
+    Type: AWS::Lambda::Function
+    Condition: Target
+    DependsOn: Logs
+    Properties:
+      FunctionName: !Sub orio-base-ledger-pq-iam-${RunId}
+      Role: !GetAtt ProbeRole.Arn
+      Runtime: nodejs24.x
+      Handler: src/base-ledger-hybrid-iam-canary-lambda-entry.handler
+      MemorySize: 256
+      Timeout: 15
+      ReservedConcurrentExecutions: 0
+      Code:
+        S3Bucket: orio-base-ledger-artifacts-720232346199-useast1
+        S3Key: !Ref CodeKey
+        S3ObjectVersion: !Ref CodeVersion
+      Environment:
+        Variables:
+          ORIO_DATABASE_HOST: !Ref CloneHost
+      VpcConfig:
+        SubnetIds: [!Ref PrivateSubnet]
+        SecurityGroupIds: [!Ref ProbeNetwork]
+  Version:
+    Type: AWS::Lambda::Version
+    Condition: Target
+    Properties:
+      FunctionName: !Ref Probe
+      CodeSha256: !Ref CodeSha256
+Outputs:
+  ProbeSecurityGroup:
+    Condition: Target
+    Value: !Ref ProbeNetwork
+  ProbeVersionArn:
+    Condition: Target
+    Value: !Ref Version
