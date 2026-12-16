@@ -250,6 +250,27 @@ class BaseLedgerFoundationTest(unittest.TestCase):
                     verify()
                 target[key] = prior
 
+        change = plan["Changes"][0]["ResourceChange"]
+        change["Replacement"] = "Conditional"
+        change["Details"] = [{"Target": {"Name": name, "Attribute": "Properties", "RequiresRecreation": mode}}
+                             for name, mode in (("EngineVersion", "Never"), ("AllowMajorVersionUpgrade", "Never"),
+                                                ("DBParameterGroupName", "Conditionally"))]
+        policy_key = ("cloudformation", "get-stack-policy")
+        fixture[policy_key] = {}
+        with self.assertRaisesRegex(ValueError, "requires a live stack policy"):
+            verify()
+        policy = json.loads(Path(__file__).with_name("base-ledger-production-stack-policy.json").read_bytes())
+        policy["Statement"][0]["Action"].remove("Update:Delete")
+        fixture[policy_key] = {"StackPolicyBody": json.dumps(policy)}
+        with self.assertRaisesRegex(ValueError, "requires a live stack policy"):
+            verify()
+        policy["Statement"][0]["Action"].append("Update:Delete")
+        fixture[policy_key] = {"StackPolicyBody": json.dumps(policy)}
+        self.assertTrue(verify()["replacementBlockedByStackPolicy"])
+        change["Details"][0]["Target"]["RequiresRecreation"] = "Always"
+        with self.assertRaisesRegex(ValueError, "parameter group switch"):
+            verify()
+
     def test_hybrid_foundation_and_restore_template_bind_exact_group(self):
         group = "orio-base-ledger-hybrid"
         fixture = restore_fixture()

@@ -253,10 +253,34 @@ def verify_hybrid_upgrade_change_set(stack_arn, change_set_arn, template_sha256,
             "Upgrade must change only the database and add its hybrid TLS group")
     database, group = resources["Database"], resources["DatabaseHybridParameters"]
     require(database["Action"] == "Modify" and database["ResourceType"] == "AWS::RDS::DBInstance"
-            and database.get("PhysicalResourceId") == DATABASE and database.get("Replacement") == "False"
+            and database.get("PhysicalResourceId") == DATABASE and database.get("Replacement") in {"False", "Conditional"}
             and group["Action"] == "Add" and group["ResourceType"] == "AWS::RDS::DBParameterGroup"
             and not group.get("PhysicalResourceId") and group.get("Replacement") in (None, "False"),
             "Change set would replace the ledger or differs from the reviewed resource scope")
+    if database["Replacement"] == "Conditional":
+        details = [row["Target"] for row in database.get("Details", [])]
+        expected = {"EngineVersion": "Never", "AllowMajorVersionUpgrade": "Never",
+                    "DBParameterGroupName": "Conditionally"}
+        require({row.get("Name") for row in details} == expected.keys()
+                and all(row.get("Attribute") == "Properties" and row.get("RequiresRecreation") == expected[row["Name"]]
+                        for row in details),
+                "Conditional replacement must originate solely from the reviewed parameter group switch")
+        policy_body = aws("cloudformation", "get-stack-policy", "--stack-name", stack_arn).get("StackPolicyBody")
+        denied = set()
+        if policy_body:
+            for statement in json.loads(policy_body)["Statement"]:
+                if (statement.get("Effect") != "Deny" or statement.get("Principal") != "*"
+                        or any(key in statement for key in ("Condition", "NotAction", "NotResource"))):
+                    continue
+                scope_set, action_set = statement.get("Resource"), statement.get("Action")
+                if isinstance(scope_set, str):
+                    scope_set = [scope_set]
+                if isinstance(action_set, str):
+                    action_set = [action_set]
+                if scope_set and action_set and {"LogicalResourceId/Database", "*"}.intersection(scope_set):
+                    denied.update(action_set)
+        require("Update:*" in denied or {"Update:Replace", "Update:Delete"}.issubset(denied),
+                "Conditional replacement requires a live stack policy denying replacement and removal of Database")
     body = aws("cloudformation", "get-template", *scope, "--template-stage", "Original")["TemplateBody"]
     require(isinstance(body, str) and sha256(body.encode("utf-8")).hexdigest() == template_sha256,
             "AWS original upgrade template does not match the reviewed bytes")
@@ -271,7 +295,9 @@ def verify_hybrid_upgrade_change_set(stack_arn, change_set_arn, template_sha256,
             "observedAt": datetime.now(timezone.utc).isoformat(), "account": ACCOUNT, "region": REGION,
             "stackArn": stack_arn, "changeSetArn": change_set_arn, "templateSha256": template_sha256,
             "databaseResourceId": resource_id, "sourceVersion": "17.12", "targetVersion": "18.7",
-            "databaseReplacement": False, "deploymentExecuted": False, "financialExecutionEnabled": False}
+            "databaseReplacement": False, "replacementPreview": database["Replacement"],
+            "replacementBlockedByStackPolicy": database["Replacement"] == "Conditional",
+            "deploymentExecuted": False, "financialExecutionEnabled": False}
 
 
 def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read, *, hybrid_parameter_group=None):
