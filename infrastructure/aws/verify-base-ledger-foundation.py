@@ -90,7 +90,11 @@ def verify_foundation_change_set(stack_arn, change_set_arn, template_sha256, pos
             "deploymentExecuted": False, "financialExecutionEnabled": False}
 
 
-def verify_foundation(stack_arn, aws=aws_read):
+def verify_foundation(stack_arn, aws=aws_read, *, hybrid_parameter_group=None):
+    if hybrid_parameter_group is not None:
+        require(re.fullmatch(r"[a-z][a-z0-9-]{0,254}", hybrid_parameter_group)
+                and not hybrid_parameter_group.endswith("-") and "--" not in hybrid_parameter_group,
+                "Expected an exact PostgreSQL 18 parameter group name")
     require(re.fullmatch(rf"arn:aws:cloudformation:{REGION}:{ACCOUNT}:stack/{STACK}/[0-9a-f-]{{36}}", stack_arn),
             "Expected the exact production ledger foundation stack ARN")
     require(aws("sts", "get-caller-identity")["Account"] == ACCOUNT, "Unexpected AWS account")
@@ -148,10 +152,12 @@ def verify_foundation(stack_arn, aws=aws_read):
     require(len(databases) == 1, "Expected one production ledger instance")
     db = databases[0]
     endpoint, group = db["Endpoint"], db["DBSubnetGroup"]
+    parameter_group = hybrid_parameter_group or ids["DatabaseParameters"]
+    major = 18 if hybrid_parameter_group else 17
     require(db["DBInstanceArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:db:{DATABASE}"
             and re.fullmatch(r"db-[A-Z0-9]{8,64}", db["DbiResourceId"])
             and db["DBName"] == "orio_base_ledger" and db["DBInstanceStatus"] == "available"
-            and db["Engine"] == "postgres" and re.fullmatch(r"17\.[0-9]+", db["EngineVersion"])
+            and db["Engine"] == "postgres" and re.fullmatch(rf"{major}\.[0-9]+", db["EngineVersion"])
             and db["DBInstanceClass"] == "db.t4g.medium" and db["StorageType"] == "gp3" and db["AllocatedStorage"] == 20
             and db["PubliclyAccessible"] is False and db["StorageEncrypted"] is True and db["MultiAZ"] is True
             and db["BackupRetentionPeriod"] == 14 and db["IAMDatabaseAuthenticationEnabled"] is True
@@ -160,18 +166,32 @@ def verify_foundation(stack_arn, aws=aws_read):
             and endpoint["Port"] == 5432 and group["VpcId"] == vpc and group["DBSubnetGroupName"] == ids["DatabaseSubnets"]
             and len(group["Subnets"]) == 2 and {s["SubnetIdentifier"] for s in group["Subnets"]} == data_subnets
             and db["VpcSecurityGroups"] == [{"VpcSecurityGroupId": ids["DatabaseSecurity"], "Status": "active"}]
-            and db["DBParameterGroups"] == [{"DBParameterGroupName": ids["DatabaseParameters"], "ParameterApplyStatus": "in-sync"}],
+            and db["DBParameterGroups"] == [{"DBParameterGroupName": parameter_group, "ParameterApplyStatus": "in-sync"}],
             "Database identity, privacy, backup or admission settings differ")
-    params = aws("rds", "describe-db-parameters", "--db-parameter-group-name", ids["DatabaseParameters"])["Parameters"]
+    if hybrid_parameter_group:
+        groups = aws("rds", "describe-db-parameter-groups", "--db-parameter-group-name",
+                     parameter_group)["DBParameterGroups"]
+        require(len(groups) == 1 and groups[0]["DBParameterGroupName"] == parameter_group
+                and groups[0]["DBParameterGroupFamily"] == "postgres18"
+                and groups[0]["DBParameterGroupArn"] == f"arn:aws:rds:{REGION}:{ACCOUNT}:pg:{parameter_group}",
+                "PostgreSQL 18 parameter group identity did not verify")
+    params = aws("rds", "describe-db-parameters", "--db-parameter-group-name", parameter_group)["Parameters"]
     ssl = [p for p in params if p["ParameterName"] == "rds.force_ssl"]
     require(len(ssl) == 1 and ssl[0]["ParameterValue"] == "1" and ssl[0]["Source"] in {"system", "user"},
             "Effective PostgreSQL TLS enforcement was not verified")
+    hybrid_policy = {}
+    if hybrid_parameter_group:
+        for name, value in (("ssl_min_protocol_version", "TLSv1.3"), ("ssl_groups", "X25519MLKEM768")):
+            settings = [p for p in params if p["ParameterName"] == name]
+            require(len(settings) == 1 and settings[0]["ParameterValue"] == value and settings[0]["Source"] == "user",
+                    f"Effective PostgreSQL 18 hybrid TLS setting did not verify: {name}")
+        hybrid_policy = {"databaseTlsProfile": "TLS1.3_X25519MLKEM768"}
     return {
         "status": "PRIVATE_BASE_LEDGER_FOUNDATION_OBSERVED", "observedAt": datetime.now(timezone.utc).isoformat(),
         "stackArn": stack_arn, "account": ACCOUNT, "region": REGION, "databaseArn": db["DBInstanceArn"],
         "databaseHost": endpoint["Address"], "databaseResourceId": db["DbiResourceId"],
         "vpcId": vpc, "databaseGroupId": ids["DatabaseSecurity"],
-        "databaseSubnetGroup": ids["DatabaseSubnets"], "databaseParameterGroup": ids["DatabaseParameters"],
+        "databaseSubnetGroup": ids["DatabaseSubnets"], "databaseParameterGroup": parameter_group,
         "databaseDataSubnets": sorted(data_subnets),
         "databaseEngineVersion": db["EngineVersion"], "databaseEncryptionKeyArn": db.get("KmsKeyId"),
         "computeSubnets": [{"id": s["SubnetId"], "availabilityZoneId": s["AvailabilityZoneId"],
@@ -180,15 +200,16 @@ def verify_foundation(stack_arn, aws=aws_read):
         "closedIngress": True, "localRoutesOnly": True, "tlsRequired": True, "backupRetentionDays": 14,
         "latestRestorableTime": db.get("LatestRestorableTime"), "restoreTestPerformed": False,
         "ledgerSchemaVerified": False, "financialExecutionEnabled": False,
+        **hybrid_policy,
     }
 
 
-def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read):
+def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read, *, hybrid_parameter_group=None):
     require(re.fullmatch(r"[a-f0-9]{12}", run_id), "Expected a unique 12-character hexadecimal restore ID")
     snapshot_id = "orio-base-ledger-checkpoint-" + run_id
     require(snapshot_arn == f"arn:aws:rds:{REGION}:{ACCOUNT}:snapshot:{snapshot_id}",
             "Expected the exact same-account restore checkpoint ARN")
-    source = verify_foundation(stack_arn, aws)
+    source = verify_foundation(stack_arn, aws, hybrid_parameter_group=hybrid_parameter_group)
     snapshots = aws("rds", "describe-db-snapshots", "--db-snapshot-identifier", snapshot_id)["DBSnapshots"]
     require(len(snapshots) == 1, "Expected one available restore checkpoint")
     snapshot = snapshots[0]
@@ -238,16 +259,21 @@ def prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws=aws_read):
                "vpcId": source["vpcId"], "dataSubnets": source["databaseDataSubnets"],
                "templateSha256": sha256(body).hexdigest(), "deploymentExecuted": False,
                "restoreTestPerformed": False, "financialExecutionEnabled": False}
+    if hybrid_parameter_group:
+        receipt["databaseParameterGroup"] = source["databaseParameterGroup"]
+        receipt["databaseTlsProfile"] = source["databaseTlsProfile"]
     return body, receipt
 
 
-def verify_foundation_restore(stack_arn, restore_stack_arn, snapshot_arn, run_id, template_sha256, aws=aws_read):
+def verify_foundation_restore(stack_arn, restore_stack_arn, snapshot_arn, run_id, template_sha256, aws=aws_read,
+                              *, hybrid_parameter_group=None):
     require(re.fullmatch(r"[a-f0-9]{12}", run_id) and re.fullmatch(r"[a-f0-9]{64}", template_sha256),
             "Expected the exact reviewed restore run ID and template SHA-256")
     clone_id = "orio-base-ledger-restore-" + run_id
     require(re.fullmatch(rf"{CF_PREFIX}:stack/{clone_id}/{UUID}", restore_stack_arn),
             "Expected the exact disposable restore stack ARN")
-    body, expected = prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws)
+    body, expected = prepare_foundation_restore(stack_arn, snapshot_arn, run_id, aws,
+                                                hybrid_parameter_group=hybrid_parameter_group)
     require(expected["templateSha256"] == template_sha256, "Current source or checkpoint differs from the approved restore template")
     found = aws("cloudformation", "describe-stacks", "--stack-name", restore_stack_arn)["Stacks"]
     require(len(found) == 1 and found[0]["StackId"] == restore_stack_arn and found[0]["StackName"] == clone_id
@@ -377,6 +403,8 @@ def verify_foundation_restore_teardown(stack_arn, receipt_bytes, receipt_sha256,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stack_arn")
+    parser.add_argument("--hybrid-parameter-group", metavar="NAME",
+                        help="Require the exact attached PostgreSQL 18 hybrid TLS group for readback or restore")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--review-change-set", nargs=3, metavar=("ARN", "TEMPLATE_SHA256", "POSTGRES_MINOR"),
                        help="Verify an available, unexecuted foundation change set")
@@ -388,23 +416,26 @@ def main():
                        metavar=("RESTORE_RECEIPT", "RECEIPT_SHA256", "RESTORE_AUDIT", "AUDIT_SHA256"),
                        help="Read back completed teardown for the exact previously inspected restore")
     args = parser.parse_args()
+    if args.hybrid_parameter_group is not None and (args.review_change_set or args.verify_restore_teardown):
+        parser.error("--hybrid-parameter-group applies to foundation readback, restore preparation and restore verification")
+    profile = {"hybrid_parameter_group": args.hybrid_parameter_group}
     try:
         if args.prepare_restore:
             snapshot_arn, run_id, template_path = args.prepare_restore
-            body, result = prepare_foundation_restore(args.stack_arn, snapshot_arn, run_id)
+            body, result = prepare_foundation_restore(args.stack_arn, snapshot_arn, run_id, **profile)
             with Path(template_path).open("xb") as template:
                 template.write(body)
         elif args.review_change_set:
             result = verify_foundation_change_set(args.stack_arn, *args.review_change_set)
         elif args.verify_restore:
-            result = verify_foundation_restore(args.stack_arn, *args.verify_restore)
+            result = verify_foundation_restore(args.stack_arn, *args.verify_restore, **profile)
         elif args.verify_restore_teardown:
             receipt_path, receipt_sha256, audit_path, audit_sha256 = args.verify_restore_teardown
             with Path(receipt_path).open("rb") as receipt, Path(audit_path).open("rb") as audit:
                 result = verify_foundation_restore_teardown(args.stack_arn, receipt.read(8193), receipt_sha256,
                                                             audit.read(8193), audit_sha256)
         else:
-            result = verify_foundation(args.stack_arn)
+            result = verify_foundation(args.stack_arn, **profile)
         print(json.dumps(result))
     except ValueError as exc:
         parser.exit(1, f"Foundation not verified. {exc}\n")
