@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { approvalBytes,evaluateRelease as verifyRelease,gates,maximumGateEvidenceBytes,releasePolicy } from '../src/release.ts';
+import { approvalBytes,evaluateRelease as verifyRelease,gates,maximumGateEvidenceBytes,prepareReleaseSigningRequests,releasePolicy } from '../src/release.ts';
 import type { Approval,Deployment,TrustedSigner } from '../src/release.ts';
 
 const now=1_800_000_000_000;
@@ -130,6 +130,43 @@ test('previous independent-review policy signatures cannot authorize the new pol
     return { ...approval, signature: sign(null, oldBytes, f.keypairs[index]!.privateKey).toString('base64') };
   });
   assert.equal(evaluateRelease(f.deployment, oldApprovals, f.trust, now).allowed, false);
+});
+test('prepared owner signing requests round-trip into the exact public-live release and fail closed otherwise',()=>{
+  const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+  const owner:TrustedSigner={id:'owner',principalId:'owner',roles:[...gates],
+    publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),revoked:false};
+  const pin=(signers:unknown[])=>{const bytes=Buffer.from(JSON.stringify(signers));
+    return {bytes,digest:createHash('sha256').update(bytes).digest('hex')};};
+  const trust=pin([owner]);
+  const deployment:Deployment={mode:'public-live',releaseDigest:'a'.repeat(64),contractSetDigest:'b'.repeat(64),
+    projectId:'orio-spc-3-prod',chainId:'8453'};
+  const prepare=(d:unknown=deployment,e:unknown=evidence,bytes=trust.bytes,digest=trust.digest,
+    id='owner',from=now-1000,to=now+60000)=>prepareReleaseSigningRequests(d,e,bytes,digest,id,from,to);
+
+  const prepared=prepare();
+  assert.equal(prepared.approvalsSigned,false);
+  assert.equal(prepared.financialExecutionEnabled,false);
+  assert.equal(prepared.principalId,'owner');
+  assert.deepEqual(prepared.requests.map(r=>r.approval.gate),[...gates]);
+  const approvals=prepared.requests.map(({approval,signingBytesBase64,signingBytesSha256})=>{
+    const bytes=Buffer.from(signingBytesBase64,'base64');
+    assert.deepEqual(bytes,approvalBytes(approval));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),signingBytesSha256);
+    return {...approval,signature:sign(null,bytes,privateKey).toString('base64')};
+  });
+  assert.equal(verifyRelease(deployment,approvals,[owner],now,evidence).financialEnabled,true);
+  assert.equal(verifyRelease(deployment,approvals.slice(1),[owner],now,evidence).allowed,false);
+  assert.equal(verifyRelease(deployment,approvals,[owner],now,{...evidence,legal:Buffer.from('changed\n')}).allowed,false);
+
+  assert.throws(()=>prepare({...deployment,mode:'controlled-live'}));
+  assert.throws(()=>prepare(deployment,{...evidence,operations:Buffer.alloc(0)}),/Missing exact operations evidence/);
+  assert.throws(()=>prepare(deployment,evidence,trust.bytes,'f'.repeat(64)));
+  assert.throws(()=>prepare(deployment,evidence,trust.bytes,trust.digest,'unknown-owner'),/all five release roles/);
+  assert.throws(()=>prepare(deployment,evidence,trust.bytes,trust.digest,'owner',now,now));
+  for (const signer of [{...owner,revoked:true},{...owner,roles:gates.slice(1)}]) {
+    const other=pin([signer]);
+    assert.throws(()=>prepare(deployment,evidence,other.bytes,other.digest),/all five release roles/);
+  }
 });
 test('duplicate gate approvals do not substitute for missing gates',()=>{
   const f=fixture();
