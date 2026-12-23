@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -198,6 +198,62 @@ test('release CLI keeps read-only and testnet usage without a pin and enforces a
     await writeFile(deploymentPath,JSON.stringify({...deployment,mode:'testnet'}));
     assert.equal(cli(...files).status,1);
     assert.equal(cli(...files.slice(0,2)).status,2);
+  } finally {await rm(directory,{recursive:true,force:true});}
+});
+test('release CLI reads deployment and approvals as bounded regular strict UTF-8 files',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-inputs-'));
+  try {
+    const script=fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url));
+    const cli=(...args:string[])=>spawnSync(process.execPath,[script,...args],{encoding:'utf8'});
+    const deploymentPath=join(directory,'deployment.json');
+    const approvalsPath=join(directory,'approvals.json');
+    const trustPath=join(directory,'trust.json');
+    const files=[deploymentPath,approvalsPath,trustPath];
+    // Synthetic read-only deployment: approvals are not evaluated, so any denial below comes from reading inputs.
+    const deploymentBytes=Buffer.from(JSON.stringify({...fixture().deployment,mode:'production-read-only'}));
+    const approvalsBytes=Buffer.from('[]\n');
+    const restore=()=>Promise.all([writeFile(deploymentPath,deploymentBytes),writeFile(approvalsPath,approvalsBytes)]);
+    await writeFile(trustPath,'[]\n');
+    await restore();
+    const accepted=()=>{
+      const result=cli(...files);
+      assert.equal(result.status,0,result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).capabilities,['read']);
+      assert.equal(JSON.parse(result.stdout).financialEnabled,false);
+    };
+    const rejected=(label:string)=>{
+      const result=cli(...files);
+      assert.equal(result.status,1,label); assert.equal(result.stdout,'',label);
+      assert.match(result.stderr,/unreadable or malformed release evidence/,label);
+    };
+    accepted();
+    // Exactly at the bound is still a valid JSON input.
+    await writeFile(approvalsPath,Buffer.concat([approvalsBytes,Buffer.alloc(maximumGateEvidenceBytes-approvalsBytes.length,0x20)]));
+    accepted();
+    await restore();
+
+    const invalid:[string,Buffer][]=[
+      ['empty',Buffer.alloc(0)],
+      // Whitespace-padded valid JSON one byte over the bound.
+      ['oversized',Buffer.concat([approvalsBytes,Buffer.alloc(maximumGateEvidenceBytes-approvalsBytes.length+1,0x20)])],
+      // Invalid UTF-8 inside a JSON string would otherwise be silently replaced with U+FFFD.
+      ['invalid UTF-8',Buffer.concat([Buffer.from('["'),Buffer.from([0xff,0xfe]),Buffer.from('"]')])],
+      ['truncated UTF-8',Buffer.concat([Buffer.from('["'),Buffer.from([0xe2,0x82]),Buffer.from('"]')])],
+    ];
+    for (const target of [deploymentPath,approvalsPath]) {
+      for (const [name,bytes] of invalid) {
+        await writeFile(target,bytes);
+        rejected(`${name} ${target}`);
+        await restore();
+      }
+      // Non-regular file: a directory at the input path.
+      await rm(target);
+      await mkdir(target);
+      rejected(`directory ${target}`);
+      await rm(target,{recursive:true});
+      await restore();
+      accepted();
+    }
   } finally {await rm(directory,{recursive:true,force:true});}
 });
 test('expired approvals, future approvals, and invalid clock fail closed',()=>{
