@@ -1,4 +1,4 @@
-import { open, readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -20,6 +20,9 @@ async function evidenceFile(path:string):Promise<Buffer> {
     return bytes.subarray(0,cursor);
   } finally { await handle.close(); }
 }
+
+/** Strict UTF-8; a BOM is kept so JSON.parse rejects it, matching the previous readFile behaviour. */
+const decodeUtf8=(bytes:Buffer)=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
 
 const usage='Usage: node scripts/check-release.ts [--trust-digest <sha256-hex>] deployment.json approvals.json trust-registry.json [gate-evidence-directory]';
 const trustDigestPattern=/^[a-f0-9]{64}(?![\s\S])/;
@@ -48,7 +51,7 @@ if (parsed===undefined || (parsed.paths.length!==3 && parsed.paths.length!==4)) 
 } else {
   const {paths,trustDigest}=parsed;
   try {
-    const [deployment,approvals]=await Promise.all(paths.slice(0,2).map(async path=>JSON.parse(await readFile(path,'utf8')) as unknown));
+    const [deployment,approvals]=await Promise.all(paths.slice(0,2).map(async path=>JSON.parse(decodeUtf8(await evidenceFile(path))) as unknown));
     // The registry is read exactly once; the pin, the parser and the evaluator all see these same bytes.
     const trustBytes=await evidenceFile(paths[2]!);
     const mode=deployment!==null && typeof deployment==='object' && !Array.isArray(deployment)
@@ -61,7 +64,7 @@ if (parsed===undefined || (parsed.paths.length!==3 && parsed.paths.length!==4)) 
       console.error('Release denied: trust registry bytes do not match --trust-digest');
       process.exitCode=1;
     } else {
-      const trust=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(trustBytes)) as unknown;
+      const trust=JSON.parse(decodeUtf8(trustBytes)) as unknown;
       const directory=paths[3];
       const evidence=directory===undefined?undefined:Object.fromEntries(await Promise.all(
         gates.map(async gate=>[gate,await evidenceFile(join(directory,`${gate}.manifest`))] as const),
