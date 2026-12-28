@@ -256,6 +256,59 @@ test('release CLI reads deployment and approvals as bounded regular strict UTF-8
     }
   } finally {await rm(directory,{recursive:true,force:true});}
 });
+test('release CLI rejects missing, empty, directory and oversized gate manifests',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-manifests-'));
+  try {
+    const script=fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url));
+    const {deployment,approvals,trust,keypairs}=fixture(Date.now());
+    const paths=[join(directory,'deployment.json'),join(directory,'approvals.json'),join(directory,'trust.json')];
+    const trustBytes=Buffer.from(JSON.stringify(trust));
+    const pin=createHash('sha256').update(trustBytes).digest('hex');
+    await writeFile(paths[0]!,JSON.stringify(deployment));
+    await writeFile(paths[1]!,JSON.stringify(approvals));
+    await writeFile(paths[2]!,trustBytes);
+    const restore=()=>Promise.all(gates.map(gate=>writeFile(join(directory,`${gate}.manifest`),evidence[gate])));
+    await restore();
+    const cli=()=>spawnSync(process.execPath,[script,'--trust-digest',pin,...paths,directory],{encoding:'utf8'});
+    const allowed=()=>{
+      const result=cli();
+      assert.equal(result.status,0,result.stderr);
+      assert.equal(JSON.parse(result.stdout).financialEnabled,true);
+    };
+    const denied=(label:string)=>{
+      const result=cli();
+      assert.equal(result.status,1,label); assert.equal(result.stdout,'',label);
+      assert.match(result.stderr,/unreadable or malformed release evidence/,label);
+    };
+    allowed();
+
+    const manifest=join(directory,'security.manifest');
+    await rm(manifest);
+    denied('missing');
+    await writeFile(manifest,Buffer.alloc(0));
+    denied('empty');
+    await rm(manifest);
+    await mkdir(manifest);
+    denied('directory');
+    await rm(manifest,{recursive:true});
+    await writeFile(manifest,Buffer.alloc(maximumGateEvidenceBytes+1,0x61));
+    denied('oversized');
+    await restore();
+    allowed();
+
+    // Exactly at the bound: the reader accepts it and a matching re-signed synthetic approval authorizes release.
+    const atLimit=Buffer.alloc(maximumGateEvidenceBytes,0x61);
+    const index=gates.indexOf('security');
+    const resigned=approvals.map((approval,i)=>{
+      if (i!==index) return approval;
+      const {signature:_,...data}={...approval,evidenceDigest:createHash('sha256').update(atLimit).digest('hex')};
+      return {...data,signature:sign(null,approvalBytes(data),keypairs[i]!.privateKey).toString('base64')};
+    });
+    await writeFile(manifest,atLimit);
+    await writeFile(paths[1]!,JSON.stringify(resigned));
+    allowed();
+  } finally {await rm(directory,{recursive:true,force:true});}
+});
 test('expired approvals, future approvals, and invalid clock fail closed',()=>{
   const f=fixture();
   assert.equal(evaluateRelease(f.deployment,f.approvals,f.trust,now+60000).allowed,false);
