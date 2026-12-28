@@ -13,12 +13,13 @@ const evidence = 'a'.repeat(64);
 const migrations = ['001_ledger.sql', '008_gas_controls.sql',
   '009_gas_execution_bindings.sql', '018_protected_gas_signing.sql'];
 
-test('disposable database restore preserves a trusted journal checkpoint and prevents a duplicate gas charge', async () => {
+test('disposable database restore preserves its checkpoint and settles a pending gas charge once', async () => {
   const name = process.env.ORIO_TEST_CONTAINER ?? '';
   if (!/^orio-control-test-[a-f0-9-]{36}$/.test(name)) throw new Error('Use the disposable PostgreSQL test harness');
   const rootUrl = new URL(process.env.ORIO_TEST_DATABASE_URL ?? 'about:blank');
   const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
-  if (rootUrl.hostname !== '127.0.0.1' || rootUrl.pathname !== '/orio_test' ||
+  if (rootUrl.protocol !== 'postgresql:' || rootUrl.hostname !== '127.0.0.1' ||
+    rootUrl.username !== 'postgres' || rootUrl.pathname !== '/orio_test' || rootUrl.search || rootUrl.hash ||
     docker('port', name, '5432') !== '127.0.0.1:' + rootUrl.port ||
     docker('inspect', '--format', '{{range .Mounts}}{{.Type}} {{.Destination}}{{end}}', name) !== 'tmpfs /var/lib/postgresql/data') {
     throw new Error('Recovery drill requires the disposable loopback tmpfs database');
@@ -32,7 +33,7 @@ test('disposable database restore preserves a trusted journal checkpoint and pre
     databases.push(database);
     const url = new URL(rootUrl);
     url.pathname = '/' + database;
-    const pool = new Pool({connectionString: url.href});
+    const pool = new Pool({connectionString: url.href, application_name: database + '_primary'});
     opened.push(pool);
     return pool;
   }
@@ -45,6 +46,34 @@ test('disposable database restore preserves a trusted journal checkpoint and pre
       LEFT JOIN orio_gas.closures c ON c.transaction_id=r.transaction_id
       ORDER BY r.transaction_id, s.operation_id`);
     return { balances: await new ControlLedger(pool).balances(), reservations: reservations.rows };
+  }
+  async function raceOnRestoredReservation<T>(
+    pool: Pool, transactionId: string, requests: [() => Promise<T>, () => Promise<T>],
+  ) {
+    const blocker = await pool.connect();
+    let pending: Promise<[T, T]>;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT transaction_id FROM orio_gas.reservations WHERE transaction_id=$1 FOR UPDATE', [transactionId]);
+      pending = Promise.all([requests[0](), requests[1]()]);
+      // Attach a rejection handler while the barrier is still checking both workers.
+      void pending.catch(() => {});
+      let waitingWorkers = 0;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const {rows} = await root.query<{waiting: number}>(`SELECT count(DISTINCT application_name)::int AS waiting
+          FROM pg_stat_activity
+          WHERE datname=$1 AND application_name IN ($2,$3) AND wait_event_type='Lock'
+            AND query LIKE 'SELECT * FROM orio_gas.reservations%FOR UPDATE'`, [to, to + '_primary', to + '_secondary']);
+        waitingWorkers = rows[0]!.waiting;
+        if (waitingWorkers === requests.length) break;
+        await setTimeout(50);
+      }
+      assert.equal(waitingWorkers, requests.length, 'Both restored workers must reach the reservation lock');
+    } finally {
+      try { await blocker.query('ROLLBACK'); }
+      finally { blocker.release(); }
+    }
+    return pending;
   }
   try {
     const source = await create(from);
@@ -108,6 +137,50 @@ test('disposable database restore preserves a trusted journal checkpoint and pre
     await assert.rejects(restoredGas.settle(closed.transactionId, 'b'.repeat(64)), /Gas closure conflict/);
     assert.deepEqual(await restoredLedger.verify(verified.head), verified);
     assert.equal(gasDigest(await snapshot(restored)), digest);
+
+    const heldCost = {...cost, executionRef: 'eip155:84532:userop:held'};
+    const noReceipt = await restoredGas.settle(held.transactionId, evidence);
+    assert.equal(noReceipt.status, 'REVIEW_REQUIRED');
+    assert.equal(noReceipt.chargeUnits, null);
+    await assert.rejects(restoredGas.recordCost(held.transactionId, cost), /does not match prepared execution/);
+    assert.deepEqual(await snapshot(restored), expected);
+
+    const secondPool = new Pool({
+      connectionString: restored.options.connectionString, application_name: to + '_secondary',
+    });
+    opened.push(secondPool);
+    const secondWorker = new GasControls(secondPool);
+    assert.deepEqual(await raceOnRestoredReservation(restored, held.transactionId, [
+      () => restoredGas.recordCost(held.transactionId, heldCost),
+      () => secondWorker.recordCost(held.transactionId, heldCost),
+    ]), ['RECORDED', 'RECORDED']);
+    const booked = await snapshot(restored);
+    await assert.rejects(secondWorker.recordCost(held.transactionId, {...heldCost, executionWei: '101'}),
+      /Conflicting gas execution receipt/);
+    assert.deepEqual(await snapshot(restored), booked);
+    const closures = await raceOnRestoredReservation(restored, held.transactionId, [
+      () => restoredGas.settle(held.transactionId, evidence),
+      () => secondWorker.settle(held.transactionId, evidence),
+    ]);
+    assert.deepEqual(closures[0], closures[1]);
+    assert.equal(closures[0].status, 'SETTLED');
+    assert.equal(closures[0].chargeUnits, '53');
+    assert.equal(closures[0].refundUnits, '50');
+
+    const resumed = await snapshot(restored);
+    assert.deepEqual(resumed.reservations[0], expected.reservations[0]);
+    assert.deepEqual(resumed.reservations.map(row => [
+      row.transaction_id, row.cost?.expense_sequence, row.closure?.journal_sequence,
+    ]), [['closed', 4, 5], ['held', 6, 7]]);
+    for (const [id, units] of [[a.prepaid, '894'], [a.held, '0'], [a.ethAvailable, '750'],
+      [a.ethHeld, '0'], [a.expense, '250'], [a.reimbursement, '106']]) {
+      assert.equal(resumed.balances.find(row => row.id === id)?.units, units);
+    }
+    const result = await restoredLedger.verify(verified.head);
+    assert.equal(result.ok, true);
+    assert.equal(result.head.sequence, '7');
+    assert.deepEqual(await restoredGas.settle(held.transactionId, evidence), closures[0]);
+    assert.deepEqual(await snapshot(restored), resumed);
     assert.equal(gasDigest(await snapshot(source)), digest);
   } finally {
     try {
