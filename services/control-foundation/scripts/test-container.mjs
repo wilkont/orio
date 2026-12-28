@@ -104,6 +104,49 @@ try {
     '-U', 'postgres', '-d', 'orio_test', '-c',
     'SET ROLE orio_metadata_test; SELECT * FROM orio_ledger.journals'], { stdio: 'pipe' });
   assert.notEqual(restricted.status, 0);
+  const applicationIdentity = () => docker(['inspect', '--format', '{{.State.Pid}} {{.State.StartedAt}}', application]).trim();
+  const originalProcess = applicationIdentity();
+  const queryFixture = sql => docker(['exec', database, 'psql', '-v', 'ON_ERROR_STOP=1',
+    '-U', 'postgres', '-d', 'orio_test', '-Atc', sql]).trim();
+  const readerCanSelectAssets = () => queryFixture(
+    "SELECT has_table_privilege('orio_metadata_test','orio_master.assets','SELECT')");
+  const hasLiveReader = () => queryFixture(
+    "SELECT EXISTS(SELECT 1 FROM pg_stat_ssl s JOIN pg_stat_activity a USING(pid) WHERE s.ssl AND a.usename='orio_metadata_test')");
+  async function readEndpoint(path) {
+    return fetch('http://127.0.0.1:' + port + path, { signal: AbortSignal.timeout(6000) });
+  }
+
+  // Exercise a permission change after startup against the same service and pool.
+  assert.equal(readerCanSelectAssets(), 't');
+  queryFixture('REVOKE SELECT ON orio_master.assets FROM orio_metadata_test');
+  try {
+    assert.equal(readerCanSelectAssets(), 'f');
+    for (const path of ['/ready', '/v1/protocol/master']) {
+      const response = await readEndpoint(path);
+      assert.equal(response.status, 503, path);
+      assert.equal(response.headers.get('cache-control'), 'no-store', path);
+      assert.deepEqual(await response.json(), { error: 'protocol_state_unavailable' }, path);
+    }
+    assert.equal(hasLiveReader(), 't');
+    const health = await readEndpoint('/health');
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: 'ok' });
+  } finally {
+    queryFixture('GRANT SELECT ON orio_master.assets TO orio_metadata_test');
+  }
+  assert.equal(readerCanSelectAssets(), 't');
+  const recoveredReadiness = await readEndpoint('/ready');
+  assert.equal(recoveredReadiness.status, 200);
+  assert.deepEqual(await recoveredReadiness.json(), { status: 'ok', service: 'protocol-metadata' });
+  const recoveredMaster = await readEndpoint('/v1/protocol/master');
+  assert.equal(recoveredMaster.status, 200);
+  assert.deepEqual(await recoveredMaster.json(), {
+    master: { electionId: null, state: 'DEPOSIT_PAUSED', asset: null },
+    financialExecutionEnabled: false,
+  });
+  assert.equal(applicationIdentity(), originalProcess);
+  console.log('Verified readiness and master metadata fail closed after grant revocation and recover without restart');
+
   async function waitForRejectedStartup(name,message){
     let exited=false;
     for(let i=0;i<80;i++){
