@@ -30,8 +30,20 @@ The receipt verifies the captured code digest, package size, read-only configura
 
 ### Gateway and invocation readback
 
-Use the approved regional read-only AWS session. Record the approved API ID independently
-of the capture. Capture `CallerAccount` from STS, then collect the complete `get-stages`
+Use the approved regional read-only AWS profile. Obtain the reviewed API ID and immutable IAM
+role ID independently of the capture. From `services/control-foundation`, write a new capture
+in a private directory. On Windows, use an existing destination with a private ACL.
+
+```sh
+node scripts/collect-metadata-gateway-readback.mjs "$APPROVED_PROFILE" "$APPROVED_API_ID" "$APPROVED_ROLE_ID" "$PRIVATE_CAPTURE_PATH"
+```
+
+The collector verifies the pinned API and assumed-role identity, brackets the export with
+complete stage reads, and checks the invocation policy and caller again before writing the
+capture. Its digest is a collection receipt. The independent reviewer still needs to confirm
+the role's effective permissions, capture provenance and digest.
+
+For a manual readback, capture `CallerAccount` from STS, then collect the complete `get-stages`
 response as `StagesBefore`. Collect `get-api` as `Api`, `get-deployment` for the
 observed deployment ID as `Deployment`, `get-integrations` as `Integrations`,
 `get-routes` as `Routes`, and the unqualified metadata function's `get-policy`

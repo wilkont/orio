@@ -16,6 +16,9 @@ const templateRouteKeys = Object.values(resources).filter(resource => resource.T
 const functionArn = integrationPlan.IntegrationUri;
 const maxBytes = 64 * 1024;
 const idPattern = /^[a-z0-9]{1,64}(?![\s\S])/;
+export const metadataGatewayCapturePlan = Object.freeze({
+  account, region, functionArn, maxBytes, stageName: stagePlan.StageName,
+});
 
 if (functionArn !== `arn:aws:lambda:${region}:${account}:function:orio-spc-3-protocol-metadata`
   || !isDeepStrictEqual(templateRouteKeys, routeKeys)) {
