@@ -84,14 +84,16 @@ test('correlates separately pinned Gateway and full Lambda evidence to one read-
   const lambda = observation();
   lambda.Configuration.RevisionId = packageObservation.RevisionId;
   const lambdaBytes = Buffer.from(JSON.stringify(lambda));
-  const pins = { apiId, readerGroup, packageSha256: packagePin, build: receipt, gatewayBytes,
+  const buildBytes = Buffer.from(JSON.stringify(receipt));
+  const pins = { apiId, readerGroup, packageSha256: packagePin, buildBytes, buildSha256: hash(buildBytes), gatewayBytes,
     gatewaySha256: hash(gatewayBytes), lambdaBytes, lambdaSha256: hash(lambdaBytes) };
   const bound = verifyMetadataReleaseBinding(pins);
   assert.deepEqual(bound, {
     schema: 'orio.metadata_release_binding.v1', apiEndpoint: endpoint, deploymentId: 'deploy123', functionArn,
-    functionRevision: packageObservation.RevisionId, packageSha256: packagePin, gatewayCaptureSha256: pins.gatewaySha256,
+    functionRevision: packageObservation.RevisionId, packageSha256: packagePin, buildReceiptSha256: pins.buildSha256,
+    gatewayCaptureSha256: pins.gatewaySha256,
     lambdaCaptureSha256: pins.lambdaSha256, matchedDeployedGetPaths: 4, reservedConcurrentExecutions: 2,
-    effectiveDatabaseGrantsVerified: false, financialExecutionEnabled: false, deploymentAuthorized: false,
+    historicalObservation: true, effectiveDatabaseGrantsVerified: false, financialExecutionEnabled: false, deploymentAuthorized: false,
   });
 
   lambda.Configuration.RevisionId = 'fixture-different-revision';
@@ -101,9 +103,10 @@ test('correlates separately pinned Gateway and full Lambda evidence to one read-
     'fixture-different-revision');
   assert.throws(() => verifyMetadataReleaseBinding({ ...pins, lambdaBytes: staleBytes, lambdaSha256: stalePin }),
     /different function revisions/);
-  for (const pin of ['gatewaySha256', 'lambdaSha256']) {
+  for (const pin of ['buildSha256', 'gatewaySha256', 'lambdaSha256']) {
     assert.throws(() => verifyMetadataReleaseBinding({ ...pins, [pin]: 'b'.repeat(64) }), /independently recorded SHA-256/);
   }
+  assert.throws(() => verifyMetadataReleaseBinding({ ...pins, packageSha256: undefined }), /approved metadata ZIP/);
   const gatewayOnly = Buffer.from(JSON.stringify(fixture()));
   assert.throws(() => verifyMetadataReleaseBinding({ ...pins, gatewayBytes: gatewayOnly, gatewaySha256: hash(gatewayOnly) }),
     /both package observations/);
@@ -117,7 +120,7 @@ test('correlates separately pinned Gateway and full Lambda evidence to one read-
     writeFileSync(gatewayFile, gatewayBytes);
     writeFileSync(lambdaFile, lambdaBytes);
     const script = fileURLToPath(new URL('../scripts/verify-metadata-release-binding.mjs', import.meta.url));
-    const command = [script, apiId, readerGroup, packagePin, buildFile, gatewayFile, pins.gatewaySha256, lambdaFile];
+    const command = [script, apiId, readerGroup, packagePin, buildFile, pins.buildSha256, gatewayFile, pins.gatewaySha256, lambdaFile];
     const accepted = spawnSync(process.execPath, [...command, pins.lambdaSha256], { encoding: 'utf8' });
     assert.equal(accepted.status, 0, accepted.stderr);
     assert.deepEqual(JSON.parse(accepted.stdout), bound);
