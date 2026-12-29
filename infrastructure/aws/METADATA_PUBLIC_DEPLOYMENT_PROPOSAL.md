@@ -96,6 +96,19 @@ The receipt describes historical observations. The Gateway bracket covers the ca
 
 The combined verifier reads bounded local files and makes no AWS calls. Supply digest pins recorded by the independent reviewer. It exits with an error when a pin, approved setting or revision differs. A successful receipt supplies correlation evidence for the release reviewer. Keep the original captures private. The paired fixture tests cover independently pinned revision drift and verify that the combined receipt omits private configuration values and ARNs.
 
+### Verify public behavior between control-plane observations
+
+Use the same approved observer role, build receipt and full Lambda capture, plus the independently pinned public GET baseline. This command verifies the API deployment and Lambda revision, probes the four fixed GET routes and admitted two-request burst, then verifies the AWS binding again. Readiness must identify the protocol metadata reader. Capture or response drift aborts the command before it writes a receipt.
+
+```sh
+node scripts/qualify-metadata-public-binding.mjs "$APPROVED_PROFILE" "$APPROVED_API_ID" "$APPROVED_ROLE_ID" \
+  "$APPROVED_READER_GROUP" "$APPROVED_ZIP_SHA256" "$BUILD_RECEIPT" "$BUILD_RECEIPT_SHA256" \
+  "$PRIVATE_LAMBDA_CAPTURE" "$LAMBDA_CAPTURE_SHA256" "$PUBLIC_BASELINE" "$PUBLIC_BASELINE_SHA256" \
+  "$PRIVATE_PUBLIC_BINDING_RECEIPT"
+```
+
+The command uses the existing read-only AWS actions and public GETs. Use an approved observation window and keep the new receipt in a restricted directory outside the checkout. It preserves the original Gateway capture bytes in Base64 with their SHA-256 digests for independent review. Both captures and the public probe carry start and finish times. The pair confirms matching observations at those points in time. The receipt carries no direct database-grant evidence or per-response revision marker. The full Lambda configuration digest remains independently pinned. Keep financial execution and deployment authorization disabled.
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.

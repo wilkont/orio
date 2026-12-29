@@ -26,7 +26,9 @@ export async function verifyPublicMetadata(baselineBytes, expectedBaselineSha256
   const expected = new Map(baseline.serial.map(entry => [entry.path, entry.bodySha256]));
 
   const check = async path => {
-    const response = await fetchResponse(endpoint + path, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+    const response = await fetchResponse(endpoint + path, {
+      method: 'GET', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000),
+    });
     if (response.status !== 200 || !response.body) {
       await response.body?.cancel();
       throw Error(`Public metadata ${path} returned HTTP ${response.status}`);
@@ -47,6 +49,9 @@ export async function verifyPublicMetadata(baselineBytes, expectedBaselineSha256
     const bodySha256 = sha256(bytes);
     if (bodySha256 !== expected.get(path)) throw Error(`Public metadata ${path} differs from its reviewed response`);
     const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (path === '/ready' && (body?.status !== 'ok' || body.service !== 'protocol-metadata')) {
+      throw Error('Public metadata readiness did not confirm the protocol reader was ready');
+    }
     if (path.startsWith('/v1/') && body?.financialExecutionEnabled !== false) {
       throw Error(`Public metadata ${path} no longer declares execution paused`);
     }

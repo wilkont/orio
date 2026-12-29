@@ -82,7 +82,7 @@ export function collectMetadataGatewayReadback(approvedApiId, roleId, invoke, ap
   return { bytes, sha256 };
 }
 
-function savePrivateCapture(output, bytes) {
+export function savePrivateCapture(output, bytes) {
   const folder = dirname(resolve(output));
   const status = lstatSync(folder);
   if (!status.isDirectory() || (process.platform !== 'win32' && (status.mode & 0o077) !== 0)) {
@@ -98,16 +98,21 @@ function savePrivateCapture(output, bytes) {
   }
 }
 
+export function scopedMetadataAwsInvoker(profile) {
+  if (!profilePattern.test(profile ?? '')) throw new Error('Expected an explicit AWS profile.');
+  const env = { ...process.env, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: 'true',
+    AWS_EC2_METADATA_DISABLED: 'true', AWS_CLI_AUTO_PROMPT: 'off', AWS_MAX_ATTEMPTS: '1' };
+  return args => execFileSync('aws', [...args, '--profile', profile, '--region', region,
+    '--output', 'json', '--no-cli-pager'], { env, timeout: 20_000, maxBuffer: maxBytes, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [profile, approvedApiId, roleId, output, approvedPackageSha256] = process.argv.slice(2);
     if ((process.argv.length !== 6 && process.argv.length !== 7) || !profilePattern.test(profile ?? '') || !output?.endsWith('.json')) {
       throw new Error('Expected an explicit AWS profile, approved API ID, IAM role ID and new private JSON file.');
     }
-    const env = { ...process.env, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: 'true',
-      AWS_EC2_METADATA_DISABLED: 'true', AWS_CLI_AUTO_PROMPT: 'off', AWS_MAX_ATTEMPTS: '1' };
-    const invoke = args => execFileSync('aws', [...args, '--profile', profile, '--region', region,
-      '--output', 'json', '--no-cli-pager'], { env, timeout: 20_000, maxBuffer: maxBytes, stdio: ['ignore', 'pipe', 'pipe'] });
+    const invoke = scopedMetadataAwsInvoker(profile);
     const { bytes, sha256 } = collectMetadataGatewayReadback(approvedApiId, roleId, invoke, approvedPackageSha256);
     savePrivateCapture(output, bytes);
     console.log(JSON.stringify({ captureSha256: sha256, independentReviewRequired: true, deploymentAuthorized: false }));

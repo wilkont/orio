@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { metadataPackageProjection, verifyMetadataGatewayReadback } from '../scripts/verify-metadata-gateway-readback.mjs';
 import { collectMetadataGatewayReadback } from '../scripts/collect-metadata-gateway-readback.mjs';
+import { qualifyMetadataPublicBinding } from '../scripts/qualify-metadata-public-binding.mjs';
 import { verifyMetadataLambdaReadback } from '../scripts/verify-metadata-lambda-readback.mjs';
 import { verifyMetadataReleaseBinding } from '../scripts/verify-metadata-release-binding.mjs';
 import { observation, readerGroup, receipt } from './fixtures/metadata-lambda-readback.mjs';
@@ -184,6 +185,75 @@ function awsFixture(capture, { identityAccount = account, identityRoleId = roleI
   }
   return { invoke, requests, get exportPath() { return exportPath; } };
 }
+
+test('brackets public readiness and the admitted burst with matching scoped AWS observations', async () => {
+  const lambda = observation();
+  lambda.Configuration.RevisionId = packageObservation.RevisionId;
+  const lambdaBytes = Buffer.from(JSON.stringify(lambda));
+  const buildBytes = Buffer.from(JSON.stringify(receipt));
+  const bodies = new Map([
+    ['/health', '{"status":"ok"}'],
+    ['/ready', '{"status":"ok","service":"protocol-metadata"}'],
+    ['/v1/protocol/policy', '{"financialExecutionEnabled":false}'],
+    ['/v1/protocol/master', '{"master":{},"financialExecutionEnabled":false}'],
+  ]);
+  const baseline = bodyMap => Buffer.from(JSON.stringify({ financialExecutionEnabled: false,
+    serial: [...bodyMap].map(([path, body]) => ({ path, http: 200, bodySha256: hash(body) })),
+  }));
+  function setup(afterCapture = fixture(), afterPackage = packageObservation, bodyMap = bodies) {
+    const before = awsFixture(fixture(), { packageReadbacks: [packageObservation, packageObservation] });
+    const after = awsFixture(afterCapture, { packageReadbacks: [afterPackage, afterPackage] });
+    const requested = [];
+    const baselineBytes = baseline(bodyMap);
+    const pins = { apiId, roleId, readerGroup, packageSha256: packagePin, buildBytes, buildSha256: hash(buildBytes),
+      lambdaBytes, lambdaSha256: hash(lambdaBytes), baselineBytes, baselineSha256: hash(baselineBytes) };
+    let client = before;
+    const run = () => qualifyMetadataPublicBinding(pins, args => client.invoke(args), {
+      pause: async () => {},
+      fetchResponse: async (url, { method, cache }) => {
+        assert.equal(before.requests.length, 13);
+        assert.equal(after.requests.length, 0);
+        assert.equal(method, 'GET');
+        assert.equal(cache, 'no-store');
+        client = after;
+        const path = new URL(url).pathname;
+        requested.push(path);
+        return new Response(bodyMap.get(path));
+      },
+    });
+    return { run, requested, after };
+  }
+
+  const stable = setup();
+  const result = await stable.run();
+  assert.equal(result.collectionMode, 'in_process');
+  assert.deepEqual(stable.requested, [...paths, '/ready', '/v1/protocol/master']);
+  assert.equal(stable.after.requests.length, 13);
+  assert.equal(result.binding.deploymentId, 'deploy123');
+  assert.equal(result.binding.functionRevision, packageObservation.RevisionId);
+  for (const capture of [result.gatewayBefore, result.gatewayAfter]) {
+    assert.equal(hash(Buffer.from(capture.captureBase64, 'base64')), capture.captureSha256);
+  }
+  for (const authority of ['effectiveDatabaseGrantsVerified', 'financialExecutionEnabled', 'deploymentAuthorized']) {
+    assert.equal(result[authority], false);
+  }
+
+  const changed = fixture();
+  for (const stages of [changed.StagesBefore, changed.StagesAfter]) stages.Items[0].DeploymentId = 'deploy456';
+  changed.Deployment.DeploymentId = 'deploy456';
+  await assert.rejects(setup(changed).run(), /not bracketed/);
+  const differentObservation = fixture();
+  differentObservation.Api.Description = 'Changed during probe';
+  await assert.rejects(setup(differentObservation).run(), /not bracketed/);
+  await assert.rejects(setup(fixture(), { ...packageObservation, RevisionId: 'fixture-new-revision' }).run(),
+    /different function revisions/);
+
+  const notReady = new Map(bodies);
+  notReady.set('/ready', '{"status":"pending","service":"protocol-metadata"}');
+  const invalidReady = setup(fixture(), packageObservation, notReady);
+  await assert.rejects(invalidReady.run(), /readiness did not confirm/);
+  assert.equal(invalidReady.after.requests.length, 0);
+});
 
 test('collects the stage export between stable AWS reads and removes temporary data', () => {
   const mock = awsFixture(fixture());
