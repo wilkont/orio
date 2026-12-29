@@ -5,6 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {Pool} from 'pg';
 import {ProtocolReader} from '../src/protocol-api.ts';
 import {createMetadataLambda} from '../src/metadata-lambda.ts';
+import {observeMetadataReaderGrants} from '../scripts/verify-metadata-reader-grants.ts';
 const rootUrl=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank');
 if(!['127.0.0.1','localhost'].includes(rootUrl.hostname)||rootUrl.pathname!=='/orio_test')throw new Error('Use isolated local PostgreSQL');
 async function fixture(run:(root:Pool,service:Pool,names:{database:string;reader:string;delegate:string})=>Promise<void>){
@@ -114,4 +115,55 @@ test('database/schema owners and a privileged session masked by SET ROLE cannot 
  await root.query('ALTER SCHEMA orio_master OWNER TO '+reader);await assert.rejects(new ProtocolReader(service).master(),/not sufficiently restricted/);
  await root.query('ALTER SCHEMA orio_master OWNER TO postgres');await root.query('GRANT USAGE ON SCHEMA orio_master TO '+reader);assert.deepEqual(await new ProtocolReader(service).master(),paused);
  await root.query('ALTER DATABASE '+database+' OWNER TO '+reader);await assert.rejects(new ProtocolReader(service).master(),/not sufficiently restricted/);
+}));
+/** The isolated container has no TLS. This wrapper reports only the pg_stat_ssl
+ * result as active; identity, primary, read-only state and grants stay real. */
+function tlsTerminatedFixture(pool:Pool,failRollback=false){
+ const log={queries:[] as string[],released:[] as (boolean|undefined)[]};
+ const wrapped={connect:async()=>{
+  const client=await pool.connect();
+  return {
+   query:async(text:string,values?:unknown[])=>{
+    log.queries.push(text);
+    const result=await client.query(text,values);
+    const row=result.rows[0];
+    if(row&&typeof row==='object'&&'tls_active' in row)row.tls_active=true;
+    if(failRollback&&text==='ROLLBACK')throw new Error('synthetic rollback failure');
+    return result;
+   },
+   release:(discard?:boolean)=>{log.released.push(discard);client.release(discard);},
+  };
+ }};
+ return {pool:wrapped as unknown as Pool,log};
+}
+test('effective-grant readback runs the exact reader guard in a rolled-back read-only snapshot',async()=>fixture(async(root,service,{database,reader,delegate})=>{
+ const refused={message:'Metadata reader grant observation failed'};
+ const expected={database,user:reader};
+ await assert.rejects(observeMetadataReaderGrants(service,expected),refused);
+ const observed=tlsTerminatedFixture(service);
+ assert.deepEqual(await observeMetadataReaderGrants(observed.pool,expected),{
+  currentDatabaseMatchesPinned:true,currentUserMatchesPinned:true,sessionUserMatchesPinned:true,tlsActive:true,
+  primaryServer:true,transactionReadOnly:true,repeatableReadSnapshot:true,metadataReaderAuthorityGuard:'PASSED'});
+ assert.deepEqual(observed.log.queries.slice(0,2),['BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY','SET LOCAL search_path=pg_catalog']);
+ assert.equal(observed.log.queries.at(-1),'ROLLBACK');
+ assert.equal(observed.log.queries.some(text=>/\bCOMMIT\b|\b(?:FROM|JOIN)\s+orio_/i.test(text)),false);
+ assert.deepEqual(observed.log.released,[false]);
+ assert.equal((await service.query("SELECT current_setting('transaction_read_only') AS value")).rows[0].value,'off');
+ for(const mismatch of [{database,user:delegate},{database:'orio_control',user:reader},{database,user:'x; SELECT 1'}]){
+  const attempt=tlsTerminatedFixture(service);
+  await assert.rejects(observeMetadataReaderGrants(attempt.pool,mismatch),refused);
+  assert.ok(attempt.log.queries.every(text=>!/allowed/.test(text)),'authority guard must not run after an identity mismatch');
+ }
+ await root.query('GRANT USAGE ON SCHEMA orio_ledger TO '+reader);await root.query('GRANT SELECT ON orio_ledger.journals TO '+reader);
+ const drift=tlsTerminatedFixture(service);
+ await assert.rejects(observeMetadataReaderGrants(drift.pool,expected),refused);
+ assert.equal(drift.log.queries.at(-1),'ROLLBACK');assert.deepEqual(drift.log.released,[false]);
+ await root.query('REVOKE SELECT ON orio_ledger.journals FROM '+reader);await root.query('REVOKE USAGE ON SCHEMA orio_ledger FROM '+reader);
+ await observeMetadataReaderGrants(tlsTerminatedFixture(service).pool,expected);
+ await assert.rejects(observeMetadataReaderGrants(tlsTerminatedFixture(root).pool,{database,user:decodeURIComponent(rootUrl.username)}),refused);
+ const url=new URL(rootUrl);url.pathname='/'+database;const masked=new Pool({connectionString:url.href,options:'-c role='+reader});
+ try{await assert.rejects(observeMetadataReaderGrants(tlsTerminatedFixture(masked).pool,expected),refused);}finally{await masked.end();}
+ const broken=tlsTerminatedFixture(service,true);
+ await assert.rejects(observeMetadataReaderGrants(broken.pool,expected),refused);
+ assert.deepEqual(broken.log.released,[true]);
 }));
