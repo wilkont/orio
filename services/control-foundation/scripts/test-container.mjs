@@ -116,17 +116,21 @@ try {
     return fetch('http://127.0.0.1:' + port + path, { signal: AbortSignal.timeout(6000) });
   }
 
-  // Exercise a permission change after startup against the same service and pool.
-  assert.equal(readerCanSelectAssets(), 't');
-  queryFixture('REVOKE SELECT ON orio_master.assets FROM orio_metadata_test');
-  try {
-    assert.equal(readerCanSelectAssets(), 'f');
+  async function assertMetadataUnavailable() {
     for (const path of ['/ready', '/v1/protocol/master']) {
       const response = await readEndpoint(path);
       assert.equal(response.status, 503, path);
       assert.equal(response.headers.get('cache-control'), 'no-store', path);
       assert.deepEqual(await response.json(), { error: 'protocol_state_unavailable' }, path);
     }
+  }
+
+  // Exercise a permission change after startup against the same service and pool.
+  assert.equal(readerCanSelectAssets(), 't');
+  queryFixture('REVOKE SELECT ON orio_master.assets FROM orio_metadata_test');
+  try {
+    assert.equal(readerCanSelectAssets(), 'f');
+    await assertMetadataUnavailable();
     assert.equal(hasLiveReader(), 't');
     const health = await readEndpoint('/health');
     assert.equal(health.status, 200);
@@ -146,6 +150,40 @@ try {
   });
   assert.equal(applicationIdentity(), originalProcess);
   console.log('Verified readiness and master metadata fail closed after grant revocation and recover without restart');
+
+  // A selected synthetic asset remains deposit-paused throughout this check.
+  queryFixture(`
+    INSERT INTO orio_master.assets
+      VALUES ('fixture-asset','Synthetic issuer',84532,'0x0000000000000000000000000000000000000001',
+        6,'fixture','fixture','fixture','fixture',repeat('a',64));
+    INSERT INTO orio_master.elections (election_id,asset_id,approval_digest,activation_evidence)
+      VALUES ('fixture-election','fixture-asset',repeat('b',64),repeat('c',64));
+    UPDATE orio_master.current_election SET election_id='fixture-election' WHERE singleton;
+  `);
+  async function readSelectedPausedMaster() {
+    const response = await readEndpoint('/v1/protocol/master');
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.financialExecutionEnabled, false);
+    assert.equal(body.master.state, 'DEPOSIT_PAUSED');
+    assert.equal(body.master.electionId, 'fixture-election');
+    assert.equal(body.master.asset.assetId, 'fixture-asset');
+    return body;
+  }
+  const selectedPaused = await readSelectedPausedMaster();
+  queryFixture('ALTER TABLE orio_master.assets ENABLE ROW LEVEL SECURITY');
+  try {
+    assert.equal(readerCanSelectAssets(), 't');
+    await assertMetadataUnavailable();
+    assert.equal((await readEndpoint('/health')).status, 200);
+  } finally {
+    queryFixture('ALTER TABLE orio_master.assets DISABLE ROW LEVEL SECURITY');
+  }
+  assert.deepEqual(await readSelectedPausedMaster(), selectedPaused);
+  assert.equal((await readEndpoint('/ready')).status, 200);
+  assert.equal(applicationIdentity(), originalProcess);
+  console.log('Verified readiness and master metadata refuse partial row visibility and recover without restart');
+
 
   async function waitForRejectedStartup(name,message){
     let exited=false;
