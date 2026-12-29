@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { verifyMetadataGatewayReadback } from '../scripts/verify-metadata-gateway-readback.mjs';
+import { collectMetadataGatewayReadback } from '../scripts/collect-metadata-gateway-readback.mjs';
 
-const apiId = 'fixtureabc';
+const apiId = '0yer5gvdw3';
 const account = '720232346199';
+const roleId = 'AROA' + 'A'.repeat(17);
 const endpoint = `https://${apiId}.execute-api.us-east-1.amazonaws.com`;
 const functionArn = `arn:aws:lambda:us-east-1:${account}:function:orio-spc-3-protocol-metadata`;
 const paths = ['/health', '/ready', '/v1/protocol/policy', '/v1/protocol/master'];
@@ -66,6 +68,104 @@ function verify(capture) {
   const bytes = Buffer.from(JSON.stringify(capture));
   return verifyMetadataGatewayReadback(apiId, bytes, hash(bytes));
 }
+
+function awsFixture(capture, { identityAccount = account, identityRoleId = roleId,
+  exportFailure = false, policyChanged = false, callerChanged = false } = {}) {
+  const requests = [];
+  let exportPath;
+  let stageReads = 0;
+  let policyReads = 0;
+  let identityReads = 0;
+  function invoke(args) {
+    requests.push(args);
+    const [service, operation] = args;
+    if (operation === 'export-api') {
+      assert.equal(service, 'apigatewayv2');
+      assert.deepEqual(args.slice(2, -1), ['--api-id', apiId, '--stage-name', '$default',
+        '--output-type', 'JSON', '--specification', 'OAS30', '--include-extensions']);
+      exportPath = args.at(-1);
+      writeFileSync(exportPath, JSON.stringify(capture.StageExport.Definition), { flag: 'wx' });
+      if (exportFailure) throw new Error('synthetic export failure');
+      return Buffer.alloc(0);
+    }
+    if (service === 'sts' && operation === 'get-caller-identity') {
+      const session = callerChanged && identityReads++ > 0 ? 'changed' : 'session';
+      return Buffer.from(JSON.stringify({ Account: identityAccount,
+        Arn: `arn:aws:sts::${identityAccount}:assumed-role/fixture/${session}`, UserId: `${identityRoleId}:${session}` }));
+    }
+    if (service === 'lambda' && operation === 'get-policy') {
+      const policy = policyChanged && policyReads++ > 0
+        ? { ...capture.LambdaPolicy, RevisionId: 'changed' } : capture.LambdaPolicy;
+      return Buffer.from(JSON.stringify(policy));
+    }
+    const result = {
+      'apigatewayv2 get-api': capture.Api,
+      'apigatewayv2 get-deployment': capture.Deployment,
+      'apigatewayv2 get-integrations': capture.Integrations,
+      'apigatewayv2 get-routes': capture.Routes,
+    }[`${service} ${operation}`];
+    if (service === 'apigatewayv2' && operation === 'get-stages') {
+      return Buffer.from(JSON.stringify(stageReads++ === 0 ? capture.StagesBefore : capture.StagesAfter));
+    }
+    assert.notEqual(result, undefined, 'all AWS calls must come from the reviewed readback sequence');
+    return Buffer.from(JSON.stringify(result));
+  }
+  return { invoke, requests, get exportPath() { return exportPath; } };
+}
+
+test('collects the stage export between stable AWS reads and removes temporary data', () => {
+  const mock = awsFixture(fixture());
+  const { bytes, sha256 } = collectMetadataGatewayReadback(apiId, roleId, mock.invoke);
+  assert.equal(verifyMetadataGatewayReadback(apiId, bytes, sha256).matchedDeployedGetPaths, 4);
+  assert.deepEqual(mock.requests.map(args => args.slice(0, 2).join(' ')), [
+    'sts get-caller-identity', 'apigatewayv2 get-stages', 'apigatewayv2 get-api',
+    'apigatewayv2 get-deployment', 'apigatewayv2 get-integrations', 'apigatewayv2 get-routes',
+    'lambda get-policy', 'apigatewayv2 export-api', 'lambda get-policy',
+    'apigatewayv2 get-stages', 'sts get-caller-identity',
+  ]);
+  assert.deepEqual(mock.requests[3].slice(2), ['--api-id', apiId, '--deployment-id', 'deploy123']);
+  assert.deepEqual(mock.requests[6].slice(2), ['--function-name', functionArn]);
+  assert.deepEqual(mock.requests[8], mock.requests[6]);
+  for (const index of [1, 4, 5, 9]) {
+    assert.deepEqual(mock.requests[index].slice(2), ['--api-id', apiId, '--no-paginate']);
+  }
+  assert.equal(existsSync(mock.exportPath), false);
+});
+
+test('stops the collector on a wrong target, role, account or incomplete initial stage inventory', () => {
+  const foreign = awsFixture(fixture(), { identityAccount: '111122223333' });
+  assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, foreign.invoke), /reviewed account and IAM role ID/);
+  assert.equal(foreign.requests.length, 1);
+  const unapprovedRole = awsFixture(fixture(), { identityRoleId: 'AROA' + 'B'.repeat(17) });
+  assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, unapprovedRole.invoke), /reviewed account and IAM role ID/);
+  assert.equal(unapprovedRole.requests.length, 1);
+  const unapprovedTarget = awsFixture(fixture());
+  assert.throws(() => collectMetadataGatewayReadback('different1', roleId, unapprovedTarget.invoke), /reviewed API ID/);
+  assert.equal(unapprovedTarget.requests.length, 0);
+  const capture = fixture();
+  capture.StagesBefore.NextToken = 'truncated';
+  const paginated = awsFixture(capture);
+  assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, paginated.invoke), /complete read/);
+  assert.equal(paginated.requests.length, 2);
+});
+
+test('refuses deployment drift and cleans up the export even on refusal or AWS failure', () => {
+  const capture = fixture();
+  capture.StagesAfter.Items[0].DeploymentId = 'changed';
+  const drifted = awsFixture(capture);
+  assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, drifted.invoke), /same deployed revision/);
+  assert.equal(existsSync(drifted.exportPath), false);
+
+  const failed = awsFixture(fixture(), { exportFailure: true });
+  assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, failed.invoke), /synthetic export failure/);
+  assert.equal(existsSync(failed.exportPath), false);
+  assert.equal(failed.requests.length, 8);
+  for (const [options, message] of [[{ policyChanged: true }, /policy changed/], [{ callerChanged: true }, /caller changed/]]) {
+    const changed = awsFixture(fixture(), options);
+    assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, changed.invoke), message);
+    assert.equal(existsSync(changed.exportPath), false);
+  }
+});
 
 test('matches the approved metadata gateway and emits only bounded deployment evidence', () => {
   const capture = fixture();
