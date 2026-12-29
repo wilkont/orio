@@ -49,6 +49,30 @@ test('latent server file and operating-system execution roles are rejected',asyn
  }
  assert.deepEqual(await new ProtocolReader(service).master(),paused);
 }));
+test('table maintenance grants are rejected even when held only by a reachable role',async(t)=>fixture(async(root,service,{reader,delegate})=>{
+ const version=await root.query<{server_version_num:string}>('SHOW server_version_num');
+ if(Number(version.rows[0]?.server_version_num)<170000){t.skip('MAINTAIN is available on PostgreSQL 17 and later');return;}
+ const protocol=new ProtocolReader(service);
+ await root.query('GRANT MAINTAIN ON orio_master.assets TO '+delegate+'; GRANT '+delegate+' TO '+reader);
+ await assert.rejects(protocol.master(),/not sufficiently restricted/);
+ await root.query('REVOKE MAINTAIN ON orio_master.assets FROM '+delegate);
+ assert.deepEqual(await protocol.master(),paused);
+}));
+test('relation ownership is rejected even after ordinary privileges are revoked',async()=>fixture(async(root,service,{reader})=>{
+ const protocol=new ProtocolReader(service);
+ await root.query('CREATE TABLE orio_master.synthetic_owned(id integer); ALTER TABLE orio_master.synthetic_owned OWNER TO '+reader
+  +'; REVOKE ALL ON orio_master.synthetic_owned FROM '+reader);
+ await assert.rejects(protocol.master(),/not sufficiently restricted/);
+ await root.query('ALTER TABLE orio_master.synthetic_owned OWNER TO postgres');
+ assert.deepEqual(await protocol.master(),paused);
+}));
+test('execution granted on an application aggregate is rejected',async()=>fixture(async(root,service)=>{
+ const protocol=new ProtocolReader(service);
+ await root.query('CREATE AGGREGATE orio_master.synthetic_count(integer) (SFUNC=pg_catalog.int4pl, STYPE=integer, INITCOND=0)');
+ await assert.rejects(protocol.master(),/not sufficiently restricted/);
+ await root.query('REVOKE EXECUTE ON FUNCTION orio_master.synthetic_count(integer) FROM PUBLIC');
+ assert.deepEqual(await protocol.master(),paused);
+}));
 test('dedicated registry reader works and privilege changes are rechecked on every request',async()=>fixture(async(root,service,{reader})=>{
  const protocol=new ProtocolReader(service);assert.deepEqual(await protocol.master(),paused);
  await root.query('GRANT USAGE ON SCHEMA orio_ledger TO '+reader);await root.query('GRANT SELECT ON orio_ledger.journals TO '+reader);
