@@ -38,7 +38,7 @@ export function verifyMetadataReleaseBinding({ apiId, readerGroup, packageSha256
   };
 }
 
-function readEvidence(path) {
+export function readEvidence(path) {
   const { maxBytes } = metadataGatewayCapturePlan;
   const file = statSync(path);
   if (!file.isFile() || file.size > maxBytes) throw new Error('Expected bounded local JSON evidence.');
