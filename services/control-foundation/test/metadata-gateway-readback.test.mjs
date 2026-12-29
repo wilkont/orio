@@ -89,12 +89,13 @@ test('correlates separately pinned Gateway and full Lambda evidence to one read-
     gatewaySha256: hash(gatewayBytes), lambdaBytes, lambdaSha256: hash(lambdaBytes) };
   const bound = verifyMetadataReleaseBinding(pins);
   assert.deepEqual(bound, {
-    schema: 'orio.metadata_release_binding.v1', apiEndpoint: endpoint, deploymentId: 'deploy123', functionArn,
+    schema: 'orio.metadata_release_binding.v1', apiEndpoint: endpoint, deploymentId: 'deploy123',
     functionRevision: packageObservation.RevisionId, packageSha256: packagePin, buildReceiptSha256: pins.buildSha256,
     gatewayCaptureSha256: pins.gatewaySha256,
     lambdaCaptureSha256: pins.lambdaSha256, matchedDeployedGetPaths: 4, reservedConcurrentExecutions: 2,
     historicalObservation: true, effectiveDatabaseGrantsVerified: false, financialExecutionEnabled: false, deploymentAuthorized: false,
   });
+  assert.doesNotMatch(JSON.stringify(bound), /arn:aws|ORIO_DATABASE|subnet-/);
 
   lambda.Configuration.RevisionId = 'fixture-different-revision';
   const staleBytes = Buffer.from(JSON.stringify(lambda));

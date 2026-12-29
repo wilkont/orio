@@ -24,7 +24,6 @@ export function verifyMetadataReleaseBinding({ apiId, readerGroup, packageSha256
     schema: 'orio.metadata_release_binding.v1',
     apiEndpoint: gateway.apiEndpoint,
     deploymentId: gateway.deploymentId,
-    functionArn: lambda.functionArn,
     functionRevision: lambda.functionRevision,
     packageSha256: lambda.packageSha256,
     buildReceiptSha256: buildSha256,

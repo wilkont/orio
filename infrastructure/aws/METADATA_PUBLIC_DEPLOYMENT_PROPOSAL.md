@@ -94,6 +94,8 @@ node scripts/verify-metadata-release-binding.mjs "$APPROVED_API_ID" "$APPROVED_R
 
 The receipt describes historical observations. The Gateway bracket covers the capture window. Because the integration invokes `$LATEST`, repeat the capture after a function or Gateway update and before using it for a release decision. Confirm effective IAM and database permissions, current public behavior and publication approval separately. Gateway-only captures continue to use the v2 procedure above. [Lambda configuration readback](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunctionConfiguration.html)
 
+The combined verifier reads bounded local files and makes no AWS calls. Supply digest pins recorded by the independent reviewer. It exits with an error when a pin, approved setting or revision differs. A successful receipt supplies correlation evidence for the release reviewer. Keep the original captures private. The paired fixture tests cover independently pinned revision drift and verify that the combined receipt omits private configuration values and ARNs.
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.
