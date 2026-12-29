@@ -16,6 +16,10 @@ AWS applied the verified concurrency-only update on December 7. All four routes 
 
 Before publication, verify the exact deployed package and three-table database authority, current backups, database health and financially paused state. Update only the existing function's reserved concurrency from zero to one through a non-replacement change preview. Do not replace code, role or network configuration. Deploy the gateway only after reviewing the exact eleven additions. Use the provider's HTTPS endpoint; no domain/DNS/mail or legacy website changes are part of this phase.
 
+## Candidate package custody
+
+Qualification logs the Lambda package SHA-256 and the locked dependency SHA-256. Rebuild the exact reviewed source privately with the qualification Node version using `node scripts/build-metadata-lambda.mjs <new-private-output.zip>` from `services/control-foundation`. The builder uses uncompressed entries and fixed ZIP metadata so the same entry bytes produce the same package digest across supported build hosts. Compare the rebuilt digest with the successful hosted qualification receipt before retaining the exact ZIP in the owner-only versioned artifact store or proposing a code update. Existing deployed package digests remain the records for their original revisions. Package equality does not authorize deployment.
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.
