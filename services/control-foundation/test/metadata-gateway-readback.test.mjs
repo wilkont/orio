@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { verifyMetadataGatewayReadback } from '../scripts/verify-metadata-gateway-readback.mjs';
+import { metadataPackageProjection, verifyMetadataGatewayReadback } from '../scripts/verify-metadata-gateway-readback.mjs';
 import { collectMetadataGatewayReadback } from '../scripts/collect-metadata-gateway-readback.mjs';
 
 const apiId = '0yer5gvdw3';
@@ -14,6 +14,10 @@ const account = '720232346199';
 const roleId = 'AROA' + 'A'.repeat(17);
 const endpoint = `https://${apiId}.execute-api.us-east-1.amazonaws.com`;
 const functionArn = `arn:aws:lambda:us-east-1:${account}:function:orio-spc-3-protocol-metadata`;
+const packagePin = 'a'.repeat(64);
+const packageObservation = { FunctionArn: functionArn, Version: '$LATEST', PackageType: 'Zip',
+  State: 'Active', LastUpdateStatus: 'Successful', RevisionId: 'fixture-revision-1',
+  CodeSha256: Buffer.from(packagePin, 'hex').toString('base64') };
 const paths = ['/health', '/ready', '/v1/protocol/policy', '/v1/protocol/master'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -70,12 +74,13 @@ function verify(capture) {
 }
 
 function awsFixture(capture, { identityAccount = account, identityRoleId = roleId,
-  exportFailure = false, policyChanged = false, callerChanged = false } = {}) {
+  exportFailure = false, policyChanged = false, callerChanged = false, packageReadbacks = [] } = {}) {
   const requests = [];
   let exportPath;
   let stageReads = 0;
   let policyReads = 0;
   let identityReads = 0;
+  let packageReads = 0;
   function invoke(args) {
     requests.push(args);
     const [service, operation] = args;
@@ -97,6 +102,11 @@ function awsFixture(capture, { identityAccount = account, identityRoleId = roleI
       const policy = policyChanged && policyReads++ > 0
         ? { ...capture.LambdaPolicy, RevisionId: 'changed' } : capture.LambdaPolicy;
       return Buffer.from(JSON.stringify(policy));
+    }
+    if (service === 'lambda' && operation === 'get-function-configuration') {
+      assert.deepEqual(args.slice(2), ['--function-name', functionArn, '--query', metadataPackageProjection]);
+      assert.ok(!/Environment|CodeLocation/.test(args.at(-1)));
+      return Buffer.from(JSON.stringify(packageReadbacks[packageReads++]));
     }
     const result = {
       'apigatewayv2 get-api': capture.Api,
@@ -130,6 +140,39 @@ test('collects the stage export between stable AWS reads and removes temporary d
     assert.deepEqual(mock.requests[index].slice(2), ['--api-id', apiId, '--no-paginate']);
   }
   assert.equal(existsSync(mock.exportPath), false);
+});
+
+test('ties the deployed stage to the same approved metadata ZIP and revision throughout capture', () => {
+  const mock = awsFixture(fixture(), { packageReadbacks: [packageObservation, packageObservation] });
+  const { bytes, sha256 } = collectMetadataGatewayReadback(apiId, roleId, mock.invoke, packagePin);
+  const result = verifyMetadataGatewayReadback(apiId, bytes, sha256, packagePin);
+  assert.equal(result.schema, 'orio.metadata_gateway_readback.v3');
+  assert.equal(result.packageSha256, packagePin);
+  assert.equal(result.functionRevision, packageObservation.RevisionId);
+  assert.equal(result.deploymentAuthorized, false);
+  const operations = mock.requests.map(args => args[1]);
+  assert.deepEqual(operations.slice(0, 3), ['get-caller-identity', 'get-function-configuration', 'get-stages']);
+  assert.deepEqual(operations.slice(-3), ['get-stages', 'get-function-configuration', 'get-caller-identity']);
+  assert.equal(existsSync(mock.exportPath), false);
+  assert.throws(() => verifyMetadataGatewayReadback(apiId, bytes, sha256), /projected read-only/);
+  const tampered = JSON.parse(bytes);
+  delete tampered.LambdaPackageAfter;
+  const partial = Buffer.from(JSON.stringify(tampered));
+  assert.throws(() => verifyMetadataGatewayReadback(apiId, partial, hash(partial), packagePin), /both package observations/);
+  assert.throws(() => verifyMetadataGatewayReadback(apiId, bytes, sha256, 'b'.repeat(64)), /exact active approved/);
+});
+
+test('refuses drift or data beyond the projected Lambda package identity', () => {
+  for (const drift of [{ CodeSha256: 'different' }, { LastUpdateStatus: 'InProgress' },
+    { FunctionArn: functionArn + ':alias' }, { RevisionId: 'fixture-revision-2' }, { Environment: {} }]) {
+    const mock = awsFixture(fixture(), { packageReadbacks: [packageObservation, { ...packageObservation, ...drift }] });
+    assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, mock.invoke, packagePin),
+      /exact active approved|revision changed/);
+    assert.equal(existsSync(mock.exportPath), false);
+  }
+  const mock = awsFixture(fixture());
+  assert.throws(() => collectMetadataGatewayReadback(apiId, roleId, mock.invoke, 'unreviewed'), /approved metadata ZIP/);
+  assert.equal(mock.requests.length, 0);
 });
 
 test('stops the collector on a wrong target, role, account or incomplete initial stage inventory', () => {
@@ -268,14 +311,21 @@ test('CLI verifies the sealed capture and suppresses raw malformed policy data',
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const capturePath = join(scratch, 'gateway.json');
   const script = fileURLToPath(new URL('../scripts/verify-metadata-gateway-readback.mjs', import.meta.url));
-  const run = capture => {
+  const run = (capture, ...pins) => {
     const bytes = Buffer.from(JSON.stringify(capture));
     writeFileSync(capturePath, bytes);
-    return spawnSync(process.execPath, [script, apiId, capturePath, hash(bytes)], { encoding: 'utf8', timeout: 5000 });
+    return spawnSync(process.execPath, [script, apiId, capturePath, hash(bytes), ...pins], { encoding: 'utf8', timeout: 5000 });
   };
   const valid = run(fixture());
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(JSON.parse(valid.stdout).matchedPublicGetPaths, 4);
+  const bound = { ...fixture(), LambdaPackageBefore: packageObservation, LambdaPackageAfter: packageObservation };
+  const verified = run(bound, packagePin);
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.equal(JSON.parse(verified.stdout).functionRevision, packageObservation.RevisionId);
+  const wrongPackage = run(bound, 'b'.repeat(64));
+  assert.equal(wrongPackage.status, 1);
+  assert.equal(wrongPackage.stdout, '');
   const malformed = fixture();
   malformed.LambdaPolicy.Policy = 'malformed-policy-fixture-private-value';
   const denied = run(malformed);

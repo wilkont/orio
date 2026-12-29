@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { metadataGatewayCapturePlan, verifyMetadataGatewayReadback } from './verify-metadata-gateway-readback.mjs';
+import { metadataGatewayCapturePlan, metadataPackageProjection, validateMetadataPackagePin,
+  verifyMetadataGatewayReadback, verifyMetadataPackageObservation } from './verify-metadata-gateway-readback.mjs';
 
 const { account, region, functionArn, maxBytes, stageName } = metadataGatewayCapturePlan;
 const apiId = '0yer5gvdw3';
@@ -14,10 +15,12 @@ const roleIdPattern = /^AROA[A-Z0-9]{17}(?![\s\S])/;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const parse = bytes => JSON.parse(decoder.decode(bytes));
 
-export function collectMetadataGatewayReadback(approvedApiId, roleId, invoke) {
+export function collectMetadataGatewayReadback(approvedApiId, roleId, invoke, approvedPackageSha256) {
   if (approvedApiId !== apiId || typeof roleId !== 'string' || !roleIdPattern.test(roleId)) {
     throw new Error('Expected the reviewed API ID and independently approved IAM role ID.');
   }
+  const withPackage = approvedPackageSha256 !== undefined;
+  if (withPackage) validateMetadataPackagePin(approvedPackageSha256);
   const call = (...args) => parse(invoke(args));
   const caller = () => {
     const result = call('sts', 'get-caller-identity');
@@ -30,6 +33,12 @@ export function collectMetadataGatewayReadback(approvedApiId, roleId, invoke) {
     return { Account: result.Account, Arn: result.Arn, UserId: result.UserId };
   };
   const identity = caller();
+  const observePackage = () => {
+    const observed = call('lambda', 'get-function-configuration', '--function-name', functionArn, '--query', metadataPackageProjection);
+    verifyMetadataPackageObservation(observed, approvedPackageSha256);
+    return observed;
+  };
+  const packageBefore = withPackage ? observePackage() : undefined;
 
   const gatewayArgs = ['--api-id', apiId];
   const stages = () => call('apigatewayv2', 'get-stages', ...gatewayArgs, '--no-paginate');
@@ -60,14 +69,16 @@ export function collectMetadataGatewayReadback(approvedApiId, roleId, invoke) {
   }
   if (!isDeepStrictEqual(getPolicy(), lambdaPolicy)) throw new Error('The Lambda invocation policy changed during collection.');
   const stagesAfter = stages();
+  const packageAfter = withPackage ? observePackage() : undefined;
   if (!isDeepStrictEqual(caller(), identity)) throw new Error('The AWS caller changed during collection.');
   const bytes = Buffer.from(JSON.stringify({
     CallerAccount: identity.Account, Api: api, Deployment: deployment, Integrations: integrations,
     Routes: routes, LambdaPolicy: lambdaPolicy, StagesBefore: stagesBefore, StagesAfter: stagesAfter,
     StageExport: { ApiId: apiId, StageName: stageName, Definition: definition },
+    ...(withPackage ? { LambdaPackageBefore: packageBefore, LambdaPackageAfter: packageAfter } : {}),
   }) + '\n');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
-  verifyMetadataGatewayReadback(apiId, bytes, sha256);
+  verifyMetadataGatewayReadback(apiId, bytes, sha256, approvedPackageSha256);
   return { bytes, sha256 };
 }
 
@@ -89,15 +100,15 @@ function savePrivateCapture(output, bytes) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [profile, approvedApiId, roleId, output] = process.argv.slice(2);
-    if (process.argv.length !== 6 || !profilePattern.test(profile ?? '') || !output?.endsWith('.json')) {
+    const [profile, approvedApiId, roleId, output, approvedPackageSha256] = process.argv.slice(2);
+    if ((process.argv.length !== 6 && process.argv.length !== 7) || !profilePattern.test(profile ?? '') || !output?.endsWith('.json')) {
       throw new Error('Expected an explicit AWS profile, approved API ID, IAM role ID and new private JSON file.');
     }
     const env = { ...process.env, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: 'true',
       AWS_EC2_METADATA_DISABLED: 'true', AWS_CLI_AUTO_PROMPT: 'off', AWS_MAX_ATTEMPTS: '1' };
     const invoke = args => execFileSync('aws', [...args, '--profile', profile, '--region', region,
       '--output', 'json', '--no-cli-pager'], { env, timeout: 20_000, maxBuffer: maxBytes, stdio: ['ignore', 'pipe', 'pipe'] });
-    const { bytes, sha256 } = collectMetadataGatewayReadback(approvedApiId, roleId, invoke);
+    const { bytes, sha256 } = collectMetadataGatewayReadback(approvedApiId, roleId, invoke, approvedPackageSha256);
     savePrivateCapture(output, bytes);
     console.log(JSON.stringify({ captureSha256: sha256, independentReviewRequired: true, deploymentAuthorized: false }));
   } catch {
