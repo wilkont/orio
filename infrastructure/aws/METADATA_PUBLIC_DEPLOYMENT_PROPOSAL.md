@@ -86,7 +86,15 @@ node scripts/collect-metadata-gateway-readback.mjs "$APPROVED_PROFILE" "$APPROVE
 node scripts/verify-metadata-gateway-readback.mjs "$APPROVED_API_ID" "$PRIVATE_CAPTURE_PATH" "$CAPTURE_SHA256" "$APPROVED_ZIP_SHA256"
 ```
 
-Independently pin the private capture digest. Check that the v3 gateway receipt and the full Lambda readback receipt report the same function revision and package SHA-256. The bracket covers the capture window. Confirm effective IAM and database permissions and public behavior separately. Gateway-only captures continue to use the v2 procedure above. [Lambda configuration readback](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunctionConfiguration.html)
+Independently pin the build receipt and both private capture digests. Pass the original evidence to the combined verifier so it can recheck the package, deployment, configuration and each digest. The command refuses a match when the captures report different Lambda revisions, including when both revisions report the approved ZIP.
+
+```sh
+node scripts/verify-metadata-release-binding.mjs "$APPROVED_API_ID" "$APPROVED_READER_GROUP" "$APPROVED_ZIP_SHA256" "$BUILD_RECEIPT" "$BUILD_RECEIPT_SHA256" "$PRIVATE_GATEWAY_CAPTURE" "$GATEWAY_CAPTURE_SHA256" "$PRIVATE_LAMBDA_CAPTURE" "$LAMBDA_CAPTURE_SHA256"
+```
+
+The receipt describes historical observations. The Gateway bracket covers the capture window. Because the integration invokes `$LATEST`, repeat the capture after a function or Gateway update and before using it for a release decision. Confirm effective IAM and database permissions, current public behavior and publication approval separately. Gateway-only captures continue to use the v2 procedure above. [Lambda configuration readback](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunctionConfiguration.html)
+
+The combined verifier reads bounded local files and makes no AWS calls. Supply digest pins recorded by the independent reviewer. It exits with an error when a pin, approved setting or revision differs. A successful receipt supplies correlation evidence for the release reviewer. Keep the original captures private. The paired fixture tests cover independently pinned revision drift and verify that the combined receipt omits private configuration values and ARNs.
 
 ## Acceptance and rollback
 

@@ -8,6 +8,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { metadataPackageProjection, verifyMetadataGatewayReadback } from '../scripts/verify-metadata-gateway-readback.mjs';
 import { collectMetadataGatewayReadback } from '../scripts/collect-metadata-gateway-readback.mjs';
+import { verifyMetadataLambdaReadback } from '../scripts/verify-metadata-lambda-readback.mjs';
+import { verifyMetadataReleaseBinding } from '../scripts/verify-metadata-release-binding.mjs';
+import { observation, readerGroup, receipt } from './fixtures/metadata-lambda-readback.mjs';
 
 const apiId = '0yer5gvdw3';
 const account = '720232346199';
@@ -72,6 +75,65 @@ function verify(capture) {
   const bytes = Buffer.from(JSON.stringify(capture));
   return verifyMetadataGatewayReadback(apiId, bytes, hash(bytes));
 }
+
+test('correlates separately pinned Gateway and full Lambda evidence to one read-only release revision', () => {
+  const gateway = fixture();
+  gateway.LambdaPackageBefore = packageObservation;
+  gateway.LambdaPackageAfter = packageObservation;
+  const gatewayBytes = Buffer.from(JSON.stringify(gateway));
+  const lambda = observation();
+  lambda.Configuration.RevisionId = packageObservation.RevisionId;
+  const lambdaBytes = Buffer.from(JSON.stringify(lambda));
+  const buildBytes = Buffer.from(JSON.stringify(receipt));
+  const pins = { apiId, readerGroup, packageSha256: packagePin, buildBytes, buildSha256: hash(buildBytes), gatewayBytes,
+    gatewaySha256: hash(gatewayBytes), lambdaBytes, lambdaSha256: hash(lambdaBytes) };
+  const bound = verifyMetadataReleaseBinding(pins);
+  assert.deepEqual(bound, {
+    schema: 'orio.metadata_release_binding.v1', apiEndpoint: endpoint, deploymentId: 'deploy123',
+    functionRevision: packageObservation.RevisionId, packageSha256: packagePin, buildReceiptSha256: pins.buildSha256,
+    gatewayCaptureSha256: pins.gatewaySha256,
+    lambdaCaptureSha256: pins.lambdaSha256, matchedDeployedGetPaths: 4, reservedConcurrentExecutions: 2,
+    historicalObservation: true, effectiveDatabaseGrantsVerified: false, financialExecutionEnabled: false, deploymentAuthorized: false,
+  });
+  assert.doesNotMatch(JSON.stringify(bound), /arn:aws|ORIO_DATABASE|subnet-/);
+
+  lambda.Configuration.RevisionId = 'fixture-different-revision';
+  const staleBytes = Buffer.from(JSON.stringify(lambda));
+  const stalePin = hash(staleBytes);
+  assert.equal(verifyMetadataLambdaReadback(receipt, packagePin, readerGroup, staleBytes, stalePin).functionRevision,
+    'fixture-different-revision');
+  assert.throws(() => verifyMetadataReleaseBinding({ ...pins, lambdaBytes: staleBytes, lambdaSha256: stalePin }),
+    /different function revisions/);
+  for (const pin of ['buildSha256', 'gatewaySha256', 'lambdaSha256']) {
+    assert.throws(() => verifyMetadataReleaseBinding({ ...pins, [pin]: 'b'.repeat(64) }), /independently recorded SHA-256/);
+  }
+  assert.throws(() => verifyMetadataReleaseBinding({ ...pins, packageSha256: undefined }), /approved metadata ZIP/);
+  const gatewayOnly = Buffer.from(JSON.stringify(fixture()));
+  assert.throws(() => verifyMetadataReleaseBinding({ ...pins, gatewayBytes: gatewayOnly, gatewaySha256: hash(gatewayOnly) }),
+    /both package observations/);
+
+  const directory = mkdtempSync(join(tmpdir(), 'orio-metadata-binding-'));
+  try {
+    const buildFile = join(directory, 'build.json');
+    const gatewayFile = join(directory, 'gateway.json');
+    const lambdaFile = join(directory, 'lambda.json');
+    writeFileSync(buildFile, JSON.stringify(receipt));
+    writeFileSync(gatewayFile, gatewayBytes);
+    writeFileSync(lambdaFile, lambdaBytes);
+    const script = fileURLToPath(new URL('../scripts/verify-metadata-release-binding.mjs', import.meta.url));
+    const command = [script, apiId, readerGroup, packagePin, buildFile, pins.buildSha256, gatewayFile, pins.gatewaySha256, lambdaFile];
+    const accepted = spawnSync(process.execPath, [...command, pins.lambdaSha256], { encoding: 'utf8' });
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.deepEqual(JSON.parse(accepted.stdout), bound);
+    writeFileSync(lambdaFile, staleBytes);
+    const refused = spawnSync(process.execPath, [...command, stalePin], { encoding: 'utf8' });
+    assert.equal(refused.status, 1);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, /different function revisions/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 function awsFixture(capture, { identityAccount = account, identityRoleId = roleId,
   exportFailure = false, policyChanged = false, callerChanged = false, packageReadbacks = [] } = {}) {
