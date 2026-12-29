@@ -154,16 +154,42 @@ function verifyPolicy(response, apiId) {
   requireMatch(isDeepStrictEqual([...seen].sort(), expected), 'Lambda invocation permissions differ from the four reviewed GET paths.');
 }
 
-export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha256) {
+const packageObservationKeys = ['CodeSha256', 'FunctionArn', 'LastUpdateStatus', 'PackageType', 'RevisionId', 'State', 'Version'];
+export const metadataPackageProjection = `{${packageObservationKeys.map(key => `${key}:${key}`).join(',')}}`;
+
+export function validateMetadataPackagePin(approvedPackageSha256) {
+  requireMatch(typeof approvedPackageSha256 === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(approvedPackageSha256),
+    'Pass the independently approved metadata ZIP SHA-256.');
+}
+
+export function verifyMetadataPackageObservation(observation, approvedPackageSha256) {
+  validateMetadataPackagePin(approvedPackageSha256);
+  requireMatch(isDeepStrictEqual(Object.keys(observation ?? {}).sort(), packageObservationKeys)
+    && observation.FunctionArn === functionArn && observation.Version === '$LATEST' && observation.PackageType === 'Zip'
+    && observation.State === 'Active' && observation.LastUpdateStatus === 'Successful'
+    && typeof observation.RevisionId === 'string' && /^[0-9a-z-]{1,128}(?![\s\S])/i.test(observation.RevisionId)
+    && observation.CodeSha256 === Buffer.from(approvedPackageSha256, 'hex').toString('base64'),
+  'Lambda did not report the exact active approved metadata package.');
+}
+
+export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha256, approvedPackageSha256) {
   requireMatch(typeof approvedApiId === 'string' && /^[a-z0-9]{10}(?![\s\S])/.test(approvedApiId),
     'Pass the independently approved API ID.');
   requireMatch(Buffer.isBuffer(bytes) && bytes.length <= maxBytes && typeof approvedSha256 === 'string'
     && createHash('sha256').update(bytes).digest('hex') === approvedSha256,
   'AWS capture differs from its independently recorded SHA-256.');
   const capture = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  requireMatch(isDeepStrictEqual(Object.keys(capture ?? {}).sort(),
-    ['Api', 'CallerAccount', 'Deployment', 'Integrations', 'LambdaPolicy', 'Routes', 'StageExport', 'StagesAfter', 'StagesBefore']),
-  'Pass only the projected read-only gateway and Lambda policy capture.');
+  const gatewayKeys = ['Api', 'CallerAccount', 'Deployment', 'Integrations', 'LambdaPolicy', 'Routes', 'StageExport', 'StagesAfter', 'StagesBefore'];
+  const withPackage = approvedPackageSha256 !== undefined;
+  const expectedKeys = withPackage ? [...gatewayKeys, 'LambdaPackageBefore', 'LambdaPackageAfter'].sort() : gatewayKeys;
+  requireMatch(isDeepStrictEqual(Object.keys(capture ?? {}).sort(), expectedKeys),
+    'Pass only the projected read-only gateway evidence and, when requested, both package observations.');
+  if (withPackage) {
+    verifyMetadataPackageObservation(capture.LambdaPackageBefore, approvedPackageSha256);
+    verifyMetadataPackageObservation(capture.LambdaPackageAfter, approvedPackageSha256);
+    requireMatch(isDeepStrictEqual(capture.LambdaPackageBefore, capture.LambdaPackageAfter),
+      'The metadata Lambda revision changed during the gateway capture.');
+  }
   const { Api: api, Deployment: deployment, Integrations: integrations, Routes: routes } = capture;
   const expectedEndpoint = `https://${approvedApiId}.execute-api.${region}.amazonaws.com`;
   const cors = api?.CorsConfiguration;
@@ -203,23 +229,26 @@ export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha2
   verifyPolicy(capture.LambdaPolicy, approvedApiId);
 
   return {
-    schema: 'orio.metadata_gateway_readback.v2',
+    schema: withPackage ? 'orio.metadata_gateway_readback.v3' : 'orio.metadata_gateway_readback.v2',
     apiEndpoint: expectedEndpoint,
     deploymentId: stage.deploymentId,
     captureSha256: approvedSha256,
     matchedPublicGetPaths: routeKeys.length,
     matchedDeployedGetPaths: routeKeys.length,
+    ...(withPackage ? { packageSha256: approvedPackageSha256,
+      functionRevision: capture.LambdaPackageBefore.RevisionId } : {}),
     deploymentAuthorized: false,
   };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [apiId, capturePath, sha256] = process.argv.slice(2);
-    requireMatch(process.argv.length === 5, 'Pass the approved API ID, projected AWS capture and capture SHA-256.');
+    const [apiId, capturePath, sha256, approvedPackageSha256] = process.argv.slice(2);
+    requireMatch(process.argv.length === 5 || process.argv.length === 6,
+      'Pass the approved API ID, projected AWS capture, capture SHA-256 and optional approved ZIP SHA-256.');
     const file = statSync(capturePath);
     requireMatch(file.isFile() && file.size <= maxBytes, 'Expected a bounded local JSON input.');
-    console.log(JSON.stringify(verifyMetadataGatewayReadback(apiId, readFileSync(capturePath), sha256), null, 2));
+    console.log(JSON.stringify(verifyMetadataGatewayReadback(apiId, readFileSync(capturePath), sha256, approvedPackageSha256), null, 2));
   } catch (error) {
     console.error(error instanceof VerificationError ? error.message : 'Gateway observation refused.');
     process.exitCode = 1;

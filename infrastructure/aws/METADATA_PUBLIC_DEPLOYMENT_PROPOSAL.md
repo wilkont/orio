@@ -77,6 +77,17 @@ stage of the approved API. Compare the live public response receipt separately.
 Effective database grants and release authorization require their own evidence.
 [Export a deployed HTTP API stage](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-export.html) · [API Gateway Lambda invocation policy](https://docs.aws.amazon.com/lambda/latest/dg/services-apigateway.html).
 
+### Bind the Gateway capture to the approved Lambda package
+
+Pass the independently reviewed metadata ZIP SHA-256 as the final argument to both commands. Use the scoped observer with `lambda:GetFunctionConfiguration` on the reviewed metadata function. The collector requests only the function identity, revision, code digest and state fields. It checks the exact active ZIP and revision before the first stage read and after the final stage read.
+
+```sh
+node scripts/collect-metadata-gateway-readback.mjs "$APPROVED_PROFILE" "$APPROVED_API_ID" "$APPROVED_ROLE_ID" "$PRIVATE_CAPTURE_PATH" "$APPROVED_ZIP_SHA256"
+node scripts/verify-metadata-gateway-readback.mjs "$APPROVED_API_ID" "$PRIVATE_CAPTURE_PATH" "$CAPTURE_SHA256" "$APPROVED_ZIP_SHA256"
+```
+
+Independently pin the private capture digest. Check that the v3 gateway receipt and the full Lambda readback receipt report the same function revision and package SHA-256. The bracket covers the capture window. Confirm effective IAM and database permissions and public behavior separately. Gateway-only captures continue to use the v2 procedure above. [Lambda configuration readback](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunctionConfiguration.html)
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.
