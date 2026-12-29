@@ -25,6 +25,8 @@ try{
  await writeFile(userConfig,'');await writeFile(globalConfig,'');
  const npmCli=process.platform==='win32'?join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js'):resolve(dirname(process.execPath),'../lib/node_modules/npm/bin/npm-cli.js');
  execFileSync(process.execPath,[npmCli,'ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/','--userconfig='+userConfig,'--globalconfig='+globalConfig],{cwd:stage,stdio:'inherit'});
+ // Keep the reviewed root lockfile, but omit npm's generated install-state metadata.
+ await rm(join(stage,'node_modules/.package-lock.json'),{force:true});
  // Import the actual compiled entry with pinned CA and production-only modules.
  // Rejected routes cannot reach token generation, AWS or the database.
  execFileSync(process.execPath,['--input-type=module','-e',`import assert from 'node:assert/strict';const {handler}=await import('./src/metadata-lambda-entry.js');assert.equal((await handler({version:'2.0',rawPath:'/v1/settlement',rawQueryString:'',requestContext:{http:{method:'GET'}}})).statusCode,404);console.log('COMPILED_METADATA_ENTRY_SMOKE_PASSED');`],{cwd:stage,stdio:'inherit',env:{AWS_REGION:'us-east-1',AWS_LAMBDA_FUNCTION_NAME:'orio-spc-3-protocol-metadata',ORIO_METADATA_MODE:'READ_ONLY_IAM',ORIO_DATABASE_HOST:'orio-spc-3-ledger-ledgerdatabase-sdrgecp35snc.cpa8oeo62tiq.us-east-1.rds.amazonaws.com',ORIO_DATABASE_NAME:'orio_control',ORIO_DATABASE_USER:'orio_protocol_reader'}});

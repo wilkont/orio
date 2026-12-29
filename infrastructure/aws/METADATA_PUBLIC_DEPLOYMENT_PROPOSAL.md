@@ -18,7 +18,7 @@ Before publication, verify the exact deployed package and three-table database a
 
 ## Candidate package custody
 
-Qualification logs the Lambda package SHA-256 and the locked dependency SHA-256. Rebuild the exact reviewed source privately with the qualification Node version using `node scripts/build-metadata-lambda.mjs <new-private-output.zip>` from `services/control-foundation`. The builder uses uncompressed entries and fixed ZIP metadata so the same entry bytes produce the same package digest across supported build hosts. Compare the rebuilt digest with the successful hosted qualification receipt before retaining the exact ZIP in the owner-only versioned artifact store or proposing a code update. Existing deployed package digests remain the records for their original revisions. Package equality does not authorize deployment.
+Qualification logs the Lambda package SHA-256 and the locked dependency SHA-256. Rebuild the exact reviewed source privately with the qualification Node version using `node scripts/build-metadata-lambda.mjs <new-private-output.zip>` from `services/control-foundation`. The builder uses uncompressed entries and fixed ZIP metadata. It includes the committed lockfile and omits npm-generated install-state metadata. Verify byte equality before approving an archive built on a different host. Compare the rebuilt digest with the successful hosted qualification receipt before retaining the exact ZIP in the owner-only versioned artifact store or proposing a code update. Existing deployed package digests remain the records for their original revisions. Package equality does not authorize deployment.
 
 ## Acceptance and rollback
 
