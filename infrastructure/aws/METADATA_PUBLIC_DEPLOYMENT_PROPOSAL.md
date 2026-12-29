@@ -28,6 +28,28 @@ node scripts/verify-metadata-lambda-readback.mjs build-receipt.json APPROVED_ZIP
 
 The receipt verifies the captured code digest, package size, read-only configuration, private placement, and reserved concurrency. It does not publish code or verify the API integration, effective IAM and database grants, or public responses. Perform those checks separately against the same approved deployment. [AWS Lambda GetFunction](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html).
 
+### Gateway and invocation readback
+
+Use the approved regional read-only AWS session. Record the approved API ID independently
+of the capture. Capture `CallerAccount` from STS, then collect the complete `get-stages`
+response as `StagesBefore`. Collect `get-api` as `Api`, `get-deployment` for the
+observed deployment ID as `Deployment`, `get-integrations` as `Integrations`,
+`get-routes` as `Routes`, and the unqualified metadata function's `get-policy`
+response as `LambdaPolicy`. Finally, collect `get-stages` again as `StagesAfter`.
+Preserve the complete inner AWS service responses, including pagination markers
+and the Lambda policy revision. Keep the JSON private and have an independent
+reviewer record its SHA-256.
+
+```sh
+node scripts/verify-metadata-gateway-readback.mjs APPROVED_API_ID captured-gateway.json CAPTURE_SHA256
+```
+
+The receipt checks the captured route and integration inventory, restricted
+invocation policy, and unchanged deployed stage across the observation. Compare
+the specific stage export and the live public response receipt separately.
+Effective database grants and release authorization require their own evidence.
+[Export a deployed HTTP API stage](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-export.html) · [API Gateway Lambda invocation policy](https://docs.aws.amazon.com/lambda/latest/dg/services-apigateway.html).
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.
