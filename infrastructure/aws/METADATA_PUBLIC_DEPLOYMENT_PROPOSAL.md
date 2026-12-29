@@ -109,6 +109,18 @@ node scripts/qualify-metadata-public-binding.mjs "$APPROVED_PROFILE" "$APPROVED_
 
 The command uses the existing read-only AWS actions and public GETs. Use an approved observation window and keep the new receipt in a restricted directory outside the checkout. It preserves the original Gateway capture bytes in Base64 with their SHA-256 digests for independent review. Both captures and the public probe carry start and finish times. The pair confirms matching observations at those points in time. The receipt carries no direct database-grant evidence or per-response revision marker. The full Lambda configuration digest remains independently pinned. Keep financial execution and deployment authorization disabled.
 
+### Read back effective database grants for the metadata reader
+
+Run the observer from `services/control-foundation` on an approved private host with a network path to the metadata database. Use scoped operator credentials authorized for `rds-db:connect` as `orio_protocol_reader`. Place `config/rds-ca.pem` from the independently reviewed metadata package beside the source. The command checks its pinned digest before connecting.
+
+```sh
+node scripts/verify-metadata-reader-grants.ts --observe --binding-receipt-sha256 "$RELEASE_BINDING_RECEIPT_SHA256"
+```
+
+The command uses the same pinned database target, TLS verification, and per-connection RDS IAM token path as the metadata Lambda. In one rolled-back read-only transaction it verifies the database, active and session users, primary status, and TLS, then applies the same reader authority guard as the Lambda. Identity mismatches, missing or excess grants, and connection failures stop the observation.
+
+Retain the bounded JSON receipt outside the checkout and record its digest for independent review. The optional `--binding-receipt-sha256` flag records a reference to the separately reviewed package and Gateway or public-binding receipt. Compare the two receipts independently. Verify deployed Lambda IAM, package, Gateway binding and public behavior separately, and repeat the database observation before relying on it for release. A successful receipt records the database session and its effective privileges at the time of the check. Financial execution requires its own approval.
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.
