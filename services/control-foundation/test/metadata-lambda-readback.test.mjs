@@ -1,54 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import template from '../../../infrastructure/aws/metadata-private-lambda.json' with { type: 'json' };
 import { verifyMetadataLambdaReadback } from '../scripts/verify-metadata-lambda-readback.mjs';
-
-const account = '720232346199';
-const region = 'us-east-1';
-const readerGroup = 'sg-0123456789abcdef0';
-const sha256 = 'a'.repeat(64);
-const fn = template.Resources.MetadataFunction.Properties;
-const receipt = {
-  kind: 'ORIO_METADATA_LAMBDA_BUILD',
-  sha256,
-  codeSha256Base64: Buffer.from(sha256, 'hex').toString('base64'),
-  bytes: 100,
-  runtime: fn.Runtime,
-  handler: fn.Handler,
-  databaseAuthority: 'THREE_REGISTRY_TABLES_ONLY',
-  financialExecutionEnabled: false,
-};
-
-function observation() {
-  return {
-    Configuration: {
-      FunctionArn: `arn:aws:lambda:${region}:${account}:function:${fn.FunctionName}`,
-      FunctionName: fn.FunctionName,
-      RevisionId: 'fixture-revision',
-      Version: '$LATEST',
-      LastUpdateStatus: 'Successful',
-      State: 'Active',
-      CodeSha256: receipt.codeSha256Base64,
-      CodeSize: receipt.bytes,
-      PackageType: 'Zip',
-      Runtime: fn.Runtime,
-      Handler: fn.Handler,
-      Role: `arn:aws:iam::${account}:role/${template.Resources.MetadataRole.Properties.RoleName}`,
-      MemorySize: fn.MemorySize,
-      Timeout: fn.Timeout,
-      Architectures: [...fn.Architectures],
-      Environment: structuredClone(fn.Environment),
-      VpcConfig: {
-        VpcId: template.Resources.ReaderSecurityGroup.Properties.VpcId,
-        SecurityGroupIds: [readerGroup],
-        SubnetIds: [...fn.VpcConfig.SubnetIds].reverse(),
-        Ipv6AllowedForDualStack: false,
-      },
-    },
-    Concurrency: { ReservedConcurrentExecutions: fn.ReservedConcurrentExecutions },
-  };
-}
+import { observation, readerGroup, receipt, sha256 } from './fixtures/metadata-lambda-readback.mjs';
 
 function verify(capture, build = receipt, packagePin = sha256, capturePin) {
   const bytes = Buffer.from(JSON.stringify(capture));

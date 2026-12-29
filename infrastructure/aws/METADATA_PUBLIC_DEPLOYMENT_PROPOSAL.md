@@ -86,7 +86,13 @@ node scripts/collect-metadata-gateway-readback.mjs "$APPROVED_PROFILE" "$APPROVE
 node scripts/verify-metadata-gateway-readback.mjs "$APPROVED_API_ID" "$PRIVATE_CAPTURE_PATH" "$CAPTURE_SHA256" "$APPROVED_ZIP_SHA256"
 ```
 
-Independently pin the private capture digest. Check that the v3 gateway receipt and the full Lambda readback receipt report the same function revision and package SHA-256. The bracket covers the capture window. Confirm effective IAM and database permissions and public behavior separately. Gateway-only captures continue to use the v2 procedure above. [Lambda configuration readback](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunctionConfiguration.html)
+Independently pin both private capture digests. Pass the build receipt and both original captures to the combined verifier so it can recheck the package, deployment, configuration and each digest. The command refuses a match when the captures report different Lambda revisions, including when both revisions report the approved ZIP.
+
+```sh
+node scripts/verify-metadata-release-binding.mjs "$APPROVED_API_ID" "$APPROVED_READER_GROUP" "$APPROVED_ZIP_SHA256" "$BUILD_RECEIPT" "$PRIVATE_GATEWAY_CAPTURE" "$GATEWAY_CAPTURE_SHA256" "$PRIVATE_LAMBDA_CAPTURE" "$LAMBDA_CAPTURE_SHA256"
+```
+
+The revision comparison binds these observations. The Gateway bracket covers the capture window. Confirm effective IAM and database permissions, current public behavior and publication approval separately. Gateway-only captures continue to use the v2 procedure above. [Lambda configuration readback](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunctionConfiguration.html)
 
 ## Acceptance and rollback
 
