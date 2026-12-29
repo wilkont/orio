@@ -20,6 +20,14 @@ Before publication, verify the exact deployed package and three-table database a
 
 Qualification logs the Lambda package SHA-256 and the locked dependency SHA-256. Rebuild the exact reviewed source privately with the qualification Node version using `node scripts/build-metadata-lambda.mjs <new-private-output.zip>` from `services/control-foundation`. The builder uses uncompressed entries and fixed ZIP metadata. It includes the committed lockfile and omits npm-generated install-state metadata. Verify byte equality before approving an archive built on a different host. Compare the rebuilt digest with the successful hosted qualification receipt before retaining the exact ZIP in the owner-only versioned artifact store or proposing a code update. Existing deployed package digests remain the records for their original revisions. Package equality does not authorize deployment.
 
+After an authorized update, the scoped AWS observer captures the unqualified metadata function with `GetFunction`, projecting only `{Configuration:Configuration,Concurrency:Concurrency}` to omit the temporary code URL. Keep the capture private and independently record its SHA-256 and the live reader security group ID from the approved stack. From `services/control-foundation`, compare the capture to the independently approved ZIP:
+
+```sh
+node scripts/verify-metadata-lambda-readback.mjs build-receipt.json APPROVED_ZIP_SHA256 APPROVED_READER_SECURITY_GROUP captured-function.json CAPTURE_SHA256
+```
+
+The receipt verifies the captured code digest, package size, read-only configuration, private placement, and reserved concurrency. It does not publish code or verify the API integration, effective IAM and database grants, or public responses. Perform those checks separately against the same approved deployment. [AWS Lambda GetFunction](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html).
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.
