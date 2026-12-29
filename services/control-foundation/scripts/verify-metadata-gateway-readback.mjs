@@ -10,15 +10,15 @@ const resources = template.Resources;
 const apiPlan = resources.MetadataApi.Properties;
 const integrationPlan = resources.MetadataIntegration.Properties;
 const stagePlan = resources.MetadataStage.Properties;
-const routeKeys = Object.values(resources).filter(resource => resource.Type === 'AWS::ApiGatewayV2::Route')
+const routeKeys = ['GET /health', 'GET /ready', 'GET /v1/protocol/master', 'GET /v1/protocol/policy'];
+const templateRouteKeys = Object.values(resources).filter(resource => resource.Type === 'AWS::ApiGatewayV2::Route')
   .map(resource => resource.Properties.RouteKey).sort();
 const functionArn = integrationPlan.IntegrationUri;
 const maxBytes = 64 * 1024;
 const idPattern = /^[a-z0-9]{1,64}(?![\s\S])/;
 
 if (functionArn !== `arn:aws:lambda:${region}:${account}:function:orio-spc-3-protocol-metadata`
-  || routeKeys.length !== 4 || new Set(routeKeys).size !== 4
-  || !routeKeys.every(key => /^GET \/[a-z0-9/-]+(?![\s\S])/.test(key))) {
+  || !isDeepStrictEqual(templateRouteKeys, routeKeys)) {
   throw new Error('Update the verifier independently before changing the reviewed metadata API template.');
 }
 
@@ -31,7 +31,17 @@ const emptyObject = value => value === undefined || (value != null && !Array.isA
   && typeof value === 'object' && Object.keys(value).length === 0);
 const emptyArray = value => value === undefined || (Array.isArray(value) && value.length === 0);
 const disallowed = value => value === undefined || value === false;
-const one = value => value?.Items?.length === 1 && Array.isArray(value.Items) && !value.NextToken ? value.Items[0] : null;
+const one = value => Array.isArray(value?.Items) && value.Items.length === 1 && value.NextToken === undefined ? value.Items[0] : null;
+const onlyKeys = (object, keys) => object != null && typeof object === 'object' && !Array.isArray(object)
+  && Object.keys(object).every(key => keys.includes(key));
+
+function approvedCors(origins, methods, credentials, maxAge, headers, exposed) {
+  return Array.isArray(origins) && origins.every(origin => typeof origin === 'string')
+    && isDeepStrictEqual([...origins].sort(), [...apiPlan.CorsConfiguration.AllowOrigins].sort())
+    && isDeepStrictEqual(methods, apiPlan.CorsConfiguration.AllowMethods)
+    && disallowed(credentials) && maxAge === apiPlan.CorsConfiguration.MaxAge
+    && emptyArray(headers) && emptyArray(exposed);
+}
 
 function approvedStage(inventory) {
   const stage = one(inventory);
@@ -46,6 +56,70 @@ function approvedStage(inventory) {
     && emptyObject(stage.RouteSettings) && emptyObject(stage.StageVariables) && emptyObject(stage.AccessLogSettings),
   'Gateway stage inventory or settings differ from the reviewed public metadata plan.');
   return { deploymentId: stage.DeploymentId, updatedAt: stage.LastUpdatedDate };
+}
+
+function verifyStageExport(exported, apiId, expectedEndpoint) {
+  const document = exported?.Definition;
+  const paths = routeKeys.map(key => key.slice(4));
+  requireMatch(onlyKeys(exported, ['ApiId', 'StageName', 'Definition'])
+    && exported.ApiId === apiId && exported.StageName === stagePlan.StageName
+    && onlyKeys(document, ['openapi', 'info', 'servers', 'paths', 'components', 'security', 'tags',
+      'x-amazon-apigateway-cors', 'x-amazon-apigateway-importexport-version'])
+    && typeof document.openapi === 'string' && /^3\.0\.\d+(?![\s\S])/.test(document.openapi)
+    && (document['x-amazon-apigateway-importexport-version'] === undefined
+      || document['x-amazon-apigateway-importexport-version'] === '1.0')
+    && emptyArray(document.security) && onlyKeys(document.paths, paths)
+    && Object.keys(document.paths).length === paths.length,
+  'The deployed stage export is absent or differs from the reviewed OpenAPI routes.');
+
+  const server = Array.isArray(document.servers) && document.servers.length === 1 ? document.servers[0] : null;
+  requireMatch(onlyKeys(server, ['url', 'description', 'variables'])
+    && (([expectedEndpoint, expectedEndpoint + '/'].includes(server.url) && emptyObject(server.variables))
+      || (server.url === expectedEndpoint + '/{basePath}' && onlyKeys(server.variables, ['basePath'])
+        && onlyKeys(server.variables.basePath, ['default', 'description']) && server.variables.basePath.default === '')),
+  'The deployed stage export identifies a different API endpoint.');
+
+  const cors = document['x-amazon-apigateway-cors'];
+  requireMatch(onlyKeys(cors, ['allowOrigins', 'allowMethods', 'allowCredentials', 'maxAge', 'allowHeaders', 'exposeHeaders'])
+    && approvedCors(cors.allowOrigins, cors.allowMethods, cors.allowCredentials, cors.maxAge, cors.allowHeaders, cors.exposeHeaders),
+  'The deployed stage export has different CORS settings.');
+
+  const integrationsKey = 'x-amazon-apigateway-integrations';
+  const components = document.components === undefined ? {} : document.components;
+  requireMatch(onlyKeys(components, [integrationsKey, 'schemas']) && emptyObject(components.schemas),
+    'The deployed stage export contains unexpected components.');
+  const shared = components[integrationsKey];
+  const sharedNames = Object.keys(shared ?? {});
+  requireMatch(shared === undefined || (sharedNames.length === 1 && onlyKeys(shared, [sharedNames[0]])
+    && /^[a-zA-Z0-9_.-]{1,64}(?![\s\S])/.test(sharedNames[0])),
+  'The deployed stage export contains unexpected components.');
+
+  const integrationUri = `arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${functionArn}/invocations`;
+  for (const path of paths) {
+    const pathItem = document.paths[path];
+    const operation = pathItem?.get;
+    requireMatch(onlyKeys(pathItem, ['get'])
+      && onlyKeys(operation, ['operationId', 'summary', 'description', 'responses', 'tags',
+        'security', 'parameters', 'x-amazon-apigateway-integration'])
+      && emptyArray(operation.security) && emptyArray(operation.parameters),
+    'The deployed stage export contains an unexpected method or authorization setting.');
+    const extension = operation['x-amazon-apigateway-integration'];
+    if (shared !== undefined) {
+      requireMatch(isDeepStrictEqual(extension, { $ref: `#/components/${integrationsKey}/${sharedNames[0]}` }),
+        'The deployed stage export contains an unexpected integration reference.');
+    }
+    const integration = shared === undefined ? extension : shared[sharedNames[0]];
+    requireMatch(onlyKeys(integration, ['type', 'httpMethod', 'uri', 'payloadFormatVersion', 'timeoutInMillis',
+      'connectionType', 'passthroughBehavior'])
+      && integration.type === integrationPlan.IntegrationType.toLowerCase()
+      && integration.httpMethod === integrationPlan.IntegrationMethod
+      && [functionArn, integrationUri].includes(integration.uri)
+      && integration.payloadFormatVersion === integrationPlan.PayloadFormatVersion
+      && integration.timeoutInMillis === integrationPlan.TimeoutInMillis
+      && (integration.connectionType === undefined || integration.connectionType === 'INTERNET')
+      && (integration.passthroughBehavior === undefined || integration.passthroughBehavior === 'when_no_match'),
+    'The deployed stage export does not invoke the reviewed metadata function directly.');
+  }
 }
 
 function verifyPolicy(response, apiId) {
@@ -85,7 +159,7 @@ export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha2
   'AWS capture differs from its independently recorded SHA-256.');
   const capture = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   requireMatch(isDeepStrictEqual(Object.keys(capture ?? {}).sort(),
-    ['Api', 'CallerAccount', 'Deployment', 'Integrations', 'LambdaPolicy', 'Routes', 'StagesAfter', 'StagesBefore']),
+    ['Api', 'CallerAccount', 'Deployment', 'Integrations', 'LambdaPolicy', 'Routes', 'StageExport', 'StagesAfter', 'StagesBefore']),
   'Pass only the projected read-only gateway and Lambda policy capture.');
   const { Api: api, Deployment: deployment, Integrations: integrations, Routes: routes } = capture;
   const expectedEndpoint = `https://${approvedApiId}.execute-api.${region}.amazonaws.com`;
@@ -93,17 +167,16 @@ export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha2
   requireMatch(capture.CallerAccount === account && api?.ApiId === approvedApiId && api.ApiEndpoint === expectedEndpoint
     && api.Name === apiPlan.Name && api.ProtocolType === apiPlan.ProtocolType && api.IpAddressType === apiPlan.IpAddressType
     && (api.RouteSelectionExpression === undefined || api.RouteSelectionExpression === '$request.method $request.path')
-    && api.DisableExecuteApiEndpoint === false && Array.isArray(cors?.AllowOrigins)
-    && isDeepStrictEqual([...cors.AllowOrigins].sort(), [...apiPlan.CorsConfiguration.AllowOrigins].sort())
-    && isDeepStrictEqual(cors.AllowMethods, apiPlan.CorsConfiguration.AllowMethods)
-    && disallowed(cors.AllowCredentials) && cors.MaxAge === apiPlan.CorsConfiguration.MaxAge
-    && emptyArray(cors.AllowHeaders) && emptyArray(cors.ExposeHeaders),
+    && api.DisableExecuteApiEndpoint === false
+    && approvedCors(cors?.AllowOrigins, cors?.AllowMethods, cors?.AllowCredentials, cors?.MaxAge,
+      cors?.AllowHeaders, cors?.ExposeHeaders),
   'Gateway endpoint, account or CORS settings differ from the reviewed public metadata plan.');
 
   const stage = approvedStage(capture.StagesBefore);
   requireMatch(isDeepStrictEqual(approvedStage(capture.StagesAfter), stage) && deployment?.DeploymentId === stage.deploymentId
     && deployment.DeploymentStatus === 'DEPLOYED' && deployment.AutoDeployed === true,
   'The default stage did not report the same deployed revision across the capture.');
+  verifyStageExport(capture.StageExport, approvedApiId, expectedEndpoint);
 
   const integration = one(integrations);
   requireMatch(typeof integration?.IntegrationId === 'string' && idPattern.test(integration.IntegrationId)
@@ -116,7 +189,7 @@ export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha2
     && emptyObject(integration.RequestParameters) && emptyObject(integration.RequestTemplates)
     && emptyObject(integration.ResponseParameters),
   'Gateway integration is not the reviewed direct invocation of the metadata function.');
-  requireMatch(!routes?.NextToken && Array.isArray(routes?.Items) && routes.Items.length === routeKeys.length
+  requireMatch(routes?.NextToken === undefined && Array.isArray(routes?.Items) && routes.Items.length === routeKeys.length
     && isDeepStrictEqual(routes.Items.map(route => route?.RouteKey).sort(), routeKeys)
     && new Set(routes.Items.map(route => route.RouteId)).size === routeKeys.length
     && routes.Items.every(route => route.Target === 'integrations/' + integration.IntegrationId
@@ -127,11 +200,12 @@ export function verifyMetadataGatewayReadback(approvedApiId, bytes, approvedSha2
   verifyPolicy(capture.LambdaPolicy, approvedApiId);
 
   return {
-    schema: 'orio.metadata_gateway_readback.v1',
+    schema: 'orio.metadata_gateway_readback.v2',
     apiEndpoint: expectedEndpoint,
     deploymentId: stage.deploymentId,
     captureSha256: approvedSha256,
     matchedPublicGetPaths: routeKeys.length,
+    matchedDeployedGetPaths: routeKeys.length,
     deploymentAuthorized: false,
   };
 }

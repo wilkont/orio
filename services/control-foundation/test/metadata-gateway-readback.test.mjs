@@ -15,6 +15,28 @@ const functionArn = `arn:aws:lambda:us-east-1:${account}:function:orio-spc-3-pro
 const paths = ['/health', '/ready', '/v1/protocol/policy', '/v1/protocol/master'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
+const integrationExtension = 'x-amazon-apigateway-integration';
+const sharedExtension = 'x-amazon-apigateway-integrations';
+function deployedDefinition() {
+  const integration = { type: 'aws_proxy', httpMethod: 'POST', payloadFormatVersion: '2.0', timeoutInMillis: 10000,
+    uri: `arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/${functionArn}/invocations`,
+    connectionType: 'INTERNET' };
+  return {
+    openapi: '3.0.1',
+    info: { title: 'orio-spc-3-public-protocol-metadata', version: '1' },
+    servers: [{ url: endpoint + '/{basePath}', variables: { basePath: { default: '' } } }],
+    paths: Object.fromEntries(paths.map(path => [path, { get: {
+      responses: { default: { description: 'Default response' } },
+      [integrationExtension]: { $ref: `#/components/${sharedExtension}/metadata42` },
+    } }])),
+    components: { [sharedExtension]: { metadata42: integration } },
+    'x-amazon-apigateway-cors': {
+      allowOrigins: ['https://www.orio.io', 'https://orio.io'], allowMethods: ['GET'], maxAge: 300,
+    },
+    'x-amazon-apigateway-importexport-version': '1.0',
+  };
+}
+
 function fixture() {
   const stage = { StageName: '$default', AutoDeploy: true, DeploymentId: 'deploy123', LastUpdatedDate: '2026-12-29T05:00:00Z',
     DefaultRouteSettings: { ThrottlingBurstLimit: 2, ThrottlingRateLimit: 1, DetailedMetricsEnabled: false },
@@ -27,6 +49,7 @@ function fixture() {
       } },
     StagesBefore: { Items: [structuredClone(stage)] },
     StagesAfter: { Items: [structuredClone(stage)] },
+    StageExport: { ApiId: apiId, StageName: '$default', Definition: deployedDefinition() },
     Deployment: { DeploymentId: stage.DeploymentId, DeploymentStatus: 'DEPLOYED', AutoDeployed: true },
     Routes: { Items: paths.map((path, i) => ({ RouteId: 'route' + i, RouteKey: 'GET ' + path, AuthorizationType: 'NONE', Target: 'integrations/metadata42' })) },
     Integrations: { Items: [{ IntegrationId: 'metadata42', IntegrationType: 'AWS_PROXY', IntegrationMethod: 'POST',
@@ -48,11 +71,48 @@ test('matches the approved metadata gateway and emits only bounded deployment ev
   const capture = fixture();
   const result = verify(capture);
   assert.deepEqual(result, {
-    schema: 'orio.metadata_gateway_readback.v1', apiEndpoint: endpoint, deploymentId: 'deploy123',
-    captureSha256: hash(Buffer.from(JSON.stringify(capture))), matchedPublicGetPaths: 4, deploymentAuthorized: false,
+    schema: 'orio.metadata_gateway_readback.v2', apiEndpoint: endpoint, deploymentId: 'deploy123',
+    captureSha256: hash(Buffer.from(JSON.stringify(capture))), matchedPublicGetPaths: 4, matchedDeployedGetPaths: 4,
+    deploymentAuthorized: false,
   });
   assert.doesNotMatch(JSON.stringify(result), /InvokeMetadata|arn:aws|orio\.io|metadata42/);
   assert.throws(() => verifyMetadataGatewayReadback(apiId, Buffer.from('{}'), 'b'.repeat(64)), /capture differs/);
+});
+
+test('accepts documented inline integrations and a literal default-stage endpoint', () => {
+  const capture = fixture();
+  const doc = capture.StageExport.Definition;
+  const inline = { ...doc.components[sharedExtension].metadata42, uri: functionArn };
+  delete doc.components;
+  doc.servers = [{ url: endpoint }];
+  for (const path of paths) doc.paths[path].get[integrationExtension] = structuredClone(inline);
+  assert.equal(verify(capture).matchedDeployedGetPaths, 4);
+});
+
+test('refuses a changed deployed API even if the current API inventory matches', () => {
+  const changes = [
+    [capture => { delete capture.StageExport; }, /projected read-only/],
+    [capture => { capture.StageExport.StageName = 'preview'; }, /reviewed OpenAPI routes/],
+    [capture => { capture.StageExport.ApiId = 'different1'; }, /reviewed OpenAPI routes/],
+    [(_capture, doc) => { delete doc.paths['/ready']; }, /reviewed OpenAPI routes/],
+    [(_capture, doc) => { doc.paths['/ready'].post = {}; }, /unexpected method/],
+    [(_capture, doc) => { doc.paths['/ready'].get.security = [{ authorizer: [] }]; }, /authorization/],
+    [(_capture, doc) => { doc.paths['/ready'].get[integrationExtension].$ref = 'https://example.test/integration'; }, /integration reference/],
+    [(_capture, doc) => { doc.servers[0].variables.basePath.default = 'preview'; }, /different API endpoint/],
+    [(_capture, doc) => { doc['x-amazon-apigateway-cors'].allowOrigins.push('*'); }, /different CORS/],
+    [(_capture, doc) => { doc['x-amazon-apigateway-cors'].allowOrigins.push({ toString: false }); }, /different CORS/],
+    [(_capture, doc) => { doc.components.securitySchemes = {}; }, /unexpected components/],
+    [(_capture, doc) => { doc.components.schemas = { Other: {} }; }, /unexpected components/],
+    [(_capture, doc) => { doc.components[sharedExtension].extra = {}; }, /unexpected components/],
+    [(_capture, doc) => { doc.components[sharedExtension].metadata42.uri = functionArn + ':preview'; }, /function directly/],
+    [(_capture, doc) => { doc.components[sharedExtension].metadata42.timeoutInMillis = 30000; }, /function directly/],
+    [(_capture, doc) => { doc.components[sharedExtension].metadata42.requestParameters = {}; }, /function directly/],
+  ];
+  for (const [change, message] of changes) {
+    const capture = fixture();
+    change(capture, capture.StageExport.Definition);
+    assert.throws(() => verify(capture), message);
+  }
 });
 
 test('rejects changed controls even if the modified capture is independently pinned', () => {
@@ -61,17 +121,20 @@ test('rejects changed controls even if the modified capture is independently pin
     [r => { r.Api.ApiEndpoint += '/another'; }, /endpoint, account or CORS/],
     [r => { r.Api.CorsConfiguration.AllowOrigins.push('*'); }, /endpoint, account or CORS/],
     [r => { r.StagesBefore.Items.push({ StageName: 'other' }); }, /stage inventory/],
+    [r => { r.StagesBefore.NextToken = false; }, /stage inventory/],
     [r => { r.StagesBefore.Items[0].DefaultRouteSettings.ThrottlingBurstLimit++; }, /stage inventory/],
     [r => { r.StagesAfter.Items[0].RouteSettings['GET /ready'] = {}; }, /stage inventory/],
     [r => { r.StagesAfter.Items[0].DeploymentId = 'another'; }, /same deployed revision/],
     [r => { r.StagesAfter.Items[0].LastUpdatedDate = '2026-12-29T05:01:00Z'; }, /same deployed revision/],
     [r => { r.Deployment.DeploymentStatus = 'PENDING'; }, /same deployed revision/],
     [r => { r.Routes.NextToken = 'truncated'; }, /route inventory/],
+    [r => { r.Routes.NextToken = 0; }, /route inventory/],
     [r => { r.Routes.Items[0].RouteKey = '$default'; }, /route inventory/],
     [r => { r.Routes.Items[0].Target = 'integrations/other'; }, /route inventory/],
     [r => { delete r.Routes.Items[0].RouteId; }, /route inventory/],
     [r => { r.Routes.Items[0].AuthorizerId = 'unexpected'; }, /route inventory/],
     [r => { r.Integrations.Items[0].IntegrationUri += ':1'; }, /reviewed direct invocation/],
+    [r => { r.Integrations.NextToken = null; }, /reviewed direct invocation/],
     [r => { r.Integrations.Items[0].RequestParameters = { 'overwrite:path': '/other' }; }, /reviewed direct invocation/],
     [r => { r.Integrations.Items[0].CredentialsArn = 'unexpected'; }, /reviewed direct invocation/],
     [r => { delete r.LambdaPolicy.RevisionId; }, /policy and revision/],
