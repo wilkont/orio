@@ -16,6 +16,67 @@ AWS applied the verified concurrency-only update on December 7. All four routes 
 
 Before publication, verify the exact deployed package and three-table database authority, current backups, database health and financially paused state. Update only the existing function's reserved concurrency from zero to one through a non-replacement change preview. Do not replace code, role or network configuration. Deploy the gateway only after reviewing the exact eleven additions. Use the provider's HTTPS endpoint; no domain/DNS/mail or legacy website changes are part of this phase.
 
+## Candidate package custody
+
+Qualification logs the Lambda package SHA-256 and the locked dependency SHA-256. Rebuild the exact reviewed source privately with the qualification Node version using `node scripts/build-metadata-lambda.mjs <new-private-output.zip>` from `services/control-foundation`. The builder uses uncompressed entries and fixed ZIP metadata. It includes the committed lockfile and omits npm-generated install-state metadata. Verify byte equality before approving an archive built on a different host. Compare the rebuilt digest with the successful hosted qualification receipt before retaining the exact ZIP in the owner-only versioned artifact store or proposing a code update. Existing deployed package digests remain the records for their original revisions. Package equality does not authorize deployment.
+
+After an authorized update, the scoped AWS observer captures the unqualified metadata function with `GetFunction`, projecting only `{Configuration:Configuration,Concurrency:Concurrency}` to omit the temporary code URL. Keep the capture private and independently record its SHA-256 and the live reader security group ID from the approved stack. From `services/control-foundation`, compare the capture to the independently approved ZIP:
+
+```sh
+node scripts/verify-metadata-lambda-readback.mjs build-receipt.json APPROVED_ZIP_SHA256 APPROVED_READER_SECURITY_GROUP captured-function.json CAPTURE_SHA256
+```
+
+The receipt verifies the captured code digest, package size, read-only configuration, private placement, and reserved concurrency. It does not publish code or verify the API integration, effective IAM and database grants, or public responses. Perform those checks separately against the same approved deployment. [AWS Lambda GetFunction](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html).
+
+### Gateway and invocation readback
+
+Use the approved regional read-only AWS profile. Obtain the reviewed API ID and immutable IAM
+role ID independently of the capture. From `services/control-foundation`, write a new capture
+in a private directory. On Windows, use an existing destination with a private ACL.
+
+```sh
+node scripts/collect-metadata-gateway-readback.mjs "$APPROVED_PROFILE" "$APPROVED_API_ID" "$APPROVED_ROLE_ID" "$PRIVATE_CAPTURE_PATH"
+```
+
+The collector verifies the pinned API and assumed-role identity, brackets the export with
+complete stage reads, and checks the invocation policy and caller again before writing the
+capture. Its digest is a collection receipt. The independent reviewer still needs to confirm
+the role's effective permissions, capture provenance and digest.
+
+For a manual readback, capture `CallerAccount` from STS, then collect the complete `get-stages`
+response as `StagesBefore`. Collect `get-api` as `Api`, `get-deployment` for the
+observed deployment ID as `Deployment`, `get-integrations` as `Integrations`,
+`get-routes` as `Routes`, and the unqualified metadata function's `get-policy`
+response as `LambdaPolicy`. Export the deployed default stage with the same
+read-only AWS session and approved API ID. Include the API Gateway extensions.
+
+```sh
+aws apigatewayv2 export-api --region us-east-1 --api-id "$APPROVED_API_ID" \
+  --stage-name '$default' --specification OAS30 --output-type JSON \
+  --include-extensions stage-definition.json
+```
+
+Record the actual export arguments and full JSON as `StageExport` with
+`ApiId`, `StageName` and the parsed `Definition` object. Finally, collect
+`get-stages` again as `StagesAfter`. Preserve the complete inner AWS service
+responses, including pagination markers and the Lambda policy revision.
+Keep the JSON private and have an independent reviewer verify the capture
+procedure and record its SHA-256. An export without a stage selector returns
+the latest configuration and cannot serve as the deployed stage evidence.
+
+```sh
+node scripts/verify-metadata-gateway-readback.mjs APPROVED_API_ID captured-gateway.json CAPTURE_SHA256
+```
+
+The receipt checks the captured route and integration inventory, restricted
+invocation policy, and the deployed export for the same four GET routes,
+direct integration and CORS settings. The stage identity must stay stable
+throughout the observation. The verifier relies on the capture operator for
+provenance. The invocation permissions cover each reviewed GET path on any
+stage of the approved API. Compare the live public response receipt separately.
+Effective database grants and release authorization require their own evidence.
+[Export a deployed HTTP API stage](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-export.html) · [API Gateway Lambda invocation policy](https://docs.aws.amazon.com/lambda/latest/dg/services-apigateway.html).
+
 ## Acceptance and rollback
 
 Verify real HTTPS GET responses for all four paths, generic failures, denied write/settlement paths, ORIO origin CORS and the absence of customer/signing routes. Require truthful paused master state and financial execution disabled. Record source, gateway ID, endpoint, deployment/permission checks and public response hashes. Keep database metrics healthy and verify no unexpected grants. This is public information infrastructure, not financial launch acceptance.

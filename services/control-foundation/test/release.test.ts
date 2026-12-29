@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,7 +85,8 @@ test('release CLI checks the bytes read from disk before reporting a live result
     const paths=[join(directory,'deployment.json'),join(directory,'approvals.json'),join(directory,'trust.json')];
     await Promise.all([deployment,approvals,trust].map((item,i)=>writeFile(paths[i]!,JSON.stringify(item))));
     await Promise.all(gates.map(gate=>writeFile(join(directory,`${gate}.manifest`),evidence[gate])));
-    const run=(...args:string[])=>spawnSync(process.execPath,[fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url)),...paths,...args],{encoding:'utf8'});
+    const pin=createHash('sha256').update(JSON.stringify(trust)).digest('hex');
+    const run=(...args:string[])=>spawnSync(process.execPath,[fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url)),'--trust-digest',pin,...paths,...args],{encoding:'utf8'});
     assert.equal(run().status,1);
     const valid=run(directory);
     assert.equal(valid.status,0,valid.stderr);
@@ -97,6 +98,214 @@ test('release CLI checks the bytes read from disk before reporting a live result
     assert.equal(JSON.parse(changed.stdout).financialEnabled,false);
     await rm(legal);
     assert.equal(run(directory).status,1);
+  } finally {await rm(directory,{recursive:true,force:true});}
+});
+test('release CLI requires the reviewed trust digest pin for financial modes',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-pin-'));
+  try {
+    const script=fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url));
+    const cli=(...args:string[])=>spawnSync(process.execPath,[script,...args],{encoding:'utf8'});
+    const reviewed=fixture(Date.now());
+    const deploymentPath=join(directory,'deployment.json');
+    const approvalsPath=join(directory,'approvals.json');
+    const trustPath=join(directory,'trust.json');
+    const trustBytes=Buffer.from(JSON.stringify(reviewed.trust));
+    // Synthetic stand-in for the digest recorded in an independently reviewed release record.
+    const pin=createHash('sha256').update(trustBytes).digest('hex');
+    await writeFile(deploymentPath,JSON.stringify(reviewed.deployment));
+    await writeFile(approvalsPath,JSON.stringify(reviewed.approvals));
+    await writeFile(trustPath,trustBytes);
+    await Promise.all(gates.map(gate=>writeFile(join(directory,`${gate}.manifest`),evidence[gate])));
+    const files=[deploymentPath,approvalsPath,trustPath,directory];
+    const denied=(result:ReturnType<typeof cli>,status=1)=>{
+      assert.equal(result.status,status,result.stderr); assert.equal(result.stdout,'');
+    };
+
+    const matching=cli('--trust-digest',pin,...files);
+    assert.equal(matching.status,0,matching.stderr);
+    assert.equal(JSON.parse(matching.stdout).financialEnabled,true);
+    assert.equal(cli(...files.slice(0,3),directory,'--trust-digest',pin).status,0);
+
+    const missing=cli(...files);
+    denied(missing);
+    assert.match(missing.stderr,/require --trust-digest/);
+    await writeFile(deploymentPath,JSON.stringify({...reviewed.deployment,mode:'public-live'}));
+    denied(cli(...files));
+    await writeFile(deploymentPath,JSON.stringify(reviewed.deployment));
+
+    for (const malformed of [pin.toUpperCase(),pin.slice(1),`${pin}0`,`${pin}\n`,` ${pin}`,'','g'.repeat(64)])
+      denied(cli('--trust-digest',malformed,...files),2);
+    denied(cli(...files,'--trust-digest'),2);
+    denied(cli('--trust-digest',pin,'--trust-digest',pin,...files),2);
+
+    const mismatch=cli('--trust-digest','f'.repeat(64),...files);
+    denied(mismatch);
+    assert.match(mismatch.stderr,/do not match --trust-digest/);
+
+    // Semantically identical but byte-different registry no longer matches the reviewed pin.
+    await writeFile(trustPath,JSON.stringify(reviewed.trust,null,2));
+    denied(cli('--trust-digest',pin,...files));
+    await writeFile(trustPath,Buffer.concat([trustBytes,Buffer.from('\n')]));
+    denied(cli('--trust-digest',pin,...files));
+
+    // A caller-substituted registry with self-signed approvals over the unchanged evidence is rejected
+    // under the reviewed pin; recomputing a digest from the substituted bytes is not approval.
+    const substitute=fixture(Date.now());
+    await writeFile(trustPath,JSON.stringify(substitute.trust));
+    await writeFile(approvalsPath,JSON.stringify(substitute.approvals));
+    denied(cli('--trust-digest',pin,...files));
+    denied(cli(...files));
+
+    // Restored reviewed registry with unchanged evidence passes; changed evidence still fails the existing check.
+    await writeFile(trustPath,trustBytes);
+    await writeFile(approvalsPath,JSON.stringify(reviewed.approvals));
+    assert.equal(cli('--trust-digest',pin,...files).status,0);
+    await writeFile(join(directory,'custody.manifest'),Buffer.from('Different evidence'));
+    const changedEvidence=cli('--trust-digest',pin,...files);
+    assert.equal(changedEvidence.status,1);
+    assert.equal(JSON.parse(changedEvidence.stdout).financialEnabled,false);
+  } finally {await rm(directory,{recursive:true,force:true});}
+});
+test('release CLI keeps read-only and testnet usage without a pin and enforces a supplied pin',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-read-'));
+  try {
+    const script=fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url));
+    const cli=(...args:string[])=>spawnSync(process.execPath,[script,...args],{encoding:'utf8'});
+    const {deployment}=fixture();
+    const deploymentPath=join(directory,'deployment.json');
+    const approvalsPath=join(directory,'approvals.json');
+    const trustPath=join(directory,'trust.json');
+    await writeFile(approvalsPath,'[]\n');
+    await writeFile(trustPath,'[]\n');
+    const files=[deploymentPath,approvalsPath,trustPath];
+    const pin=createHash('sha256').update('[]\n').digest('hex');
+
+    await writeFile(deploymentPath,JSON.stringify({...deployment,mode:'production-read-only'}));
+    const read=cli(...files);
+    assert.equal(read.status,0,read.stderr);
+    assert.deepEqual(JSON.parse(read.stdout).capabilities,['read']);
+    assert.equal(JSON.parse(read.stdout).financialEnabled,false);
+    assert.equal(cli('--trust-digest',pin,...files).status,0);
+    const wrongPin=cli('--trust-digest','0'.repeat(64),...files);
+    assert.equal(wrongPin.status,1); assert.equal(wrongPin.stdout,'');
+    assert.equal(cli('--trust-digest','not-a-digest',...files).status,2);
+
+    await writeFile(deploymentPath,JSON.stringify({...deployment,mode:'testnet',chainId:'84532'}));
+    const testnet=cli(...files);
+    assert.equal(testnet.status,0,testnet.stderr);
+    assert.equal(JSON.parse(testnet.stdout).financialEnabled,false);
+
+    await writeFile(deploymentPath,JSON.stringify({...deployment,mode:'testnet'}));
+    assert.equal(cli(...files).status,1);
+    assert.equal(cli(...files.slice(0,2)).status,2);
+  } finally {await rm(directory,{recursive:true,force:true});}
+});
+test('release CLI reads deployment, approvals and the trust registry as bounded regular strict UTF-8 files',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-inputs-'));
+  try {
+    const script=fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url));
+    const cli=(...args:string[])=>spawnSync(process.execPath,[script,...args],{encoding:'utf8'});
+    const deploymentPath=join(directory,'deployment.json');
+    const approvalsPath=join(directory,'approvals.json');
+    const trustPath=join(directory,'trust.json');
+    const files=[deploymentPath,approvalsPath,trustPath];
+    // Synthetic read-only deployment: approvals are not evaluated, so any denial below comes from reading inputs.
+    const deploymentBytes=Buffer.from(JSON.stringify({...fixture().deployment,mode:'production-read-only'}));
+    const approvalsBytes=Buffer.from('[]\n');
+    const trustBytes=Buffer.from('[]\n');
+    const inputs=[[deploymentPath,deploymentBytes],[approvalsPath,approvalsBytes],[trustPath,trustBytes]] as const;
+    const restore=()=>Promise.all(inputs.map(([path,bytes])=>writeFile(path,bytes)));
+    await restore();
+    const accepted=()=>{
+      const result=cli(...files);
+      assert.equal(result.status,0,result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).capabilities,['read']);
+      assert.equal(JSON.parse(result.stdout).financialEnabled,false);
+    };
+    const rejected=(label:string)=>{
+      const result=cli(...files);
+      assert.equal(result.status,1,label); assert.equal(result.stdout,'',label);
+      assert.match(result.stderr,/unreadable or malformed release evidence/,label);
+    };
+    accepted();
+    const invalid:[string,Buffer][]=[
+      ['empty',Buffer.alloc(0)],
+      // Invalid UTF-8 inside a JSON string would otherwise be silently replaced with U+FFFD.
+      ['invalid UTF-8',Buffer.concat([Buffer.from('["'),Buffer.from([0xff,0xfe]),Buffer.from('"]')])],
+      ['truncated UTF-8',Buffer.concat([Buffer.from('["'),Buffer.from([0xe2,0x82]),Buffer.from('"]')])],
+    ];
+    for (const [target,original] of inputs) {
+      const atLimit=Buffer.concat([original,Buffer.alloc(maximumGateEvidenceBytes-original.length,0x20)]);
+      await writeFile(target,atLimit);
+      accepted();
+      await writeFile(target,Buffer.concat([atLimit,Buffer.from(' ')]));
+      rejected(`oversized ${target}`);
+
+      for (const [name,bytes] of invalid) {
+        await writeFile(target,bytes);
+        rejected(`${name} ${target}`);
+      }
+      await rm(target);
+      rejected(`missing ${target}`);
+      await mkdir(target);
+      rejected(`directory ${target}`);
+      await rm(target,{recursive:true});
+      await writeFile(target,original);
+      accepted();
+    }
+  } finally {await rm(directory,{recursive:true,force:true});}
+});
+test('release CLI rejects missing, empty, directory and oversized gate manifests',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'orio-release-manifests-'));
+  try {
+    const script=fileURLToPath(new URL('../scripts/check-release.ts',import.meta.url));
+    const {deployment,approvals,trust,keypairs}=fixture(Date.now());
+    const paths=[join(directory,'deployment.json'),join(directory,'approvals.json'),join(directory,'trust.json')];
+    const trustBytes=Buffer.from(JSON.stringify(trust));
+    const pin=createHash('sha256').update(trustBytes).digest('hex');
+    await writeFile(paths[0]!,JSON.stringify(deployment));
+    await writeFile(paths[1]!,JSON.stringify(approvals));
+    await writeFile(paths[2]!,trustBytes);
+    const restore=()=>Promise.all(gates.map(gate=>writeFile(join(directory,`${gate}.manifest`),evidence[gate])));
+    await restore();
+    const cli=()=>spawnSync(process.execPath,[script,'--trust-digest',pin,...paths,directory],{encoding:'utf8'});
+    const allowed=()=>{
+      const result=cli();
+      assert.equal(result.status,0,result.stderr);
+      assert.equal(JSON.parse(result.stdout).financialEnabled,true);
+    };
+    const denied=(label:string)=>{
+      const result=cli();
+      assert.equal(result.status,1,label); assert.equal(result.stdout,'',label);
+      assert.match(result.stderr,/unreadable or malformed release evidence/,label);
+    };
+    allowed();
+
+    const manifest=join(directory,'security.manifest');
+    await rm(manifest);
+    denied('missing');
+    await writeFile(manifest,Buffer.alloc(0));
+    denied('empty');
+    await rm(manifest);
+    await mkdir(manifest);
+    denied('directory');
+    await rm(manifest,{recursive:true});
+    await writeFile(manifest,Buffer.alloc(maximumGateEvidenceBytes+1,0x61));
+    denied('oversized');
+    await restore();
+    allowed();
+
+    // Exactly at the bound: the reader accepts it and a matching re-signed synthetic approval authorizes release.
+    const atLimit=Buffer.alloc(maximumGateEvidenceBytes,0x61);
+    const index=gates.indexOf('security');
+    const resigned=approvals.map((approval,i)=>{
+      if (i!==index) return approval;
+      const {signature:_,...data}={...approval,evidenceDigest:createHash('sha256').update(atLimit).digest('hex')};
+      return {...data,signature:sign(null,approvalBytes(data),keypairs[i]!.privateKey).toString('base64')};
+    });
+    await writeFile(manifest,atLimit);
+    await writeFile(paths[1]!,JSON.stringify(resigned));
+    allowed();
   } finally {await rm(directory,{recursive:true,force:true});}
 });
 test('expired approvals, future approvals, and invalid clock fail closed',()=>{

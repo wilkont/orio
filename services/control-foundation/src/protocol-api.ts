@@ -28,6 +28,8 @@ export class ProtocolReader {
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       await client.query('SET LOCAL search_path=pg_catalog');
+      // Refuse queries subject to row filtering rather than publishing a partial registry.
+      await client.query('SET LOCAL row_security=off');
       await assertMetadataReaderAuthority(client);
       const value = await read(client);
       await client.query('COMMIT');
@@ -50,6 +52,7 @@ export class ProtocolReader {
       LEFT JOIN orio_master.assets a USING (asset_id) WHERE c.singleton`);
       const row = result.rows[0];
       if (!row || result.rowCount !== 1) throw new Error('Missing singleton master registry');
+      if (row.election_id !== null && row.asset_id === null) throw new Error('Incomplete elected master registry');
       const status: MasterStatus = {
         electionId: row.election_id,
         state: row.state,
