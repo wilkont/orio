@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {Pool} from 'pg';
 import {ProtocolReader} from '../src/protocol-api.ts';
+import {createMetadataLambda} from '../src/metadata-lambda.ts';
 const rootUrl=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank');
 if(!['127.0.0.1','localhost'].includes(rootUrl.hostname)||rootUrl.pathname!=='/orio_test')throw new Error('Use isolated local PostgreSQL');
 async function fixture(run:(root:Pool,service:Pool,names:{database:string;reader:string;delegate:string})=>Promise<void>){
@@ -72,6 +73,19 @@ test('execution granted on an application aggregate is rejected',async()=>fixtur
  await assert.rejects(protocol.master(),/not sufficiently restricted/);
  await root.query('REVOKE EXECUTE ON FUNCTION orio_master.synthetic_count(integer) FROM PUBLIC');
  assert.deepEqual(await protocol.master(),paused);
+}));
+test('Lambda startup rejects excess metadata authority and retries qualification after revocation',async()=>fixture(async(root,service)=>{
+ const protocol=new ProtocolReader(service);
+ const lambda=createMetadataLambda(protocol,()=>protocol.ensureQualified());
+ const event=(rawPath:string)=>({version:'2.0',rawPath,rawQueryString:'',requestContext:{http:{method:'GET'}}});
+ await root.query('CREATE AGGREGATE orio_master.synthetic_count(integer) (SFUNC=pg_catalog.int4pl, STYPE=integer, INITCOND=0)');
+ assert.equal((await lambda(event('/health'))).statusCode,503);
+ await root.query('REVOKE EXECUTE ON FUNCTION orio_master.synthetic_count(integer) FROM PUBLIC');
+ assert.equal((await lambda(event('/health'))).statusCode,200);
+ await root.query('GRANT EXECUTE ON FUNCTION orio_master.synthetic_count(integer) TO PUBLIC');
+ const blocked=await lambda(event('/v1/protocol/master'));
+ assert.equal(blocked.statusCode,503);
+ assert.deepEqual(JSON.parse(blocked.body),{error:'protocol_state_unavailable'});
 }));
 test('dedicated registry reader works and privilege changes are rechecked on every request',async()=>fixture(async(root,service,{reader})=>{
  const protocol=new ProtocolReader(service);assert.deepEqual(await protocol.master(),paused);
