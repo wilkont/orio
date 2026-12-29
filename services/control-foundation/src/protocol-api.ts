@@ -1,8 +1,8 @@
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { publicMonetaryPolicy } from './monetary-policy.ts';
-import { assertProtocolReaderIdentity } from './protocol-reader-identity.ts';
+import { assertMetadataReaderAuthority } from './metadata-reader-authority.ts';
 
 export interface MasterStatus {
   electionId: string | null;
@@ -12,16 +12,37 @@ export interface MasterStatus {
 
 export class ProtocolReader {
   private readonly pool: Pool;
+  private qualification: Promise<void> | undefined;
   constructor(pool: Pool) { this.pool = pool; }
 
-  async master(): Promise<MasterStatus> {
+  ensureQualified(): Promise<void> {
+    return this.qualification ??= this.withVerifiedReader(async () => {}).catch(error => {
+      this.qualification = undefined;
+      throw error;
+    });
+  }
+
+  private async withVerifiedReader<T>(read: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    let discardClient = false;
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       await client.query('SET LOCAL search_path=pg_catalog');
       // Refuse queries subject to row filtering rather than publishing a partial registry.
       await client.query('SET LOCAL row_security=off');
-      await assertProtocolReaderIdentity(client);
+      await assertMetadataReaderAuthority(client);
+      const value = await read(client);
+      await client.query('COMMIT');
+      return value;
+    } catch (error) {
+      try { await client.query('ROLLBACK'); }
+      catch { discardClient = true; }
+      throw error;
+    } finally { client.release(discardClient); }
+  }
+
+  async master(): Promise<MasterStatus> {
+    return this.withVerifiedReader(async client => {
       const result = await client.query<{
       election_id: string | null; state: MasterStatus['state']; asset_id: string | null;
       chain_id: string | null; token_address: string | null; decimals: number | null; issuer: string | null;
@@ -40,12 +61,8 @@ export class ProtocolReader {
           decimals: row.decimals!, issuer: row.issuer!,
         },
       };
-      await client.query('COMMIT');
       return status;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally { client.release(); }
+    });
   }
 }
 

@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {Pool} from 'pg';
 import {ProtocolReader} from '../src/protocol-api.ts';
+import {createMetadataLambda} from '../src/metadata-lambda.ts';
 const rootUrl=new URL(process.env.ORIO_TEST_DATABASE_URL??'about:blank');
 if(!['127.0.0.1','localhost'].includes(rootUrl.hostname)||rootUrl.pathname!=='/orio_test')throw new Error('Use isolated local PostgreSQL');
 async function fixture(run:(root:Pool,service:Pool,names:{database:string;reader:string;delegate:string})=>Promise<void>){
@@ -48,6 +49,43 @@ test('latent server file and operating-system execution roles are rejected',asyn
   await root.query('REVOKE '+role+' FROM '+reader);
  }
  assert.deepEqual(await new ProtocolReader(service).master(),paused);
+}));
+test('table maintenance grants are rejected even when held only by a reachable role',async(t)=>fixture(async(root,service,{reader,delegate})=>{
+ const version=await root.query<{server_version_num:string}>('SHOW server_version_num');
+ if(Number(version.rows[0]?.server_version_num)<170000){t.skip('MAINTAIN is available on PostgreSQL 17 and later');return;}
+ const protocol=new ProtocolReader(service);
+ await root.query('GRANT MAINTAIN ON orio_master.assets TO '+delegate+'; GRANT '+delegate+' TO '+reader);
+ await assert.rejects(protocol.master(),/not sufficiently restricted/);
+ await root.query('REVOKE MAINTAIN ON orio_master.assets FROM '+delegate);
+ assert.deepEqual(await protocol.master(),paused);
+}));
+test('relation ownership is rejected even after ordinary privileges are revoked',async()=>fixture(async(root,service,{reader})=>{
+ const protocol=new ProtocolReader(service);
+ await root.query('CREATE TABLE orio_master.synthetic_owned(id integer); ALTER TABLE orio_master.synthetic_owned OWNER TO '+reader
+  +'; REVOKE ALL ON orio_master.synthetic_owned FROM '+reader);
+ await assert.rejects(protocol.master(),/not sufficiently restricted/);
+ await root.query('ALTER TABLE orio_master.synthetic_owned OWNER TO postgres');
+ assert.deepEqual(await protocol.master(),paused);
+}));
+test('execution granted on an application aggregate is rejected',async()=>fixture(async(root,service)=>{
+ const protocol=new ProtocolReader(service);
+ await root.query('CREATE AGGREGATE orio_master.synthetic_count(integer) (SFUNC=pg_catalog.int4pl, STYPE=integer, INITCOND=0)');
+ await assert.rejects(protocol.master(),/not sufficiently restricted/);
+ await root.query('REVOKE EXECUTE ON FUNCTION orio_master.synthetic_count(integer) FROM PUBLIC');
+ assert.deepEqual(await protocol.master(),paused);
+}));
+test('Lambda startup rejects excess metadata authority and retries qualification after revocation',async()=>fixture(async(root,service)=>{
+ const protocol=new ProtocolReader(service);
+ const lambda=createMetadataLambda(protocol,()=>protocol.ensureQualified());
+ const event=(rawPath:string)=>({version:'2.0',rawPath,rawQueryString:'',requestContext:{http:{method:'GET'}}});
+ await root.query('CREATE AGGREGATE orio_master.synthetic_count(integer) (SFUNC=pg_catalog.int4pl, STYPE=integer, INITCOND=0)');
+ assert.equal((await lambda(event('/health'))).statusCode,503);
+ await root.query('REVOKE EXECUTE ON FUNCTION orio_master.synthetic_count(integer) FROM PUBLIC');
+ assert.equal((await lambda(event('/health'))).statusCode,200);
+ await root.query('GRANT EXECUTE ON FUNCTION orio_master.synthetic_count(integer) TO PUBLIC');
+ const blocked=await lambda(event('/v1/protocol/master'));
+ assert.equal(blocked.statusCode,503);
+ assert.deepEqual(JSON.parse(blocked.body),{error:'protocol_state_unavailable'});
 }));
 test('dedicated registry reader works and privilege changes are rechecked on every request',async()=>fixture(async(root,service,{reader})=>{
  const protocol=new ProtocolReader(service);assert.deepEqual(await protocol.master(),paused);

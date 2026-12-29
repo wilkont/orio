@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { Pool } from 'pg';
 import { createProtocolServer, ProtocolReader } from './protocol-api.ts';
-import { assertProtocolReaderIdentity } from './protocol-reader-identity.ts';
 
 const connectionString = process.env.ORIO_DATABASE_URL;
 const caPath = process.env.ORIO_PG_CA_FILE;
@@ -32,16 +31,13 @@ const pool = new Pool({
   options: '-c default_transaction_read_only=on -c statement_timeout=5000',
 });
 pool.on('error', () => { console.error('Protocol database connection error'); });
+const reader = new ProtocolReader(pool);
 try{
-  const client=await pool.connect();
-  try{
-    await client.query('BEGIN READ ONLY');await client.query('SET LOCAL search_path=pg_catalog');
-    await assertProtocolReaderIdentity(client);
-  }finally{try{await client.query('ROLLBACK');}finally{client.release();}}
+  await reader.ensureQualified();
 }catch{
   await pool.end();throw new Error('Protocol database identity or TLS qualification failed');
 }
-const server = createProtocolServer(new ProtocolReader(pool));
+const server = createProtocolServer(reader);
 await new Promise<void>((resolve, reject) => {
   server.once('error', reject);
   server.listen(Number(portText), bindAddress, resolve);

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { once } from 'node:events';
-import { createProtocolServer } from '../src/protocol-api.ts';
+import type { Pool } from 'pg';
+import { createProtocolServer, ProtocolReader } from '../src/protocol-api.ts';
 import type { MasterStatus } from '../src/protocol-api.ts';
 
 const paused: MasterStatus = { electionId: null, state: 'DEPOSIT_PAUSED', asset: null };
@@ -46,4 +47,20 @@ test('returns a generic unavailable response when the registry cannot be read', 
     assert.equal(response.status, 503);
     assert.deepEqual(await response.json(), { error: 'protocol_state_unavailable' });
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
+test('discards the client when authority rejection is followed by a failed rollback', async () => {
+  const releases: boolean[] = [];
+  const denied = new Error('reader fixture rejected');
+  const pool = {
+    connect: async () => ({
+      query: async (statement: string) => {
+        if (statement === 'ROLLBACK') throw new Error('rollback fixture failed');
+        if (statement.startsWith('WITH principals')) throw denied;
+      },
+      release: (discard: boolean) => { releases.push(discard); },
+    }),
+  } as unknown as Pool;
+  await assert.rejects(new ProtocolReader(pool).ensureQualified(), error => error === denied);
+  assert.deepEqual(releases, [true]);
 });
